@@ -884,6 +884,31 @@ mod tests {
         assert!(gb.open(&m).is_err());
     }
 
+    /// Someone copied B's keys. They can follow as long as only the others change theirs, and no longer once B does.
+    #[test]
+    fn stolen_keys_are_worth_nothing_after_new_ones() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        let mut stolen = Group::load(b"room", gb.state()).unwrap();
+        let made = ga.change(&a.key, &[], &[], Some(&list(2))).unwrap();
+        ga.keep().unwrap();
+        for g in [&mut gb, &mut stolen] {
+            let staged = g.read_commit(&made.commit, &devices).unwrap();
+            g.apply(staged).unwrap();
+        }
+        let m = ga.seal(&a.key, b"", b"one").unwrap();
+        assert_eq!(stolen.open(&m).unwrap().text, b"one");
+        let made = gb.change(&b.key, &[], &[], Some(&list(2))).unwrap();
+        gb.keep().unwrap();
+        let staged = ga.read_commit(&made.commit, &devices).unwrap();
+        ga.apply(staged).unwrap();
+        assert!(stolen.read_commit(&made.commit, &devices).is_err());
+        let m = ga.seal(&a.key, b"", b"two").unwrap();
+        assert_eq!(gb.open(&m).unwrap().text, b"two");
+        assert!(stolen.open(&m).is_err());
+    }
+
     /// In a call, those who come in are most of what changes, and nobody is to wait for them.
     #[test]
     fn letting_in_is_small_and_taking_out_still_works() {

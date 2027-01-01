@@ -145,6 +145,11 @@ impl Calls {
         self.mine.iter().flat_map(|m| m.call.who()).copied().collect()
     }
 
+    /// Whether this device is in a call, or on its way into one.
+    pub fn any(&self) -> bool {
+        self.mine.is_some()
+    }
+
     pub fn is_in(&self, room: &Hash) -> bool {
         self.mine.as_ref().is_some_and(|m| m.room == *room)
     }

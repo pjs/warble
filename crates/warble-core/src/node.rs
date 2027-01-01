@@ -363,6 +363,8 @@ pub struct Node {
     /// What was written in a room that this device is still being let into, and since when each waits.
     pub unsent: Vec<(Instant, Cmd)>,
     ticks: u64,
+    /// When this device last gave itself new keys in a room.
+    renewed: Option<Instant>,
     refused: VecDeque<String>,
     /// What [`crate::Cmd::Still`] brought.
     pub still: Option<Vec<u8>>,
@@ -755,6 +757,7 @@ impl Node {
             turns: false,
             unsent: vec![],
             ticks: 0,
+            renewed: None,
             refused: VecDeque::new(),
             still: None,
             old_still: false,
@@ -1663,6 +1666,26 @@ impl Node {
         self.ticks.is_multiple_of(20)
     }
 
+    /// Gives this device new keys in a room where it has had its own for long. One room at a time, and never during a call.
+    /// Only a bot can be in one forever.
+    fn renew_keys(&mut self) {
+        let lately = self.renewed.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+        if lately || self.calls.any() && self.account.bot.is_none() {
+            return;
+        }
+        let cx = cx!(self);
+        for p in self.places.values_mut() {
+            match p.room.renew_if_due(cx) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.renewed = Some(Instant::now());
+                    return;
+                }
+                Err(e) => tracing::warn!("a room keeps its old keys for now: {e}"),
+            }
+        }
+    }
+
     fn tick(&mut self) -> Res {
         self.ticks += u64::from(self.steps());
         self.leaves_tick();
@@ -1691,6 +1714,9 @@ impl Node {
             if p.rests.is_none_or(|t| t <= Instant::now()) {
                 p.room.tick(cx)?;
             }
+        }
+        if self.ticks.is_multiple_of(200) {
+            self.renew_keys();
         }
         if self.open.as_ref().is_some_and(|(_, until)| *until < Instant::now()) {
             self.open = None;

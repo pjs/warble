@@ -2752,6 +2752,99 @@ fn a_thief_who_goes_round_wins_nobody() {
     }
 }
 
+/// Time goes by, and everyone in the list looks every half an hour whether their keys are old. Gives back how often each
+/// gave itself new ones.
+fn days(w: &mut World, half_days: i64, who: &[usize]) -> Vec<usize> {
+    let mut times = vec![0; w.pcs.len()];
+    for _ in 0..half_days * 24 {
+        w.now += 29 * 60_000;
+        w.run(1000);
+        for &i in who {
+            times[i] += usize::from(w.with(i, |r, cx| r.renew_if_due(cx)).unwrap());
+        }
+        w.run(1000);
+    }
+    times
+}
+
+/// Each device gives itself new keys about once a week, without anyone doing anything.
+#[test]
+fn old_keys_are_renewed() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    let times = days(&mut w, 6, &[0, 1, 2]);
+    assert!(times.iter().all(|t| *t <= 1), "{times:?} within three days");
+    let more = days(&mut w, 36, &[0, 1, 2]);
+    let all: Vec<usize> = times.iter().zip(more).map(|(a, b)| a + b).collect();
+    assert!(all.iter().all(|t| (2..=6).contains(t)), "{all:?} within three weeks");
+    w.agree(&[0, 1, 2]);
+    // One who is alone doesn't do it, and does once they are back, but not at once.
+    w.groups(&[&[0, 1]]);
+    assert_eq!(days(&mut w, 24, &[2])[2], 0, "alone");
+    w.groups(&[&[0, 1, 2]]);
+    w.run(4 * 60_000);
+    assert!(!w.with(2, |r, cx| r.renew_if_due(cx)).unwrap(), "right after the others are back");
+    assert_eq!(days(&mut w, 1, &[2])[2], 1, "soon after");
+    w.agree(&[0, 1, 2]);
+    w.say(2, "still here");
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &["still here"]);
+}
+
+/// Nobody can keep the others from it by never being quiet or by changing the keys all the time.
+#[test]
+fn old_keys_are_renewed_in_a_busy_room() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.now += 12 * 86_400_000;
+    w.run(20_000);
+    let (mut took, mut n) = (None, 0);
+    while took.is_none() && n < 2 * 60 * 4 {
+        n += 1;
+        w.now += 29_000;
+        w.say(2, "again");
+        // Nobody has said that they have these keys when Ben looks.
+        w.with(2, |r, cx| r.renew(cx)).unwrap();
+        w.run(40);
+        took = w.with(1, |r, cx| r.renew_if_due(cx)).unwrap().then_some(n);
+        w.run(960);
+        took = took.or_else(|| w.with(1, |r, cx| r.renew_if_due(cx)).unwrap().then_some(n));
+    }
+    let minutes = took.expect("it happens in the end") / 2;
+    assert!((175..200).contains(&minutes), "{minutes} minutes");
+    w.run(10_000);
+    w.agree(&[0, 1, 2]);
+}
+
+/// Two do it in the same moment, and in a split room one in each half. Whoever loses does it again.
+#[test]
+fn keys_that_are_renewed_at_once() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.run(10_000);
+    for i in [1, 2] {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+    }
+    w.say(1, "one");
+    w.say(2, "two");
+    w.run(15_000);
+    w.agree(&[0, 1, 2, 3]);
+    let again = days(&mut w, 1, &[1, 2]);
+    assert_eq!(again.iter().sum::<usize>(), 1, "only the one whose keys didn't count: {again:?}");
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.run(2000);
+    for i in [1, 3] {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+        w.say(i, ["", "three", "", "four"][i]);
+    }
+    w.run(60_000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(60_000);
+    w.agree(&[0, 1, 2, 3]);
+    for i in 0..4 {
+        let mut all = w.texts(i);
+        all.sort();
+        assert_eq!(all, ["four", "one", "three", "two"], "{}", w.pcs[i].name);
+    }
+}
+
 /// Mallory, a plain member or someone who only waits, says that Ana's PC is Mallory's.
 #[test]
 fn nobody_takes_the_device_of_another() {

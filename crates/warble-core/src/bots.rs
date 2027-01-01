@@ -25,7 +25,7 @@ use warble_sync::store::{Op, Store};
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Command, Event, Linking};
 use crate::doors::Found;
-use crate::node::{Node, OUT, clock, cx};
+use crate::node::{Node, OUT, clock};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
@@ -194,7 +194,6 @@ pub struct Bots {
     answer: Option<oneshot::Sender<bool>>,
     pub program: Option<Program>,
     shown: Vec<MyBot>,
-    renewed: Option<i64>,
     /// When to tell the rooms again which commands this bot knows, the last one first.
     tell: Vec<Instant>,
 }
@@ -981,38 +980,11 @@ impl Node {
                 }
                 self.say_commands();
             }
-            self.renew_keys()?;
             return self.program_tick();
         }
         if self.bots.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             self.look_for_bots();
             self.show_bots();
-        }
-        Ok(())
-    }
-
-    /// A bot on a machine of its own is always there, so it renews the keys of its rooms once a week.
-    fn renew_keys(&mut self) -> Res {
-        const WEEK: i64 = 7 * 86_400_000;
-        if self.bots.hosted {
-            return Ok(());
-        }
-        let last = match self.bots.renewed {
-            Some(t) => t,
-            None => self.store.get("renewed")?.unwrap_or(0),
-        };
-        self.bots.renewed = Some(last);
-        if last == 0 {
-            self.bots.renewed = Some(clock());
-            return Ok(self.store.set("renewed", &clock())?);
-        }
-        if clock() - last > WEEK {
-            self.bots.renewed = Some(clock());
-            self.store.set("renewed", &clock())?;
-            let cx = cx!(self);
-            for p in self.places.values_mut() {
-                p.room.renew(cx).unwrap_or_else(|e| tracing::warn!("a room keeps its old keys for now: {e}"));
-            }
         }
         Ok(())
     }

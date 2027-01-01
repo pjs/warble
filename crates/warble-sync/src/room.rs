@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
 use warble_crypto::identity::Person;
 use warble_crypto::mls::{self, Group, MemberKey, State, Ticket};
-use warble_crypto::{Hash, media, pack, seal, unpack, unpack_open};
+use warble_crypto::{Hash, media, pack, random, seal, unpack, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
@@ -639,6 +639,20 @@ const COMMITS: usize = 1 << 20;
 const HANDED: usize = 300_000;
 const WELCOME_EACH: usize = 14_000;
 const HANDED_EACH: usize = 30_000;
+/// How long a device keeps its keys, about, if nothing else gives it new ones: a stolen copy of them is worth nothing from
+/// then on. In a big room it takes longer, so that there are no more than a few such changes a day in all. Each costs
+/// everyone something, and whoever is away for many of them has to be let in anew.
+const DAY: i64 = 86_400_000;
+const KEYS_LAST: i64 = 7 * DAY;
+const RENEWALS_A_DAY: i64 = 4;
+/// It waits for so long after the last message and the last change of the keys.
+const QUIET: i64 = 2 * 60_000;
+const SETTLED: i64 = 5 * 60_000;
+/// How long it waits at least and at most once it has links.
+const RENEW_AFTER: (i64, i64) = (5 * 60_000, 60 * 60_000);
+/// If it never gets quiet, or someone says that they are elsewhere all the time, it doesn't wait any longer than this.
+const RENEW_ANYWAY: i64 = 3 * 60 * 60_000;
+const RENEW: &str = "renew";
 /// After this many changes of the keys, those that nobody needs any more are cleared away.
 const TIDY: u32 = 20;
 /// So many times in this long a device is let in at once when it asks. After that it takes longer each time, because the
@@ -711,6 +725,13 @@ pub struct Room {
     unopened: VecDeque<(Hash, Msg, i64)>,
     /// When the current epoch began here.
     entered: i64,
+    /// When something was last said here.
+    stirred: i64,
+    /// From when on this device should have new keys, by the clock, and the epoch in which it got the ones it has.
+    renew: Option<i64>,
+    renewed: Option<Hash>,
+    /// That time has come: since when that is known here, and when it does it if it is quiet.
+    renews: Option<(i64, i64)>,
     noted: bool,
     /// The latest epochs that this device came into, and when, the newest last.
     stood: VecDeque<(Hash, i64)>,
@@ -854,6 +875,11 @@ fn news(told: &mut Vec<Hash>, links: Vec<Hash>, all: bool) -> Vec<Hash> {
 fn is_cleared(list: &List, who: Option<Hash>, l: &Link) -> bool {
     let is_in = |a: i64, b: i64| (a..=b).contains(&l.at.ms) || l.at.ms > b && is_before(list, l, b);
     list.cleared.iter().any(|(p, a, b)| Some(*p) == who && is_in(*a, *b))
+}
+
+/// A random time from nothing up to this long.
+fn a_part_of(long: i64) -> i64 {
+    (u64::from_le_bytes(random()) % long.max(1) as u64) as i64
 }
 
 /// Where a device wrote something else in the place of what others had from it already, as it does once an older copy of its
@@ -1053,6 +1079,7 @@ impl Room {
         last.sort_by_key(|o| o.link.place);
         last.iter().for_each(|o| r.note_pace(cx, &o.link));
         r.was_in = r.is_member(cx.me);
+        r.renew = cx.store.room_get(n, RENEW)?;
         r.let_go(cx)?;
         cx.store.together(|| cx.store.bury_rest(n))?;
         r.settle_deletes(cx)?;
@@ -1099,6 +1126,10 @@ impl Room {
             lately: VecDeque::new(),
             unopened: VecDeque::new(),
             entered: cx.tick,
+            stirred: cx.tick,
+            renew: None,
+            renewed: None,
+            renews: None,
             noted: false,
             stood: VecDeque::new(),
             notes: HashMap::new(),
@@ -3772,7 +3803,8 @@ impl Room {
         elsewhere
     }
 
-    /// Gives the room new keys although nobody came or went. After this, keys that leaked before are worth nothing.
+    /// Gives this device and the room new keys although nobody came or went. After this, keys that leaked from this
+    /// device before are worth nothing.
     pub fn renew(&mut self, cx: Cx) -> Result<()> {
         let may = self.is_in() && self.is_member(cx.me) && !self.has_moved();
         if may { self.awake(|r| r.commit(cx)) } else { Ok(()) }
@@ -3782,6 +3814,61 @@ impl Room {
     /// does.
     fn speaks_for(&self, cx: Cx, of: &Hash) -> bool {
         !self.crowded(cx) || self.peers.get(of).is_none_or(|p| p.packages.contains_key(of))
+    }
+
+    /// This device has new keys of its own in the current epoch, so it is a while until the next ones.
+    fn has_new_keys(&mut self, cx: Cx) -> Result<()> {
+        let long = self.keys_last();
+        // At random, so that those who came in on the same day don't all do it on the same day.
+        self.renew_from(cx, cx.now + long * 4 / 7 + a_part_of(long * 6 / 7))?;
+        self.renewed = self.epoch();
+        Ok(())
+    }
+
+    fn renew_from(&mut self, cx: Cx, at: i64) -> Result<()> {
+        (self.renew, self.renews) = (Some(at), None);
+        Ok(cx.store.room_set(self.n, RENEW, &at)?)
+    }
+
+    fn keys_last(&self) -> i64 {
+        KEYS_LAST.max(self.list().devices().count() as i64 * DAY / RENEWALS_A_DAY)
+    }
+
+    /// Gives this device new keys if it has had its own for long, at a quiet moment. Call it every now and then, but not
+    /// while there is something more important to do. Gives back whether it did.
+    pub fn renew_if_due(&mut self, cx: Cx) -> Result<bool> {
+        if self.rests || !self.is_in() || !self.is_member(cx.me) || self.has_moved() {
+            return Ok(false);
+        }
+        // Without a date, it is an older room. A date that is too far off is from a clock that was wrong.
+        let long = self.keys_last();
+        let Some(at) = self.renew.filter(|t| *t <= cx.now + 2 * long) else {
+            self.awake(|r| r.renew_from(cx, cx.now + a_part_of(long)))?;
+            return Ok(false);
+        };
+        let (mine, heads, list) = (self.epoch(), self.members.heads(), self.list());
+        let here = |p: &Peer| p.hello.as_ref().is_some_and(|h| h.line.first() == mine.as_ref());
+        let agrees = |p: &Peer| here(p) && p.hello.as_ref().is_some_and(|h| h.heads == heads);
+        let peers = || self.peers.iter().filter(|(d, _)| list.device(d).is_some()).map(|(_, p)| p);
+        if cx.now < at || peers().next().is_none() {
+            self.renews = None;
+            return Ok(false);
+        }
+        let any = peers().any(here);
+        let together = peers().all(agrees);
+        let (since, from) = *self.renews.get_or_insert_with(|| {
+            let (least, most) = RENEW_AFTER;
+            (cx.tick, cx.tick + least + a_part_of(most - least))
+        });
+        let quiet = together && cx.tick - self.stirred >= QUIET && cx.tick - self.entered >= SETTLED;
+        let quiet = quiet && self.waiting.is_empty() && self.early.is_empty();
+        // With nobody there, it would only split the room from those who meet elsewhere. Right after someone else changed the
+        // keys nobody has said yet that they have them, so that doesn't start the wait over.
+        if !any || cx.tick < from || self.due(cx).is_some() || !quiet && cx.tick - since < RENEW_ANYWAY {
+            return Ok(false);
+        }
+        self.renew(cx)?;
+        Ok(true)
     }
 
     /// Hands a peer the request of a device for the keys, and again after a while, less often each time.
@@ -3851,6 +3938,7 @@ impl Room {
         }
         self.flood(cx, &Msg::Commits(vec![c]), None, cx.me.device);
         self.entered(cx, to);
+        self.has_new_keys(cx)?;
         // This is small, so it goes before what isn't.
         self.hello(cx, None);
         // Whoever asked at a door gets it there, and nobody else has to carry it.
@@ -4146,6 +4234,8 @@ impl Room {
             self.hello(cx, Some(from));
             return Ok(());
         }
+        // The keys that this device gave itself are gone with its change.
+        let renews = self.renewed.is_some() && self.renewed == self.epoch();
         let (mine, line) = (self.group.take(), self.line.clone());
         let mut old = Group::load(&self.id.0, b.state.clone())?;
         old.assume_saved(&mine.as_ref().map(Group::state).unwrap_or_default());
@@ -4153,6 +4243,9 @@ impl Room {
         self.line.remove(0);
         if self.apply(cx, &c)? {
             cx.store.drop_epoch(self.n, &line[0])?;
+            if renews {
+                self.renew_from(cx, cx.now)?;
+            }
             self.flood(cx, &Msg::Commits(vec![c]), Some(from), from);
             self.hello_soon(cx);
             // Whoever the losing change let in has to be welcomed again.
@@ -4445,6 +4538,7 @@ impl Room {
         self.lost = false;
         self.line = line[1..].iter().map(|(e, _)| *e).collect();
         self.entered(cx, epoch);
+        self.has_new_keys(cx)?;
         self.let_go(cx)?;
         self.hello(cx, None);
         self.go_on(cx)?;
@@ -5625,6 +5719,7 @@ impl Room {
         let l = &item.link;
         self.store_item(cx, item, shows, seen, reached)?;
         self.note_end(cx, l.by, l.place)?;
+        self.stirred = cx.tick;
         let c = self.chains.entry(l.by).or_default();
         c.add(l.place, l.place);
         if c.end() == Some(l.place) {
