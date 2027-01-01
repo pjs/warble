@@ -1223,6 +1223,13 @@ impl Node {
         self.hub.set_relayed(relayed);
     }
 
+    /// A link has just begun, maybe to someone in the same call.
+    pub fn link_in_call(&mut self, d: &Hash) {
+        if let Some(m) = &mut self.calls.mine {
+            m.call.linked(d);
+        }
+    }
+
     /// Whether the way to most others has been a bad one in the last minute.
     fn is_poor(&self) -> bool {
         self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60))

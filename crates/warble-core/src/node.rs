@@ -1173,6 +1173,7 @@ impl Node {
                     self.tell_marks(|_| true);
                 }
                 self.hub.linked(&d, true);
+                self.link_in_call(&d);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);
                 self.on_way();

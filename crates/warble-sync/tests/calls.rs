@@ -141,6 +141,18 @@ impl World {
         }
     }
 
+    /// All lines work again, and new links begin over those that were cut.
+    fn back(&mut self) {
+        for (a, b) in std::mem::take(&mut self.cut) {
+            for (i, j) in [(a, b), (b, a)] {
+                let device = self.pcs[j].device;
+                if let Some(c) = &mut self.calls[i] {
+                    c.linked(&device);
+                }
+            }
+        }
+    }
+
     fn run(&mut self, ms: i64) {
         let end = self.now + ms;
         while self.now < end {
@@ -663,6 +675,89 @@ fn a_clock_that_is_set_forward_puts_nobody_out() {
         w.join(2, 0);
         w.run(2500);
         w.agree(&[0, 1, 2]);
+    }
+}
+
+/// The line of one of them is dead for some seconds. However long that takes, everyone hears everyone soon after, even if
+/// the links don't come back at the same moment.
+#[test]
+fn a_line_that_was_dead_for_a_while() {
+    let mut all = vec![];
+    for long in (6000..17_000).step_by(500) {
+        for who in [0, 2] {
+            for later in [0, 400, 1000] {
+                let mut w = World::new(3);
+                w.start(0);
+                w.join(1, 0);
+                w.join(2, 0);
+                w.run(20_000 + long % 1500);
+                let others: Vec<usize> = (0..3).filter(|i| *i != who).collect();
+                let cut = |i: usize| (who.min(i), who.max(i));
+                w.cut = others.iter().map(|i| cut(*i)).collect();
+                w.run(long);
+                w.cut = [cut(others[0])].into();
+                w.back();
+                w.cut = [cut(others[1])].into();
+                w.run(later);
+                w.back();
+                let took = w.time_to_settle(&[0, 1, 2], "after a dead line");
+                all.push((took, long, who, later));
+            }
+        }
+    }
+    all.sort_unstable();
+    all.reverse();
+    println!("{:?}", &all[..40]);
+    assert!(all[0].0 < 3000);
+}
+
+/// A link alone keeps nobody in who says nothing, however often it begins.
+#[test]
+fn a_link_is_no_sign_of_life() {
+    let mut w = World::new(3);
+    w.start(0);
+    w.join(1, 0);
+    w.join(2, 0);
+    w.run(20_000);
+    w.hung.insert(2);
+    let device = w.pcs[2].device;
+    for _ in 0..14 {
+        for i in [0, 1] {
+            w.calls[i].as_mut().unwrap().linked(&device);
+        }
+        w.run(1000);
+    }
+    w.agree(&[0, 1]);
+}
+
+/// Someone is removed from the room while their line is dead. They don't get back into the keys when it works again, whether
+/// they know of it or not.
+#[test]
+fn nobody_who_was_removed_comes_back_with_their_line() {
+    for knows in [false, true] {
+        for long in (6000..16_000).step_by(1000) {
+            let mut w = World::new(3);
+            w.start(0);
+            w.join(1, 0);
+            w.join(2, 0);
+            w.run(20_000);
+            w.cut = [(0, 2), (1, 2)].into();
+            w.run(long / 2);
+            if !knows {
+                w.behind.insert(2, w.list.clone());
+            }
+            let removed = w.pcs[2].id;
+            w.list.members.remove(&removed);
+            w.run(long / 2);
+            w.back();
+            w.run(1500);
+            for _ in 0..100 {
+                w.agree(&[0, 1]);
+                let key = *w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+                assert!(!w.knows[2].contains(&key), "back after {long} ms");
+                w.run(200);
+            }
+        }
     }
 }
 
