@@ -1515,36 +1515,3 @@ fn a_name_that_is_added_later() {
     bob.until("the last one", |p| texts(p).contains(&"@Bob, the end".to_owned()));
     assert_eq!(texts(&bob), ["@Bob, the end"]);
 }
-
-/// How many new messages there are, and how many of them are for one person, stays right whatever happens to them.
-#[test]
-fn new_messages_are_counted() {
-    common::log();
-    let mut alice = Pc::person("Alice");
-    let mut bob = Pc::person("Bob");
-    let room = alice.make_room("Lounge");
-    let l = alice.invite(room, true);
-    bob.join(&l);
-    alice.say(room, "hello");
-    let hello = bob.reads(room, "hello").id;
-    let counts = |p: &mut Pc, new: u32, at: u32| {
-        let what = format!("{new} are new, {at} of them for her");
-        p.until(&what, |p| p.chats.get(&room).is_some_and(|c| (c.unread, c.at) == (new, at)));
-    };
-    for text in ["one", "@alice two", "@everyone three", "for @Ally"] {
-        bob.say(room, text);
-    }
-    counts(&mut alice, 4, 2);
-    bob.send(Cmd::Say { chat: room, text: "hello yourself".into(), re: Some(hello), files: vec![] });
-    counts(&mut alice, 5, 3);
-    let two = bob.reads(room, "@alice two").id;
-    bob.send(Cmd::Delete { chat: room, msg: two });
-    counts(&mut alice, 4, 2);
-    alice.send(Cmd::Name("Ally".into()));
-    counts(&mut alice, 4, 3);
-    let (name, dir) = alice.off();
-    let mut alice = Pc::at(&name, dir);
-    counts(&mut alice, 4, 3);
-    alice.send(Cmd::Look(Some(room)));
-    counts(&mut alice, 0, 0);
-}

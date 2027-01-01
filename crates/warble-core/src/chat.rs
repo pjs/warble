@@ -423,9 +423,11 @@ impl Node {
                 }
             }
             What::Edit { of, text } => {
-                let by = self.store.op(self.places[room].room.n, of)?.map(|o| o.link.by);
-                if by.is_some_and(|d| self.places[room].room.person_of(&d) == Some(*who)) {
+                let p = &self.places[room];
+                let of_them = |o: &Op| p.room.person_of(&o.link.by) == Some(*who);
+                if let Some(msg) = self.store.op(p.room.n, of)?.filter(of_them) {
                     self.tell(Event::Retold { msg: *of, text: text.clone() });
+                    self.on_named_late(room, who, &msg, &op.hash)?;
                 }
             }
             What::EditAsk { .. } | What::Answer { .. } => self.note_files(room, &op.hash, who, what)?,
@@ -512,6 +514,43 @@ impl Node {
             p.came = p.around.is_some();
         }
         Ok(())
+    }
+
+    /// Someone changed a message, and now it names this person. They hear of it if they haven't read it yet, but not if they
+    /// have: nobody is called again and again with the same message.
+    fn on_named_late(&mut self, room: &Hash, who: &Hash, msg: &Op, edit: &Hash) -> Res {
+        let n = self.places[room].room.n;
+        let Some(What::Say { re, .. }) = &msg.what else { return Ok(()) };
+        if *who == self.me.id
+            || msg.seen
+            || msg.shows > self.now
+            || self.is_hidden(room, msg)
+            || self.tells(room) != Tell::Mentions
+        {
+            return Ok(());
+        }
+        let Some(now) = self.text_of(room, msg, None)? else { return Ok(()) };
+        let Some(was) = self.text_of(room, msg, Some(edit))? else { return Ok(()) };
+        // Only the newest change counts, and only if the message didn't name them before.
+        let newest = self.store.about(n, &msg.hash)?.into_iter().rfind(|o| matches!(o.what, Some(What::Edit { .. })));
+        if newest.is_some_and(|o| o.hash == *edit)
+            && self.is_at_me(room, &now, re.as_ref(), false)?
+            && !self.is_at_me(room, &was, re.as_ref(), false)?
+        {
+            self.tell_of(room, who, &msg.hash, &now, true);
+        }
+        Ok(())
+    }
+
+    /// What a message says since its author changed it, without one of the changes if asked.
+    fn text_of(&self, room: &Hash, msg: &Op, without: Option<&Hash>) -> Res<Option<String>> {
+        let Some(What::Say { text, .. }) = self.opened(room, msg) else { return Ok(None) };
+        let r = &self.places[room].room;
+        let who = r.person_of(&msg.link.by);
+        let edits = self.store.about(r.n, &msg.hash)?.into_iter().rev();
+        let mut theirs = edits.filter(|o| r.person_of(&o.link.by) == who && without != Some(&o.hash));
+        let new = theirs.find_map(|o| if let Some(What::Edit { text, .. }) = o.what { Some(text) } else { None });
+        Ok(Some(new.unwrap_or(text)))
     }
 
     /// Tells about the messages that had to wait because there were too many at once, and show by now.
@@ -855,9 +894,16 @@ impl Node {
         // What came in the same millisecond is in order already, and stays that way.
         v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
-            let new = self.store.count_unseen(self.places[r].room.n, self.now)?;
-            v.unread += new.iter().filter(|(d, _)| !self.is_hidden_from(r, d)).map(|(_, n)| n).sum::<u32>();
-            v.at += self.count_at_me(r)?;
+            let new = self.store.unseen(self.places[r].room.n, self.now)?;
+            for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
+                v.unread += 1;
+                if let Some(What::Say { re, ask, .. }) = &o.what
+                    && let Some(text) = self.text_of(r, o, None)?
+                    && self.is_at_me(r, &text, re.as_ref(), ask.is_some())?
+                {
+                    v.at += 1;
+                }
+            }
         }
         // Several waiting messages in a row share one line, under the last of them.
         for i in 1..v.msgs.len() {
