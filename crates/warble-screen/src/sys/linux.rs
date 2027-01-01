@@ -50,12 +50,15 @@ pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
         return Ok(Box::new((video, sound, p.session)));
     }
     let (video, pid) = x11::watch(what.id, what.cursor, slot)?;
-    let from = match pid {
-        Some(p) if what.kind != Kind::Screen => From::Program(p),
-        _ => From::All,
-    };
-    let sound = pipes::listen(from, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
+    let sound = whose(what.id, pid).ok_or_else(|| "it isn't known whose window it is".into());
+    let sound = sound.and_then(|from| pipes::listen(from, hear));
+    let sound = sound.map_err(|e| tracing::warn!("no sound: {e}")).ok();
     Ok(Box::new((video, sound)))
+}
+
+/// Whose sound goes with what is shared. All of it goes only with a whole screen.
+fn whose(id: &str, pid: Option<u32>) -> Option<From> {
+    if x11::is_screen(id) { Some(From::All) } else { pid.map(From::Program) }
 }
 
 struct Picked {
@@ -137,4 +140,16 @@ fn pick(cursor: bool, slot: Arc<Slot>) -> Res<Picked> {
         .map_err(say("portal"))?;
     let (node, remote) = rx.recv().map_err(say("portal"))??;
     Ok(Picked { node, remote, session: Session(Some(end)) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_never_takes_all_sound() {
+        assert!(matches!(whose("s:70", None), Some(From::All)));
+        assert!(matches!(whose("x:5:12", Some(12)), Some(From::Program(12))));
+        assert!(whose("x:5:0", None).is_none());
+    }
 }
