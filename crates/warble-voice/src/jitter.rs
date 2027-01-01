@@ -17,8 +17,14 @@ const END: u8 = 1;
 const SAMPLES: usize = 400;
 /// Nobody waits longer than this for a late packet, in milliseconds.
 const MOST: f64 = 250.0;
+/// What was heard right before the first word goes out together with it. This many units at the most are late for no other
+/// reason, and come this close together, in milliseconds.
+const OPENING: u32 = 3;
+const TOGETHER: f64 = 5.0;
 /// How long nothing may be missing until it isn't expected any more, in milliseconds.
 const CLEAN: f64 = 20_000.0;
+/// How much longer than it has to a sound may wait before a part of a unit is left out, in milliseconds.
+const SPARE: f64 = 1.0;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
@@ -57,9 +63,15 @@ pub struct Incoming {
     transit: VecDeque<f64>,
     base: f64,
     wait: f64,
+    /// How late the slowest of them was, compared with the quickest.
+    slowest: f64,
+    /// When they last began to talk: the first unit of it, and the time and the unit after the last packet of the opening.
+    opening: Option<(u32, f64, u32)>,
     /// Units in a row for which there was nothing.
     empty: u32,
     ended: bool,
+    /// Whether the newest packet that came says that silence follows.
+    over: bool,
     level: Level,
     /// The unit after the newest one that came, and when one was last skipped before it.
     newest: u32,
@@ -78,8 +90,11 @@ impl Incoming {
             transit: VecDeque::new(),
             base: 0.0,
             wait: 0.0,
+            slowest: 0.0,
+            opening: None,
             empty: 0,
             ended: true,
+            over: true,
             level: Level::Full,
             newest: 0,
             skipped: f64::NEG_INFINITY,
@@ -103,6 +118,7 @@ impl Incoming {
             self.early.clear();
             self.next = None;
             self.newest = 0;
+            self.over = true;
         }
         if self.next.is_some_and(|n| seq < n) {
             return;
@@ -114,6 +130,17 @@ impl Incoming {
         };
         if self.next.is_some() && seq > self.newest {
             self.skipped = now;
+        }
+        match self.opening {
+            Some((first, last, then)) if seq == then && seq <= first + OPENING && now - last < TOGETHER => {
+                // The one before had to wait for the first word, which says nothing about the line.
+                self.transit.pop_back();
+                self.opening = Some((first, now, seq + units as u32));
+            }
+            _ => self.opening = (self.over && seq >= self.newest).then_some((seq, now, seq + units as u32)),
+        }
+        if seq >= self.newest {
+            self.over = head & END != 0;
         }
         self.newest = self.newest.max(seq + units as u32);
         self.transit.push_back(late);
@@ -133,7 +160,8 @@ impl Incoming {
         let mut all: Vec<f64> = self.transit.iter().copied().collect();
         all.sort_by(f64::total_cmp);
         self.base = all[0];
-        let slow = all[(all.len() - 1) * 97 / 100];
+        let slow = all[(all.len() - 1) * 985 / 1000];
+        self.slowest = all[all.len() - 1] - self.base;
         // Repair data comes with the packets after, so there has to be time for one of those. The small ones also go over
         // relays, where nothing gets lost and there is nothing to wait for.
         let repair = match self.level {
@@ -222,9 +250,13 @@ impl Incoming {
                 && let Some(q) = self.next.and_then(|n| self.early.remove(&n))
             {
                 if self.dec.decode(&q.data, &mut fresh).is_ok() {
-                    squeeze(&mut fresh);
+                    squeeze(&mut fresh, UNIT, 0.5);
                 }
                 self.go_on(q.units, q.end);
+            } else {
+                // Less than a unit can go as well, but only what even the slowest packet wouldn't have needed.
+                let spare = ahead - (self.slowest - self.wait).max(0.0) - SPARE;
+                squeeze(&mut fresh, (spare.max(0.0) * 48.0) as usize, 0.8);
             }
         } else if self.ended {
             self.next = None;
@@ -282,12 +314,14 @@ impl Incoming {
     }
 }
 
-/// Leaves out one wave of a voice, where it repeats itself the most.
-fn squeeze(pcm: &mut Vec<f32>) {
+/// Leaves out one wave of a voice, where it repeats itself the most. It is never longer than `most` samples,
+/// and nothing happens if no wave is at least this much like the next, from 0 to 1.
+fn squeeze(pcm: &mut Vec<f32>, most: usize, same: f32) {
     let frames = pcm.len() / STEREO;
     const FADE: usize = 240;
-    const LAGS: std::ops::Range<usize> = 120..UNIT;
-    if frames < LAGS.end + FADE {
+    const LEAST: usize = 120;
+    let lags = LEAST..most.min(UNIT).min(frames.saturating_sub(FADE));
+    if lags.is_empty() {
         return;
     }
     let mono: Vec<f32> = pcm.chunks_exact(STEREO).map(|c| c[0] + c[1]).collect();
@@ -295,14 +329,14 @@ fn squeeze(pcm: &mut Vec<f32>) {
     let start = power(&mono[..FADE]);
     let alike = |lag: usize| {
         let there = &mono[lag..lag + FADE];
-        let same: f32 = mono[..FADE].iter().zip(there).map(|(a, b)| a * b).sum();
-        same / (start * power(there)).sqrt().max(1e-9)
+        let sum: f32 = mono[..FADE].iter().zip(there).map(|(a, b)| a * b).sum();
+        sum / (start * power(there)).sqrt().max(1e-9)
     };
-    let rough = LAGS.step_by(4).max_by(|a, b| alike(*a).total_cmp(&alike(*b))).unwrap_or(LAGS.start);
-    let near = rough.saturating_sub(3).max(LAGS.start)..(rough + 4).min(LAGS.end);
+    let rough = lags.clone().step_by(4).max_by(|a, b| alike(*a).total_cmp(&alike(*b))).unwrap_or(lags.start);
+    let near = rough.saturating_sub(3).max(lags.start)..(rough + 4).min(lags.end);
     let lag = near.max_by(|a, b| alike(*a).total_cmp(&alike(*b))).unwrap_or(rough);
     let quiet = start < FADE as f32 * 1e-5;
-    if !quiet && alike(lag) < 0.5 {
+    if !quiet && alike(lag) < same {
         return;
     }
     for i in 0..FADE {
@@ -384,6 +418,41 @@ mod tests {
         // The small packets don't wait for repair data while nothing is lost.
         let r = call(Level::Light, 0.0, 0.0);
         assert!(r.delay <= 30.0 + 40.0 + 5.0, "{} ms", r.delay);
+    }
+
+    #[test]
+    fn what_was_held_back_for_the_first_word_is_not_late() {
+        let pcm = hum(4000, 1);
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let mut b = Incoming::new().unwrap();
+        let mut behind = vec![];
+        let mut held = vec![];
+        for (i, c) in pcm.chunks(UNIT).enumerate() {
+            // Words of half a second, each with three units from before it that come all at once.
+            let (i, at) = (i as u32, i % 100);
+            let now = f64::from(i) * 10.0 + 20.0;
+            if at < 50 {
+                let mut p = vec![wrap(Level::Full, at == 49)];
+                e.encode(c, &mut p).unwrap();
+                held.push((i, p));
+            }
+            if at >= 3 {
+                held.drain(..).for_each(|(i, p)| b.put(i, &p, now));
+            }
+            for j in 0..4 {
+                let now = now + f64::from(j) * 2.5;
+                if b.take(&mut [0.0; 240], now)
+                    && (30..45).contains(&at)
+                    && let Some(n) = b.next
+                {
+                    behind.push(now - 20.0 - f64::from(n) * 10.0 + (b.pcm.len() + 240) as f64 / 96.0);
+                }
+            }
+        }
+        assert!(b.wait() <= 2.5, "{} ms", b.wait());
+        behind.sort_by(f64::total_cmp);
+        let most = behind[behind.len() * 9 / 10];
+        assert!(behind.len() > 2000 && most < 7.5, "{most} ms");
     }
 
     #[test]
