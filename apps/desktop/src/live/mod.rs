@@ -1065,4 +1065,24 @@ mod tests {
         }
         assert!(p.all.len() <= 100);
     }
+
+    /// Two pictures that were pasted can have the same name. What someone dropped is their own file.
+    #[test]
+    fn only_what_was_pasted_is_deleted() {
+        let dir = std::env::temp_dir().join(format!("warble-pasted-{}", std::process::id()));
+        let (one, two) = (pasted_file(&dir, "Picture.png"), pasted_file(&dir, "Picture.png"));
+        let (own, beside) = (dir.join("own").join("Picture.png"), pasted_dir(&dir).join("Picture.png"));
+        for f in [&one, &two, &own, &beside] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "a picture").unwrap();
+        }
+        for f in [&one, &own, &beside] {
+            forget_pasted(&dir, f);
+        }
+        assert!(!one.parent().unwrap().exists());
+        assert!(two.exists() && own.exists() && beside.exists());
+        forget_all_pasted(&dir);
+        assert!(!pasted_dir(&dir).exists() && own.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

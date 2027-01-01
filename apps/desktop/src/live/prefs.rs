@@ -144,8 +144,10 @@ mod tests {
         k.prefs.theme = Theme::Dark;
         k.prefs.keys[0].1 = "F8".into();
         k.saved.insert("ab".into(), "/tmp/x".into());
+        (k.mute, k.deaf) = (true, true);
         k.save(&dir);
         let l = Kept::load(&dir);
+        assert!(l.mute && l.deaf, "nobody is heard who was muted before");
         assert_eq!(l.prefs, k.prefs);
         assert_eq!(l.saved, k.saved);
         // A file from another version may lack things or have too many.
