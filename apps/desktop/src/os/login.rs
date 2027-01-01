@@ -48,7 +48,7 @@ mod sys {
     use windows::core::{HSTRING, PCWSTR, w};
 
     use super::{QUIET, exe};
-    use crate::os::{NAME, SCHEME};
+    use crate::os::{APP_ID, NAME, SCHEME};
 
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -168,6 +168,21 @@ mod sys {
             let _ = std::fs::remove_file(icon.with_file_name("warble.png"));
         }
         write(&id, Some("IconUri"), &icon.display().to_string());
+        last_log();
+    }
+
+    const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    /// What the installer writes down while it uninstalls Warble would stay for good. In Warble's folder, it goes with that.
+    /// Each update sets these entries anew.
+    fn last_log() {
+        let Some(root) = crate::os::rescue::root() else { return };
+        let key = format!(r"{UNINSTALL}\{APP_ID}");
+        for name in ["UninstallString", "QuietUninstallString"] {
+            if let Some(line) = super::with_log(&read(&key, Some(name)), &root.display().to_string()) {
+                write(&key, Some(name), &line);
+            }
+        }
     }
 }
 
@@ -360,10 +375,33 @@ pub fn is_right() -> bool {
     is_trial() || sys::is_right()
 }
 
+/// The line that uninstalls Warble, with a place for its log. Nothing if it has one, or isn't what the installer wrote.
+#[cfg(any(windows, test))]
+fn with_log(line: &str, root: &str) -> Option<String> {
+    let own = format!("\"{root}\\Update.exe\" --uninstall");
+    let plain = line.eq_ignore_ascii_case(&own) || line.eq_ignore_ascii_case(&format!("{own} --silent"));
+    plain.then(|| format!("{line} --log \"{root}\\uninstall.log\""))
+}
+
+/// The installer keeps a log for each program, and one for when it doesn't know which. That one and the folder are only
+/// Warble's if no other program has a log there.
+#[cfg(any(windows, test))]
+fn drop_logs(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join(format!("velopack_{}.log", super::APP_ID)));
+    let others = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    if others.map(|f| f.file_name()).all(|n| n == "velopack.log") {
+        let _ = std::fs::remove_file(dir.join("velopack.log"));
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Leaves nothing behind that leads to a program that is gone. What people said and who they are stays where it is.
 #[cfg(target_os = "windows")]
 pub fn before_uninstall(dir: &std::path::Path) {
     sys::forget();
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        drop_logs(&std::path::Path::new(&d).join("velopack"));
+    }
     // If Warble is installed again, nobody has taken it out of the programs that start with the computer.
     let mut kept = crate::live::prefs::Kept::load(dir);
     if std::mem::take(&mut kept.starts) {
@@ -387,6 +425,39 @@ pub fn links() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_last_log_goes_with_the_program() {
+        use super::with_log;
+        let root = r"C:\Users\Ana B\AppData\Local\io.github.pjs.warble";
+        let plain = format!(r#""{root}\Update.exe" --uninstall"#);
+        let log = format!(r#" --log "{root}\uninstall.log""#);
+        assert_eq!(with_log(&plain, root), Some(format!("{plain}{log}")));
+        assert_eq!(with_log(&format!("{plain} --silent"), root), Some(format!("{plain} --silent{log}")));
+        // Once is enough, and what someone else wrote stays.
+        for other in [format!("{plain}{log}"), String::new(), format!("{plain} --more")] {
+            assert_eq!(with_log(&other, root), None);
+        }
+        assert_eq!(with_log(&plain, r"D:\elsewhere"), None);
+    }
+
+    #[test]
+    fn logs_of_other_programs_stay() {
+        let dir = std::env::temp_dir().join(format!("warble-logs-{}", std::process::id()));
+        let own = format!("velopack_{}.log", crate::os::APP_ID);
+        let fill = |names: &[&str]| {
+            std::fs::create_dir_all(&dir).unwrap();
+            names.iter().for_each(|n| std::fs::write(dir.join(n), "").unwrap());
+        };
+        fill(&[&own, "velopack.log", "velopack_other.log"]);
+        super::drop_logs(&dir);
+        assert!(!dir.join(&own).exists());
+        assert!(dir.join("velopack.log").exists() && dir.join("velopack_other.log").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        fill(&[&own, "velopack.log"]);
+        super::drop_logs(&dir);
+        assert!(!dir.exists());
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_desktop_may_turn_it_off_in_the_file() {

@@ -59,7 +59,7 @@ pub fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use sys::{PUT_BACK, forget, is_there, prepare, run};
+pub use sys::{PUT_BACK, forget, is_there, prepare, root, run};
 
 #[cfg(windows)]
 mod sys {
@@ -87,7 +87,7 @@ mod sys {
     }
 
     /// The folder that holds the one of this version. It is only asked for in a copy that was installed.
-    fn root() -> Option<PathBuf> {
+    pub fn root() -> Option<PathBuf> {
         let current = exe()?.parent()?.to_owned();
         let root = current.parent()?.to_owned();
         (current.ends_with("current") && root.join("Update.exe").is_file()).then_some(root)
