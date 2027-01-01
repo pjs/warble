@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use velopack::locator::{LocationContext, VelopackLocatorConfig, auto_locate_app_manifest};
 use velopack::sources::UpdateSource;
@@ -21,7 +21,7 @@ use velopack::{UpdateCheck, UpdateManager, UpdateOptions, VelopackApp, VelopackA
 use warble_core::LAYOUT;
 use warble_core::papers::Shelf;
 use warble_ui::window::Waker;
-use warble_update::{Book, Channel, File, Found, LONGEST, List, Res, Web};
+use warble_update::{Book, Channel, File, Found, LONGEST, List, Res, Version, Web};
 
 use super::{DEV, News, tell};
 use crate::app::{Update, VERSION};
@@ -61,6 +61,8 @@ pub enum Stop {
     Full,
     /// Warble may not change anything in the folder that it is in.
     Shut,
+    /// Another program has one of Warble's files open. That one can't be replaced on Windows.
+    Held,
     Other,
 }
 
@@ -135,6 +137,9 @@ pub fn hooks(dir: &Path) {
         let _ = dir;
         let mut app = app;
         app.run();
+        // The installer starts the old version once more before it moves that away. That start ends in the line above.
+        #[cfg(windows)]
+        super::rescue::forget();
     }
 }
 
@@ -529,13 +534,15 @@ fn lacks(packages: &Path, need: u64) -> bool {
 }
 
 /// Takes away what is left of downloads and of older versions. The package that waits to be installed stays, and so may
-/// the one of this version, which can save most of the next download one day.
+/// the one of this version, which can save most of the next download one day. On Windows and macOS, another Warble of this
+/// person with other data may be using the same folder.
 fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
     let Ok((_, packages)) = place(dir) else { return };
-    let own = format!("{}-{VERSION}-", super::APP_ID);
-    let next = ready.map(|l| format!("{}-{}-", super::APP_ID, l.version));
+    let own = Version::parse(VERSION).ok();
     for f in std::fs::read_dir(&packages).into_iter().flatten().flatten() {
-        if is_left(&f.file_name().to_string_lossy(), with_own.then_some(&*own), next.as_deref()) {
+        let age = f.metadata().and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+        let (name, next) = (f.file_name(), ready.map(|l| &l.version));
+        if is_left(&name.to_string_lossy(), age.unwrap_or_default(), own.as_ref(), with_own, next) {
             let _ = std::fs::remove_file(f.path()).inspect_err(|e| log::info!("an old package stays: {e}"));
         }
     }
@@ -548,9 +555,55 @@ fn tidy(dir: &Path, ready: Option<&List>, with_own: bool) {
     }
 }
 
-fn is_left(name: &str, own: Option<&str>, next: Option<&str>) -> bool {
-    let stays = [own, next].into_iter().flatten().any(|s| name.starts_with(s));
-    name.ends_with(".partial") || name.ends_with(".nupkg") && !stays
+/// How long something that another copy may be waiting for stays.
+const OTHERS: Duration = Duration::from_hours(30 * 24);
+
+fn is_left(name: &str, age: Duration, own: Option<&Version>, with_own: bool, next: Option<&Version>) -> bool {
+    // A download that goes on was written to a moment ago.
+    if name.ends_with(".partial") {
+        return age > SILENT * 2;
+    }
+    let Some(name) = name.strip_suffix(".nupkg") else { return false };
+    let version = name.strip_prefix(super::APP_ID).and_then(|n| n.strip_prefix('-'));
+    let version = version.and_then(|n| n.strip_suffix("-full")?.strip_suffix(&kind())?.strip_suffix('-'));
+    let Some(version) = version.and_then(|v| Version::parse(v).ok()) else { return true };
+    if next == Some(&version) {
+        return false;
+    }
+    if own == Some(&version) {
+        return !with_own;
+    }
+    // One that is newer than what is ready here, or than this version, may be ready for another copy.
+    Some(&version) < next.or(own) || age > OTHERS
+}
+
+/// Whether another program has one of Warble's files open, which would only come out once Warble has ended. It may be a
+/// virus scanner that is done in a moment.
+#[cfg(windows)]
+fn is_held(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const IN_USE: i32 = 32;
+    let any = || {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).any(|p| {
+            // Programs that run are ended by the installer.
+            let is_program =
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
+            let alone = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&p);
+            !is_program && p.is_file() && alone().is_err_and(|e| e.raw_os_error() == Some(IN_USE))
+        })
+    };
+    (0..4).all(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        any()
+    })
+}
+
+#[cfg(not(windows))]
+fn is_held(_: &Path) -> bool {
+    false
 }
 
 /// Downloads a release and checks what comes out of it. Returns false if this copy doesn't replace itself, as when it was
@@ -614,6 +667,10 @@ fn install(dir: &Path, book: &mut Book, l: &List, args: &[String]) -> Result<(),
         Err(_) => Err(Stop::Other),
         Ok(_) if !may_replace() => Err(Stop::Shut),
         Ok((_, path)) if is_full(path) => Err(Stop::Full),
+        Ok(_) if super::login::exe().is_some_and(|e| e.parent().is_some_and(is_held)) => {
+            log::info!("another program has one of Warble's files open");
+            Err(Stop::Held)
+        }
         Ok((name, path)) => apply(dir, l, (name, path), args).inspect_err(|e| warn(e)).map_err(|_| Stop::Other),
     };
     if found.is_err() || r == Err(Stop::Shut) {
@@ -714,6 +771,8 @@ fn apply(dir: &Path, l: &List, (name, _): (&str, &Path), args: &[String]) -> Res
         FileName: name.to_owned(),
         ..VelopackAsset::default()
     };
+    #[cfg(windows)]
+    super::rescue::prepare();
     let m = manager(None, place(dir)?.0)?;
     #[cfg(target_os = "macos")]
     super::secret::hand_over(dir, &asset.Version);
@@ -731,17 +790,42 @@ mod tests {
 
     #[test]
     fn what_is_left_of_updates() {
-        let (own, next) = (Some("Warble-1.0.0-"), Some("Warble-1.1.0-"));
-        for (name, goes) in [
-            ("Warble-1.1.0-linux-x64-full.partial", true),
-            ("Warble-0.9.0-linux-x64-full.nupkg", true),
-            ("Warble-1.0.0-linux-x64-full.nupkg", false),
-            ("Warble-1.1.0-linux-x64-full.nupkg", false),
-            (".velopack_lock", false),
+        let v = |t: &str| Version::parse(t).unwrap();
+        let name = |v: &str| format!("{}-{v}-{}-full.nupkg", super::super::APP_ID, kind());
+        let (own, next, now) = (v("1.0.0"), v("1.1.0"), Duration::ZERO);
+        for (file, goes) in [
+            (name("0.9.0"), true),
+            (name("1.0.0"), false),
+            (name("1.0.5"), true),
+            (name("1.1.0"), false),
+            // Another copy has just got it.
+            (name("1.2.0"), false),
+            ("something.nupkg".into(), true),
+            (".velopack_lock".into(), false),
         ] {
-            assert_eq!(is_left(name, own, next), goes, "{name}");
+            assert_eq!(is_left(&file, now, Some(&own), true, Some(&next)), goes, "{file}");
         }
-        assert!(is_left("Warble-1.0.0-linux-x64-full.nupkg", None, next), "it goes when there is no other space");
+        assert!(is_left(&name("1.0.0"), now, Some(&own), false, Some(&next)), "it goes when there is no other space");
+        // A start of this copy doesn't take away what another one is about to install, or is downloading.
+        assert!(!is_left(&name("1.1.0"), now, Some(&own), true, None));
+        assert!(is_left(&name("1.1.0"), OTHERS * 2, Some(&own), true, None), "nobody waits for that long");
+        let partial = name("1.1.0").replace(".nupkg", ".partial");
+        assert!(!is_left(&partial, Duration::from_secs(20), Some(&own), true, None));
+        assert!(is_left(&partial, Duration::from_hours(1), Some(&own), true, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_another_program_has_open() {
+        let dir = std::env::temp_dir().join(format!("warble-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("LICENSE"), "text").unwrap();
+        assert!(!is_held(&dir));
+        let open = std::fs::File::open(dir.join("LICENSE")).unwrap();
+        assert!(is_held(&dir));
+        drop(open);
+        assert!(!is_held(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -26,6 +26,8 @@ mod notes;
 pub mod one;
 #[cfg(target_os = "macos")]
 mod opened;
+#[cfg(any(windows, test))]
+pub mod rescue;
 pub mod secret;
 mod tray;
 pub mod update;

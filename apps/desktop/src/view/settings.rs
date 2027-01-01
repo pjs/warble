@@ -540,11 +540,17 @@ pub fn starts_fresh() -> String {
     t!("It can’t open the rooms and messages you have here, so you’d start fresh. The old data stays on this computer.")
 }
 
+/// What to say after an update that couldn't be put in place.
+fn held() -> String {
+    t!("The last try didn’t work. Another program may be using Warble’s files.")
+}
+
 /// Why there is no new version here, or what to say if that isn't known.
 pub fn no_update(why: Stop, else_: String) -> String {
     match why {
         Stop::Full => t!("There isn’t enough free space to install the update"),
         Stop::Shut => t!("Warble isn’t allowed to replace itself in its folder"),
+        Stop::Held => held().trim_end_matches('.').to_owned(),
         Stop::Other => else_,
     }
 }
@@ -608,7 +614,7 @@ fn general(a: &App) -> El<App> {
             if a.update.keeps == Some(false) {
                 starts_fresh()
             } else if a.update.again {
-                t!("The last try didn’t work. Another program may be using Warble’s files.")
+                held()
             } else {
                 t!("Installs when you restart Warble.")
             },

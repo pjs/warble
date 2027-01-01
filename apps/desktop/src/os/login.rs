@@ -32,14 +32,14 @@ fn is_trial() -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub use sys::release;
+pub use sys::{drop_value, flush, release, write};
 
 #[cfg(target_os = "windows")]
 mod sys {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
-        RegSetKeyValueW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegFlushKey,
+        RegGetValueW, RegSetKeyValueW,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -59,6 +59,13 @@ mod sys {
         if r != ERROR_SUCCESS {
             log::warn!("the registry can't be written: {r:?}");
         }
+    }
+
+    /// Puts what was written on the disk now. Windows would do it some seconds later, which is too late if the computer
+    /// goes off before.
+    pub fn flush() {
+        // SAFETY: this key is always open.
+        let _ = unsafe { RegFlushKey(HKEY_CURRENT_USER) };
     }
 
     /// The half year that this Windows is from, such as `25H2`.
@@ -101,10 +108,14 @@ mod sys {
                 write(RUN, Some(NAME), &e);
             }
         } else {
-            let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
-            // SAFETY: both strings live until the call returns.
-            let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) };
+            drop_value(RUN, NAME);
         }
+    }
+
+    pub fn drop_value(key: &str, name: &str) {
+        let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+        // SAFETY: both strings live until the call returns.
+        let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) };
     }
 
     /// A text in the part of the registry that belongs to this user, or nothing if there is none.

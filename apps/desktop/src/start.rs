@@ -34,6 +34,9 @@ enum Want {
     /// Shows what another Warble has to say or ask before it has a window.
     #[cfg(not(windows))]
     Ask(String, bool),
+    /// An update was cut off, and there is no Warble in its place.
+    #[cfg(windows)]
+    PutBack(String),
     /// Making and trying bots.
     Bot(Vec<String>),
     Version,
@@ -80,6 +83,8 @@ fn read(args: &[String]) -> Want {
             "quit" => return Want::Quit,
             #[cfg(not(windows))]
             "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
+            #[cfg(windows)]
+            os::rescue::PUT_BACK => return Want::PutBack(args.next().unwrap_or_default().to_owned()),
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
@@ -377,6 +382,8 @@ pub fn run(args: &[String]) -> i32 {
         Want::Quit => return tell_first(&dir, "quit"),
         #[cfg(not(windows))]
         Want::Ask(text, question) => return os::ask::show(text, question),
+        #[cfg(windows)]
+        Want::PutBack(old) => return os::rescue::run(&old),
         Want::Bot(args) => {
             let places =
                 cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };

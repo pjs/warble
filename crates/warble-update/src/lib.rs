@@ -16,6 +16,8 @@
 mod book;
 mod signed;
 
+pub use semver::Version;
+
 pub use book::{Book, Found, Place, State, Web};
 pub use signed::{Channel, File, LONGEST, List, News, Notice, Signed};
 
