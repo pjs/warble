@@ -423,6 +423,16 @@ impl App {
         if matches!(self.dlg, Some(Dlg::JoinAs { .. })) {
             self.send(crate::cmd::Cmd::HoldInvite(None));
         }
+        // However it's closed, whoever waits at the other end hears that nothing comes of it.
+        match &self.dlg {
+            Some(Dlg::LinkDevice { .. } | Dlg::NewBot(NewBot { step: 2, .. })) => {
+                self.send(crate::cmd::Cmd::StopLinking);
+            }
+            Some(Dlg::NewBot(NewBot { step: 3, .. })) => {
+                self.send(crate::cmd::Cmd::AllowBot(false));
+            }
+            _ => {}
+        }
         self.dlg = None;
     }
 }

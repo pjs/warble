@@ -521,7 +521,8 @@ impl App {
     /// Another computer used the code. It may run the bot now.
     pub fn allow_bot(&mut self) {
         let Some(Dlg::NewBot(b)) = self.dlg.clone() else { return };
-        self.shut();
+        // Closing it with `shut` would say no.
+        self.dlg = None;
         let name = b.name.trim().to_owned();
         if !self.send(Cmd::AllowBot(true)) {
             let id = self.new_bot(&name, &b.host, false);

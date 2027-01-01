@@ -1010,6 +1010,36 @@ fn enter_answers_a_question() {
 }
 
 /// A linked device asks once whether it starts with the computer. It is signed in already, so there is no way back.
+/// Escape, the cross and a click beside do the same as Cancel: nobody at the other end waits for an answer.
+#[test]
+fn closing_says_no_to_the_other_computer() {
+    use crate::cmd::Cmd;
+    use warble_ui::{Key, Mods, Press};
+    let sent_by = |board: &str, close: &dyn Fn(&mut super::Screen)| {
+        let mut s = screen(board, SIZE, false).unwrap();
+        let sent = Rc::new(RefCell::new(vec![]));
+        let into = sent.clone();
+        s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+        close(&mut s);
+        s.show();
+        assert!(s.app.dlg.is_none(), "{board} stays open");
+        sent.take()
+    };
+    let escape = |s: &mut super::Screen| {
+        s.key(Press { key: Key::Escape, plain: None, mods: Mods::default(), repeat: false, text: None })
+    };
+    let cross = |s: &mut super::Screen| assert!(s.click("[role=dialog] >> [aria-label=Close]"));
+    for close in [&escape as &dyn Fn(&mut super::Screen), &cross] {
+        for board in ["link", "digits", "botcode"] {
+            assert!(matches!(&sent_by(board, close)[..], [Cmd::StopLinking]), "{board}");
+        }
+        assert!(matches!(&sent_by("botok", close)[..], [Cmd::AllowBot(false)]));
+    }
+    // A yes stays a yes.
+    let said = sent_by("botok", &|s| s.app.allow_bot());
+    assert!(matches!(&said[..], [Cmd::AllowBot(true)]));
+}
+
 #[test]
 fn a_linked_device_asks_about_its_start() {
     let mut s = screen("linkstay", SIZE, false).unwrap();

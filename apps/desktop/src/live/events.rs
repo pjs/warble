@@ -569,7 +569,7 @@ impl Live {
             }
             Linking::Done(name) => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
-                    a.shut();
+                    a.dlg = None;
                     let t = if name.is_empty() { t!("Device linked") } else { t!("{name} linked", name = name) };
                     a.toast(t).icon = Some("circle-check");
                 }
@@ -612,7 +612,7 @@ impl Live {
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
             Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
-                    a.shut();
+                    a.dlg = None;
                     a.fault(t!("The other device went away"));
                 }
             }

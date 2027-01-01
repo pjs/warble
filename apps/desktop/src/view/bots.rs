@@ -536,11 +536,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
                                 .kid(div("t3 sm").kid(b.host_about.clone())),
                         ),
                 );
-            let refuse = |a: &mut App, _: &mut warble_ui::Cx| {
-                a.send(Cmd::AllowBot(false));
-                a.shut();
-            };
-            Foot::new().no(t!("Don’t allow")).skip(refuse).ok(d, t!("Allow"), |a, _| a.allow_bot())
+            Foot::new().no(t!("Don’t allow")).ok(d, t!("Allow"), |a, _| a.allow_bot())
         }
         2 => dialog(t!("Type this on the other computer"), 460.0)
             .sub(t!(
@@ -555,10 +551,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
             .kid(div("row t3 sm").css("gap:8px").kid(ic("clock", 14.0)).kid(t!("Works once, for the next hour")))
             .foot(span("spin"))
             .foot(span("t2 sm f1").kid(t!("Waiting for the other computer")))
-            .foot(btn("g", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::AllowBot(false));
-                a.shut();
-            }))
+            .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
             .show(),
         1 => {
             let d = dialog(t!("Where should {name} be?", name = name), 440.0)

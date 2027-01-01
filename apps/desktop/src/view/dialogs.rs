@@ -1718,10 +1718,7 @@ fn link_device(a: &App, step: u8, as_words: bool, typed: &str) -> El<App> {
             .sub(t!("Your other device is showing them now. If it isn’t, press Cancel."))
             .kid(div("").css("padding:10px 0 2px").kid(digits(typed, |a, c, v| a.type_digits(c, v))))
             .foot(span("f1"))
-            .foot(btn("", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::StopLinking);
-                a.shut();
-            }))
+            .foot(btn("", t!("Cancel")).click(|a, _| a.shut()))
             .show();
     }
     let show = if as_words {
