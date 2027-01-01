@@ -766,15 +766,15 @@ impl Node {
 
     fn to_owner(&self, f: &Far) {
         for (d, k) in &self.known {
-            if Some(k.person) == self.account.bot && self.net.link(d).is_some() {
+            if Some(k.person) == self.account.bot && self.net.link(d).is_some() && !self.is_out(&k.person, d) {
                 self.send(d, &Wire::Bot(f.clone()));
             }
         }
     }
 
     pub fn on_link_for_bots(&mut self, d: &Hash) {
-        let who = self.known.get(d).map(|k| k.person);
-        if self.account.bot.is_some() && who == self.account.bot {
+        let who = self.known.get(d).map(|k| k.person).filter(|w| !self.is_out(w, d));
+        if self.account.bot.is_some() && who.is_some() && who == self.account.bot {
             if let Some(p) = self.places.values().find_map(|p| p.room.members().card(d).cloned()) {
                 let _ = self.store.set(&format!("owner {}", d.hex()), &p);
             }

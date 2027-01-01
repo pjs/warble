@@ -1071,6 +1071,7 @@ impl Room {
         let mut out = vec![];
         for p in list {
             if self.is_signed(&p)
+                && !self.is_from_taken_off(&p.what)
                 && let Some(who) = self.person_of(&p.what.by)
                 && self.note_profile(p.clone())
             {
@@ -1109,6 +1110,12 @@ impl Room {
         let knows = |p: &Peer| p.hello.as_ref().is_some_and(|h| h.links.contains(from));
         let lacks = |(d, p): &(&Hash, &Peer)| *d != from && l.device(d).is_some() && !knows(p);
         self.peers.iter().filter(lacks).map(|(d, _)| *d).collect()
+    }
+
+    /// Whether someone's device gave a name after they had taken it off. What it said before then still counts.
+    fn is_from_taken_off(&self, n: &Named) -> bool {
+        let l = self.list();
+        l.off.get(&n.by).is_some_and(|o| !o.moved) && l.last.get(&n.by).is_some_and(|(_, at)| n.at.ms > *at)
     }
 
     fn is_signed(&self, p: &Signed<Named>) -> bool {

@@ -438,6 +438,17 @@ impl Node {
         })
     }
 
+    /// Whether someone's device no longer speaks for them, as far as any of the rooms here knows: they took it away, or gave
+    /// up the identity that it has.
+    pub fn is_out(&self, who: &Hash, device: &Hash) -> bool {
+        self.is_taken_off(who, device) || self.places.values().any(|p| p.room.list().resets.contains_key(who))
+    }
+
+    /// The same for a device that this one may have a link to. For a while it still gets one, to hear what happened.
+    pub fn is_shut_out(&self, d: &Hash) -> bool {
+        self.known.get(d).is_some_and(|k| self.is_out(&k.person, d))
+    }
+
     /// Takes one of this person's devices off the list of a room, or makes sure that it never gets on it.
     pub fn take_off(&mut self, room: &Hash, card: Signed<DeviceGone>) -> Res {
         let done = self.removed_in(room, &card.what.device()).is_some();
