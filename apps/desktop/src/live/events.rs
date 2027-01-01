@@ -398,7 +398,7 @@ impl Live {
 
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let left = std::mem::take(&mut self.kept.linked) || a.view == View::App;
+        let step = first_step(a.view, a.step, std::mem::take(&mut self.kept.linked));
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -420,7 +420,6 @@ impl Live {
         k.dirty = true;
         super::forget_all_pasted(&self.dir);
         self.system.unsay_all();
-        let step = a.step;
         *a = App {
             os: a.os,
             size: a.size,
@@ -442,17 +441,10 @@ impl Live {
             update: a.update.clone(),
             view: View::Setup,
             filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
-            step: match step {
-                Step::Running => Step::Back,
-                Step::Opening => Step::Start,
-                _ => step,
-            },
+            step,
             hidden: a.hidden,
             ..App::default()
         };
-        if left {
-            a.step = Step::Start;
-        }
         if std::mem::take(&mut self.said.taken_off) {
             let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
             (t.icon, t.until) = (Some("log-out"), None);
@@ -1232,9 +1224,29 @@ impl Live {
     }
 }
 
+/// The page of the setup for when nobody is signed in any more. Whoever was past the setup starts at its beginning.
+fn first_step(view: View, step: Step, linked: bool) -> Step {
+    match step {
+        _ if linked || view != View::Setup => Step::Start,
+        Step::Running => Step::Back,
+        Step::Opening => Step::Start,
+        _ => step,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_out_starts_at_the_beginning() {
+        for view in [View::App, View::Settings, View::Room] {
+            assert_eq!(first_step(view, Step::Reach, false), Step::Start);
+        }
+        assert_eq!(first_step(View::Setup, Step::Reach, true), Step::Start);
+        assert_eq!(first_step(View::Setup, Step::Words, false), Step::Words);
+        assert_eq!(first_step(View::Setup, Step::Running, false), Step::Back);
+    }
 
     #[test]
     fn it_says_which_file_and_why() {

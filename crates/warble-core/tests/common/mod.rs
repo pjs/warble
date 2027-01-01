@@ -335,6 +335,7 @@ impl Drop for Pc {
 pub fn link(old: &mut Pc, name: &str) -> Pc {
     let mut new = Pc::new(name);
     new.until("nobody is here", |p| p.fresh);
+    let all = old.me.as_ref().unwrap().devices.len() + 1;
     old.send(Cmd::LinkOther);
     let words = old.hear("a code", |e| match e {
         Event::Linking(Linking::Code { words, .. }) => Some(words.join(" ")),
@@ -350,7 +351,7 @@ pub fn link(old: &mut Pc, name: &str) -> Pc {
     let its = format!("{name}'s PC");
     old.hear("it is linked", |e| matches!(e, Event::Linking(Linking::Done(n)) if *n == its).then_some(()));
     let id = old.id();
-    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == 2));
+    new.until("it is the same person", |p| p.me.as_ref().is_some_and(|m| m.id == id && m.devices.len() == all));
     // Only a person's own devices know what each of them is called.
     for p in [&mut new, old] {
         p.until("each has its name", |p| {

@@ -7,6 +7,7 @@ use common::{Pc, link};
 use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing};
 use warble_core::{Cmd, Event, Fail};
 use warble_crypto::Hash;
+use warble_net::pretend::set_cut;
 use warble_sync::log::{FileKind, Moment, What};
 use warble_sync::store::{Op, OpKind, Store};
 
@@ -861,6 +862,58 @@ fn back_past_someone_who_is_out() {
     cy.say(yard, "from him");
     assert_eq!(cy.reads(yard, "from her").who, id);
     new.reads(yard, "from him");
+}
+
+/// Two devices that don't reach each other, and each removes the other one. Whichever was removed first has to go, and
+/// the other one stays with all that it has, also for those who heard the later removal first.
+#[test]
+fn two_devices_remove_each_other() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    let (mut laptop, mut tower) = (link(&mut alice, "Laptop"), link(&mut alice, "Tower"));
+    for p in [&mut laptop, &mut tower] {
+        p.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+        p.until("it knows the others", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 3));
+    }
+    laptop.say(room, "one");
+    for p in [&mut alice, &mut bob, &mut tower] {
+        p.reads(room, "one");
+    }
+    let device = |p: &Pc| p.me.as_ref().unwrap().device;
+    let (here, gone, others) = (device(&alice), device(&laptop), [device(&laptop), device(&tower), device(&bob)]);
+    others.iter().for_each(|d| set_cut(here, *d, true));
+    alice.until("nobody is there", |p| {
+        !p.people[&bob.id()].online && p.me.iter().flat_map(|m| &m.devices).all(|d| d.here || !d.online)
+    });
+    alice.send(Cmd::RemoveDevice(gone));
+    alice.until("the laptop is out", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 2));
+    laptop.send(Cmd::RemoveDevice(here));
+    for p in [&mut laptop, &mut tower] {
+        p.until("the PC is out", |p| p.me.as_ref().is_some_and(|m| m.devices.len() == 2));
+    }
+    laptop.say(room, "two");
+    bob.reads(room, "two");
+    (alice.fresh, laptop.fresh, tower.fresh) = (false, false, false);
+    others.iter().for_each(|d| set_cut(here, *d, false));
+    laptop.until("it is signed out", |p| p.fresh);
+    for p in [&mut alice, &mut tower] {
+        p.until("two are left", |p| {
+            let names: Vec<_> = p.me.iter().flat_map(|m| &m.devices).map(|d| d.name.as_str()).collect();
+            names.len() == 2 && !names.contains(&"Laptop")
+        });
+    }
+    for (p, text) in [(&alice, "three"), (&tower, "four"), (&bob, "five")] {
+        p.say(room, text);
+    }
+    for p in [&mut alice, &mut tower, &mut bob] {
+        for t in ["three", "four", "five"] {
+            p.reads(room, t);
+        }
+    }
+    assert!(!alice.fresh && !tower.fresh);
 }
 
 /// A lost PC comes back after its person went on with the recovery code on a new one and took it off the list. The new
