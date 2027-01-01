@@ -922,11 +922,20 @@ fn sharing(a: &App) -> El<App> {
                 Some(t!("Only from what you share, not the rest of your {pc}.", pc = a.os.pc())),
                 |p, v| p.stream_sound = v,
             ),
-            switch(p.stream_cursor, t!("Show your cursor"), None, |p, v| p.stream_cursor = v),
+            switch(
+                p.stream_cursor,
+                t!("Show your cursor"),
+                a.pointer_waits.then(|| t!("This counts from your next stream.")),
+                |p, v| p.stream_cursor = v,
+            ),
             switch(
                 p.hardware,
                 t!("Use your graphics card"),
-                Some(t!("Keeps games running smoothly while you share.")),
+                Some(if a.card_fails {
+                    t!("Your graphics card can’t do this, so your processor does it.")
+                } else {
+                    t!("Keeps games running smoothly while you share.")
+                }),
                 |p, v| p.hardware = v,
             ),
         ])

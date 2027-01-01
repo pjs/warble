@@ -165,6 +165,15 @@ pub struct Slot {
     small: Mutex<Option<Small>>,
     /// It turned out to be a window, where the desktop lets someone pick and only then says what it is.
     window: AtomicBool,
+    pointer: Mutex<Pointer>,
+}
+
+/// Whether the mouse pointer is in the pictures.
+#[derive(Default)]
+struct Pointer {
+    shown: bool,
+    /// Changes it while the capture runs, where the system allows that.
+    set: Option<Box<dyn Fn(bool) + Send>>,
 }
 
 /// Says whether the window that is captured is minimized. The system gives no pictures of it then.
@@ -237,6 +246,24 @@ impl Slot {
         self.window.store(true, Ordering::Relaxed);
     }
 
+    /// The capture says how it began, and how that is changed.
+    #[cfg(any(feature = "capture", test))]
+    pub(crate) fn has_pointer(&self, shown: bool, set: Option<Box<dyn Fn(bool) + Send>>) {
+        *self.pointer.lock().unwrap_or_else(PoisonError::into_inner) = Pointer { shown, set };
+    }
+
+    /// Puts the mouse pointer into the pictures or leaves it out from now on. Returns whether it is like that.
+    pub(crate) fn show_pointer(&self, yes: bool) -> bool {
+        let mut p = self.pointer.lock().unwrap_or_else(PoisonError::into_inner);
+        if p.shown != yes
+            && let Some(set) = &p.set
+        {
+            set(yes);
+            p.shown = yes;
+        }
+        p.shown == yes
+    }
+
     pub(crate) fn is_window(&self) -> bool {
         self.window.load(Ordering::Relaxed)
     }
@@ -285,6 +312,19 @@ pub fn fit(size: (u32, u32), into: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pointer_comes_and_goes() {
+        let slot = Slot::default();
+        let (tx, told) = std::sync::mpsc::channel();
+        slot.has_pointer(true, Some(Box::new(move |yes| tx.send(yes).unwrap())));
+        // It is asked all the time, and passes on only what is new.
+        assert!([true, false, false, true].iter().all(|yes| slot.show_pointer(*yes)));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [false, true]);
+        slot.has_pointer(true, None);
+        assert!(!slot.show_pointer(false), "it can't be changed there");
+        assert!(slot.show_pointer(true));
+    }
 
     #[test]
     fn it_cuts_what_is_too_much() {

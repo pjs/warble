@@ -374,7 +374,11 @@ fn a_crowd() {
     let layers = vec![(1920, 1080, 60, 8000), (960, 540, 30, 1500)];
     all[x].send(Cmd::Show(Some(Showing { title: "Editor".into(), sound: true, layers, ..Showing::default() })));
     all[y].until("they see that something is shown", |p| {
-        p.rooms[&room].voice.iter().flat_map(|(_, t)| t).any(|t| t.who == ids[x] && t.shows.is_some() && !t.far)
+        p.rooms[&room]
+            .voice
+            .iter()
+            .flat_map(|(_, t)| t)
+            .any(|t| t.who == ids[x] && t.shows.is_some() && !t.far && !t.unfit)
     });
     all[y].send(Cmd::Watch { who: ids[x], level: 0, plays: 1, on: true });
     all[x].until("someone watches", |p| {

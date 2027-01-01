@@ -341,13 +341,13 @@ unsafe impl Sync for Stream {}
 
 struct Running {
     stream: Arc<Stream>,
-    /// Ends the thread that follows the size of the window.
-    end: Sender<()>,
+    /// To the thread that follows the size of the window: whether the pointer is to be in the picture. Nothing ends it.
+    tell: Sender<Option<bool>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.end.send(());
+        let _ = self.tell.send(None);
         let (tx, rx) = mpsc::channel();
         let done = RcBlock::new(move |_: *mut NSError| {
             let _ = tx.send(());
@@ -359,9 +359,10 @@ impl Drop for Running {
 }
 
 pub fn start(w: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
-    let (what, cursor) = (w.id.to_string(), w.cursor);
+    let (what, mut cursor) = (w.id.to_string(), w.cursor);
     let hear = Mutex::new(Some(hear));
     let name = what.clone();
+    let to = slot.clone();
     let made = content(move |c| {
         let (filter, size) = filter(c, &name).ok_or("it's gone")?;
         let hear = hear.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("asked twice")?;
@@ -400,22 +401,33 @@ pub fn start(w: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
     if let Some(e) = rx.recv_timeout(Duration::from_secs(5)).map_err(say("the screen"))? {
         return Err(e);
     }
-    let (end, ended) = mpsc::channel::<()>();
+    let (tell, told) = mpsc::channel();
+    let set = tell.clone();
+    let set = move |yes| {
+        let _ = set.send(Some(yes));
+    };
+    to.has_pointer(cursor, Some(Box::new(set)));
     let follow = stream.clone();
     std::thread::Builder::new()
         .name("size".into())
         .spawn(move || {
             let mut now = size;
-            while ended.recv_timeout(Duration::from_secs(1)) == Err(mpsc::RecvTimeoutError::Timeout) {
-                let what = what.clone();
-                let Ok(Some(size)) = content(move |c| filter(c, &what).map(|f| f.1)) else { continue };
-                if size != now && size.0 >= 16 && size.1 >= 16 {
-                    now = size;
-                    // SAFETY: a stream takes new settings at any time.
-                    unsafe { follow.0.updateConfiguration_completionHandler(&settings(size, true, cursor), None) };
+            loop {
+                match told.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Some(yes)) => cursor = yes,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let what = what.clone();
+                        match content(move |c| filter(c, &what).map(|f| f.1)) {
+                            Ok(Some(size)) if size != now && size.0 >= 16 && size.1 >= 16 => now = size,
+                            _ => continue,
+                        }
+                    }
+                    _ => break,
                 }
+                // SAFETY: a stream takes new settings at any time.
+                unsafe { follow.0.updateConfiguration_completionHandler(&settings(now, true, cursor), None) };
             }
         })
         .map_err(say("size"))?;
-    Ok(Box::new(Running { stream, end }))
+    Ok(Box::new(Running { stream, tell }))
 }

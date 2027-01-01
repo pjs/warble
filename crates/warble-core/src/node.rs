@@ -88,6 +88,8 @@ pub struct Place {
     pub beats: HashMap<Hash, (Beat, Instant)>,
     /// Whom each device in voice only reaches through a public relay.
     pub far: HashMap<Hash, (Vec<Hash>, Instant)>,
+    /// How those who share a stream pack it. Early versions don't say.
+    pub packing: HashMap<Hash, (u8, Instant)>,
     /// How many messages are on the screen: the newest ones, or those before the one in `around`, and `after` it.
     pub loaded: usize,
     pub after: usize,
@@ -131,6 +133,7 @@ impl Place {
             kind,
             beats: HashMap::new(),
             far: HashMap::new(),
+            packing: HashMap::new(),
             loaded: PAGE,
             after: PAGE,
             around: None,

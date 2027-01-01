@@ -135,6 +135,9 @@ pub fn tag(h: &Hash) -> Tag {
     h.0[..8].try_into().expect("a hash is longer")
 }
 
+/// The way streams are packed. It goes up with every change after which older versions can't show them any more.
+pub const PACKING: u8 = 1;
+
 /// What the first byte of a packet says.
 const FOR_YOU: u8 = 1;
 const PASS_ON: u8 = 2;

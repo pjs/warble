@@ -18,6 +18,7 @@ use warble_sync::store::Op;
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
 use crate::chat::lines;
+use crate::media::PACKING;
 use crate::node::{Node, Place, clock, cx};
 use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
@@ -103,6 +104,9 @@ impl Node {
             version: VERSION,
             notice: self.papers.notice(),
         };
+        if beat.voice.as_ref().is_some_and(|v| v.shows.is_some()) {
+            self.signal(room, &Signal::Packing(PACKING), signed);
+        }
         self.signal(room, &Signal::Beat(beat), signed);
     }
 
@@ -179,6 +183,7 @@ impl Node {
                 self.dirty.rooms.insert(*id);
             }
             p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
+            p.packing.retain(|d, (_, t)| p.beats.contains_key(d) || t.elapsed() < AROUND);
         }
         // A name that was only given at a door is said in the room as well. Right after the start is too early: if the
         // files here are an old copy, the others have to say so before anything new is written.
@@ -659,6 +664,14 @@ impl Node {
             }
             Signal::Far(all) => {
                 self.on_far(room, from, all);
+                Ok(())
+            }
+            Signal::Packing(n) => {
+                if let Some(p) = self.places.get_mut(room)
+                    && p.packing.insert(from, (n, Instant::now())).is_none_or(|(was, _)| was != n)
+                {
+                    self.dirty.rooms.insert(*room);
+                }
                 Ok(())
             }
             _ => Ok(()),

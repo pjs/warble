@@ -455,6 +455,8 @@ pub struct Talker {
     pub shows: Option<Showing>,
     /// Only a public relay leads to them, and streams don't go that way.
     pub far: bool,
+    /// Their version of Warble packs streams in another way, so none of the pictures can be shown.
+    pub unfit: bool,
     pub watches: Vec<Hash>,
     /// Only watching a stream.
     pub watching: bool,

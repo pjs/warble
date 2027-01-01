@@ -215,6 +215,8 @@ pub struct Stream {
     pub watched_by: Vec<Id>,
     /// Only a public relay leads to them, so no picture comes.
     pub far: bool,
+    /// Their version of Warble doesn't fit this one, so no picture comes.
+    pub unfit: bool,
     /// The window that is shared is minimized, so its picture stands still.
     pub small: bool,
     pub video: Option<Arc<dyn Video>>,

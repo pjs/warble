@@ -162,6 +162,10 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
                     // The last picture may still be there, and these words have to be read over it.
                     Some(div("far").cls_if(s.still.is_some(), "dim").kid(l))
                 }
+                // Whatever plays does fit, also when nobody has said so yet.
+                _ if s.unfit && s.video.as_ref().is_none_or(|v| v.serial() == 0) => {
+                    Some(div("far dim").kid(t!("Update Warble on both computers to watch this.")))
+                }
                 (_, true) if &**u == ME => {
                     Some(div("far dim").kid(t!("This window is minimized, so the others see its last picture.")))
                 }

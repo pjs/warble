@@ -91,7 +91,10 @@ pub fn encoder(plan: Plan, plays: Plays, safe: bool) -> Res<Box<dyn Encode>> {
         if has_card() && !safe && !is_broken(codec) {
             let plan = Plan { kbps: rate(codec, plan.kbps), ..plan };
             match card(plan, codec).and_then(|e| prove(e, plan)) {
-                Ok(e) => return Ok(e),
+                Ok(e) => {
+                    INSTEAD.store(false, Relaxed);
+                    return Ok(e);
+                }
                 Err(e) => {
                     let name = if codec == AV1 { "AV1" } else { "H.264" };
                     tracing::info!("the graphics card can't make {name}: {e}");
@@ -100,6 +103,7 @@ pub fn encoder(plan: Plan, plays: Plays, safe: bool) -> Res<Box<dyn Encode>> {
             }
         }
     }
+    INSTEAD.store(has_card(), Relaxed);
     Ok(Box::new(Encoder::new(plan)?))
 }
 
@@ -123,6 +127,14 @@ pub fn is_broken(codec: u8) -> bool {
 
 pub fn broke(codec: u8) {
     BROKEN.fetch_or(1 << codec, Relaxed);
+}
+
+/// The last encoder is one on the processor, although the graphics card was allowed.
+static INSTEAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the graphics card may be used but has turned out not to work, so that the processor does it.
+pub fn card_fails() -> bool {
+    has_card() && INSTEAD.load(Relaxed)
 }
 
 /// Drivers differ a lot, so an encoder has to show that every Warble can read what it makes.
