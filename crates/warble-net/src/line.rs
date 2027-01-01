@@ -665,7 +665,10 @@ mod tests {
             let (out, into, there) = (c.clone(), c.clone(), came[i].clone());
             tokio::spawn(async move {
                 let mut s = out.open_uni().await.unwrap();
-                while s.write_all(&[7; 1000]).await.is_ok() {
+                // A short break lasts much longer on Windows, and as much has to go out there.
+                let mut last = Instant::now();
+                while s.write_all(&vec![7; 1000 * last.elapsed().as_millis().clamp(1, 20) as usize]).await.is_ok() {
+                    last = Instant::now();
                     tokio::time::sleep(MS).await;
                 }
             });

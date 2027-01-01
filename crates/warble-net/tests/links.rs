@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Incoming, Lead, MemberRelay, Net, Options, Peer, Talk, Way};
+use warble_net::{Event, Here, Incoming, Lead, Link, MemberRelay, Net, Options, Peer, Talk, Way};
 
 struct Dev {
     net: Net,
@@ -103,15 +103,20 @@ async fn a_flood_leaves_room_for_others() {
         me.next("link", up).await;
     }
     let links = [bad.next("link", up).await, good.next("link", up).await];
-    // Nobody takes them out for a while.
-    for _ in 0..200 {
-        (0..50).for_each(|_| links[0].packet(Bytes::from_static(b"junk")));
-        tokio::time::sleep(Duration::from_millis(3)).await;
-    }
-    for _ in 0..100 {
-        links[1].packet(Bytes::from_static(b"voice"));
-        tokio::time::sleep(Duration::from_millis(3)).await;
-    }
+    // Nobody takes them out for a while. That has to be as long everywhere, and a short break lasts five times as long on
+    // Windows.
+    let send = async |link: &Link, what: &'static [u8], all: u128, over: u128| {
+        let (began, mut sent) = (std::time::Instant::now(), 0);
+        while sent < all {
+            while sent < all && sent <= began.elapsed().as_millis() * all / over {
+                link.packet(Bytes::from_static(what));
+                sent += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    send(&links[0], b"junk", 10_000, 600).await;
+    send(&links[1], b"voice", 100, 300).await;
     let (mut junk, mut voice) = (0, 0);
     while let Ok(Some((_, b))) = timeout(Duration::from_millis(300), me.inc.packets.recv()).await {
         *if b == "voice" { &mut voice } else { &mut junk } += 1;
