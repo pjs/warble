@@ -416,6 +416,10 @@ const MANY: usize = 1000;
 /// The size of a piece of history, about.
 const PIECE: usize = 256 * 1024;
 const LINE: usize = 200;
+/// So many more messages than the one that is missing are asked for at a time after a chain went two ways.
+const BESIDE: u64 = 50;
+/// A device needs a new key after the first clash, so it never gets to this many ways honestly.
+const WAYS: usize = 8;
 /// Stands before the links in a hello if they are only those that changed.
 const CHANGED: Hash = Hash::ZERO;
 /// Stands before them if they are all.
@@ -507,6 +511,10 @@ pub struct Room {
     notes: HashMap<Hash, Signed<Note>>,
     line: Vec<Hash>,
     chains: HashMap<Hash, Chain>,
+    /// The other ways that chains went.
+    ways: Vec<Way>,
+    /// The ends of chains that went two ways, where all of the one that is the chain here has come.
+    followed: HashMap<Hash, Hash>,
     /// Where this device's own chain ended when it took this room off itself before. It goes on from there.
     past: Option<(u64, Hash)>,
     paces: HashMap<Hash, Pace>,
@@ -581,6 +589,37 @@ fn news(told: &mut Vec<Hash>, links: Vec<Hash>, all: bool) -> Vec<Hash> {
     let changed: Vec<Hash> = std::iter::once(CHANGED).chain(old.symmetric_difference(&new).copied()).collect();
     if all || changed.len() > links.len() { std::iter::once(ALL).chain(links).collect() } else { changed }
 }
+
+/// Whether someone's history was cleared for the time from which an operation is.
+fn is_cleared(list: &List, who: Option<Hash>, l: &Link) -> bool {
+    let is_in = |a: i64, b: i64| (a..=b).contains(&l.at.ms) || l.at.ms > b && is_before(list, l, b);
+    list.cleared.iter().any(|(p, a, b)| Some(*p) == who && is_in(*a, *b))
+}
+
+/// Where a device wrote something else in the place of what others had from it already, as it does once an older copy of its
+/// data was put back, its chain goes two ways. This is where the one ends that isn't the chain here.
+#[derive(Clone, Serialize, Deserialize)]
+struct Way {
+    device: Hash,
+    place: u64,
+    top: Hash,
+    sig: Signature,
+    /// Everything is here down to where the two part. Until then it isn't certain either that this is another way. Where the
+    /// chain here ended before something further up came may turn out to be a part of it.
+    whole: bool,
+}
+
+/// How far one gets on the way back from an end of a chain.
+enum Back {
+    /// This place is missing.
+    Lost(u64),
+    /// Everything is here from this place on, where the ways part.
+    Whole(u64),
+    /// It isn't an end of this chain.
+    Wrong,
+}
+
+const WAYS_KEPT: &str = "other ways";
 
 /// A hash of the last messages of everyone.
 fn sum(tops: &[(Hash, u64, Hash)]) -> Hash {
@@ -712,6 +751,8 @@ impl Room {
         let past = cx.store.get::<(Hash, u64, Hash)>(&past(&members.room())).ok().flatten();
         Self {
             past: past.filter(|(d, ..)| *d == cx.me.device).map(|(_, place, top)| (place, top)),
+            ways: cx.store.room_get(n, WAYS_KEPT).ok().flatten().unwrap_or_default(),
+            followed: HashMap::new(),
             id: members.room(),
             n,
             members,
@@ -1605,9 +1646,10 @@ impl Room {
         Hash::of("warble notes", &[&pack(&all)])
     }
 
-    /// The last message of each device that is here.
+    /// The last message of each device that is here, and of each other way that its chain went.
     fn tops(&self) -> Vec<(Hash, u64, Hash)> {
-        self.chains.iter().filter_map(|(d, c)| Some((*d, c.end()?, c.top?))).collect()
+        let chains = self.chains.iter().filter_map(|(d, c)| Some((*d, c.end()?, c.top?)));
+        chains.chain(self.ways.iter().filter(|w| w.whole).map(|w| (w.device, w.place, w.top))).collect()
     }
 
     /// Tells one peer or all of them which messages are here. In a big room that is only a hash of the last ones, since
@@ -2980,7 +3022,10 @@ impl Room {
                     return Ok(false);
                 }
                 let place = item.link.place;
-                if cx.store.together(|| self.fit(cx, &[item], Some(&sig), true))? {
+                let items = [item];
+                let fits = cx.store.together(|| self.fit(cx, &items, Some(&sig), true))?;
+                self.keep_beside(cx, from, m.from, &items, Some(&sig))?;
+                if fits {
                     let end = self.chains.get(&m.from).and_then(Chain::end);
                     if end == Some(place) {
                         self.send(from, Msg::Got { device: m.from, place });
@@ -3051,10 +3096,14 @@ impl Room {
                 self.send_history(from, &what)?;
             }
             History::Have { tops, holes } => {
-                let mut want = vec![];
+                let mut want: Vec<(Hash, u64, u64)> = vec![];
                 let theirs = sum(&tops);
                 for (device, place, hash) in tops.into_iter().take(5000) {
                     if place > i64::MAX as u64 - 1 || self.members.device(&device).is_none() {
+                        continue;
+                    }
+                    // Whoever is asked for a chain also gives the other ways it went.
+                    if want.iter().any(|w| w.0 == device && w.2 >= place) {
                         continue;
                     }
                     let own = device == cx.me.device;
@@ -3070,6 +3119,14 @@ impl Room {
                     if let Some((lo, hi)) = self.gap(device, place) {
                         want.push((device, lo, hi));
                     } else if clash {
+                        let whole = self.followed.get(&device) == Some(&hash)
+                            || self.ways.iter().any(|w| w.whole && w.top == hash);
+                        if whole || !self.has_clash(&device) {
+                            continue;
+                        }
+                        if let Back::Lost(p) = self.follow(cx, device, place, hash)? {
+                            want.push((device, p.saturating_sub(BESIDE), p));
+                        }
                         continue;
                     } else if cx.store.at_place(self.n, &device, place)?.is_some_and(|(h, _)| h != hash) {
                         // The same place, but something else stands there. Ask for theirs with its signature.
@@ -3110,6 +3167,9 @@ impl Room {
                     let nothing = Stretch { device, items: vec![], sig: None, floor: false, top: hi };
                     let s = self.stretch(cx, device, lo, hi, &since)?.unwrap_or(nothing);
                     self.send_history(from, &History::Run(Box::new(s)))?;
+                    for s in self.other_ways(cx, device, lo, hi, &since)? {
+                        self.send_history(from, &History::Run(Box::new(s)))?;
+                    }
                 }
             }
             History::Run(s) => self.on_run(cx, from, *s)?,
@@ -3146,7 +3206,7 @@ impl Room {
     fn item(&self, cx: Cx, h: &Hash) -> Result<Option<Item>> {
         let Some(op) = cx.store.op(self.n, h)? else { return Ok(None) };
         let l = op.link;
-        Ok(cx.store.stretch(self.n, &l.by, l.place, l.place, 2)?.into_iter().find(|i| i.link.hash() == *h))
+        Ok(cx.store.stretch(self.n, &l.by, l.place, l.place, 100)?.into_iter().find(|i| i.link.hash() == *h))
     }
 
     /// From when on a device may see what was said. In a direct message both have been there from the start, and what one
@@ -3217,7 +3277,16 @@ impl Room {
         let (first, sure) = self.first_for(cx, &device, since)?;
         let start = first.unwrap_or(u64::MAX);
         let (mut items, mut size) = (vec![], 0);
+        // More than one operation can claim a place after a clash. Only those of one way travel together.
+        let mut next = match (c.end(), c.top) {
+            (Some(end), Some(top)) if c.clash.is_some() => self.stands_at(cx, (end, top), hi)?,
+            _ => None,
+        };
         for i in cx.store.stretch(self.n, &device, lo.max(start.min(i64::MAX as u64)), hi, 2000)? {
+            if next.is_some_and(|h| h != i.link.hash()) {
+                continue;
+            }
+            next = Some(i.link.prev);
             size += 300 + i.body.as_ref().map_or(0, |b| b.len());
             items.push(i);
             if size > PIECE {
@@ -3225,9 +3294,10 @@ impl Room {
             }
         }
         items.reverse();
-        // Two operations can claim one place after a clash. Only the first that came here travels in a run.
-        items.dedup_by_key(|i| i.link.place);
-        let floor = sure && items.first().map_or(start > lo, |i| i.link.place <= start);
+        // The other way may have something newer in an earlier place.
+        let early = items.iter().take_while(|i| since.ms > 0 && i.link.at.ms < since.ms).count();
+        items.drain(..early);
+        let floor = sure && (early > 0 || items.first().map_or(start > lo, |i| i.link.place <= start));
         let sig = c.sig.clone().filter(|_| c.end() == Some(hi));
         Ok(Some(Stretch { device, items, sig, floor: floor && start > 0, top: hi }))
     }
@@ -3253,7 +3323,9 @@ impl Room {
         let top = self.chains.get(&s.device).and_then(Chain::end).unwrap_or(0).max(last);
         let parts = |r: &Self| r.chains.get(&s.device).map(|c| c.parts.clone()).unwrap_or_default();
         let had = parts(self);
-        if !cx.store.together(|| self.fit(cx, &s.items, s.sig.as_ref(), false))? {
+        let fits = cx.store.together(|| self.fit(cx, &s.items, s.sig.as_ref(), false))?;
+        self.keep_beside(cx, from, s.device, &s.items, s.sig.as_ref())?;
+        if !fits {
             return Ok(());
         }
         if s.floor {
@@ -3407,8 +3479,195 @@ impl Room {
         if let Some(sig) = &s.sig {
             return Ok(key.check(Use::Operation, &hash.0, sig).is_ok());
         }
-        let next = cx.store.at_place(self.n, &s.device, last.place + 1)?;
-        Ok(next.is_some_and(|(_, l)| l.prev == hash))
+        // After a clash there can be more than one.
+        let next = cx.store.stretch(self.n, &s.device, last.place + 1, last.place + 1, 10)?;
+        Ok(next.iter().any(|i| i.link.prev == hash))
+    }
+
+    /// Whether a chain went two ways and both count. Once someone took the device out, only what is in the chain does.
+    fn has_clash(&self, device: &Hash) -> bool {
+        let list = self.list();
+        self.chains.get(device).is_some_and(|c| c.clash.is_some())
+            && self.members.device(device).is_some_and(|d| list.members.contains_key(&d.person))
+            && (list.device(device).is_some() || list.off.get(device).is_some_and(|o| o.moved))
+    }
+
+    /// Goes back along a way that a chain went, from its last place until the two meet. All of that was written by the same
+    /// person, so it is kept as well, though the chain doesn't go on after a clash, neither here nor there.
+    fn follow(&self, cx: Cx, device: Hash, top: u64, end: Hash) -> Result<Back> {
+        let Some(c) = self.chains.get(&device) else { return Ok(Back::Wrong) };
+        let last = self.list().last.get(&device).map_or(u64::MAX, |(end, _)| *end);
+        let (mut place, mut hash) = (top, end);
+        loop {
+            match cx.store.op(self.n, &hash)? {
+                None if place >= last => return Ok(Back::Wrong),
+                // What is before the floor isn't for this device.
+                None if place < c.floor => return Ok(Back::Whole(place + 1)),
+                None => return Ok(Back::Lost(place)),
+                Some(o) if o.link.by != device || o.link.place != place => return Ok(Back::Wrong),
+                Some(_) if place == 0 || self.is_shared(cx, &device, place)? => return Ok(Back::Whole(place)),
+                Some(o) => (place, hash) = (place - 1, o.link.prev),
+            }
+        }
+    }
+
+    /// Whether all ways that a chain went have the same at a place, as they do before the first place where they differ.
+    fn is_shared(&self, cx: Cx, device: &Hash, place: u64) -> Result<bool> {
+        let here = self.chains.get(device).is_some_and(|c| c.has(place) && c.clash.is_none_or(|p| place < p));
+        Ok(here && cx.store.stretch(self.n, device, place, place, 2)?.len() == 1)
+    }
+
+    /// What stands at a place of the way that ends with `top`.
+    fn stands_at(&self, cx: Cx, (mut top, mut hash): (u64, Hash), place: u64) -> Result<Option<Hash>> {
+        if place > top || top - place > 10_000 {
+            return Ok(None);
+        }
+        while top > place {
+            let Some(o) = cx.store.op(self.n, &hash)? else { return Ok(None) };
+            (top, hash) = (top - 1, o.link.prev);
+        }
+        Ok(Some(hash))
+    }
+
+    /// After a clash, keeps what goes the other way beside the chain that is here, and asks for the rest of it.
+    fn keep_beside(&mut self, cx: Cx, from: Hash, device: Hash, items: &[Item], sig: Option<&Signature>) -> Result<()> {
+        let Some(last) = items.last().filter(|_| self.has_clash(&device)) else { return Ok(()) };
+        let (first, end) = (items[0].link.place, (last.link.place, last.link.hash()));
+        let list = self.list().clone();
+        let gone = list.last.get(&device).map_or(u64::MAX, |(end, _)| *end);
+        if end.0 >= gone {
+            return Ok(());
+        }
+        if let Some(sig) = sig {
+            let main = self.chains.get(&device).and_then(|c| Some((c.end()?, c.top?)));
+            let known = self.ways.iter().filter(|w| w.device == device).map(|w| (w.place, w.top));
+            let mut new = true;
+            for w in main.into_iter().chain(known) {
+                new = new && self.stands_at(cx, w, end.0)? != Some(end.1);
+            }
+            if new {
+                // One that goes on from another takes its place.
+                let prev = |w: &Way| items.iter().any(|i| i.link.prev == w.top);
+                let mut ways = self.ways.clone();
+                ways.retain(|w| w.device != device || !prev(w));
+                if ways.iter().filter(|w| w.device == device).count() >= WAYS {
+                    return Ok(());
+                }
+                ways.push(Way { device, place: end.0, top: end.1, sig: sig.clone(), whole: false });
+                cx.store.room_set(self.n, WAYS_KEPT, &ways)?;
+                self.ways = ways;
+            }
+        }
+        let who = self.person_of(&device);
+        let own = who == self.person_of(&cx.me.device);
+        let new = cx.store.together(|| {
+            let mut new = vec![];
+            for i in items {
+                let (l, hash) = (&i.link, i.link.hash());
+                if cx.store.op(self.n, &hash)?.is_some() {
+                    continue;
+                }
+                let mut i = i.clone();
+                if is_cleared(&list, who, l) || i.body.is_some() && cx.store.is_dead(self.n, &hash)? {
+                    i.body = None;
+                    cx.store.bury(self.n, &hash)?;
+                }
+                let shows = if l.at.ms > cx.now + AHEAD { l.at.ms - AHEAD } else { l.said().min(cx.now) };
+                self.store_item(cx, &i, shows, own, true)?;
+                if let Some(what) = i.body.as_ref().and_then(|b| read_body(b)) {
+                    self.carry_out(cx, l, &what)?;
+                }
+                new.push(hash);
+            }
+            Ok::<_, RoomError>(new)
+        })?;
+        if !new.is_empty() {
+            self.event(Event::Ops(new));
+        }
+        // The chain here may have got pieces of both ways, if there was a hole in it where they part.
+        let main = self.chains.get(&device).and_then(|c| Some((c.end()?, c.top?)));
+        let mut done = true;
+        if let Some((end, top)) = main.filter(|(_, top)| self.followed.get(&device) != Some(top)) {
+            match self.follow(cx, device, end, top)? {
+                Back::Lost(p) => {
+                    done = false;
+                    self.ask_beside(cx, from, device, first, p)?;
+                }
+                Back::Whole(from) => {
+                    let c = self.chains.entry(device).or_default();
+                    c.add(from, end);
+                    cx.store.save_chain(self.n, &device, c)?;
+                    self.followed.insert(device, top);
+                }
+                Back::Wrong => {}
+            }
+        }
+        let mut whole = false;
+        for w in self.ways.clone().iter().filter(|w| w.device == device && !w.whole) {
+            match self.follow(cx, device, w.place, w.top)? {
+                Back::Lost(p) => self.ask_beside(cx, from, device, first, p)?,
+                _ if !done => {}
+                Back::Whole(_) if main.map_or(Ok(None), |m| self.stands_at(cx, m, w.place))? != Some(w.top) => {
+                    whole = true;
+                    self.ways.iter_mut().filter(|o| o.top == w.top).for_each(|o| o.whole = true);
+                }
+                _ => {
+                    whole = true;
+                    self.ways.retain(|o| o.top != w.top);
+                }
+            }
+        }
+        if whole {
+            cx.store.room_set(self.n, WAYS_KEPT, &self.ways)?;
+            // Now others can get it here.
+            self.have_due = Some(self.have_due.unwrap_or(i64::MAX).min(cx.tick + 300));
+        }
+        Ok(())
+    }
+
+    /// Asks for what is missing on one of the ways of a chain, unless it should have come just now.
+    fn ask_beside(&mut self, cx: Cx, from: Hash, device: Hash, first: u64, lost: u64) -> Result<()> {
+        if lost >= first {
+            return Ok(());
+        }
+        self.want(cx, from, vec![(device, lost.saturating_sub(BESIDE), lost)])
+    }
+
+    /// Remembers where a chain ended before something further up came. What comes in between may show that it went two ways.
+    fn note_end(&mut self, cx: Cx, device: Hash, next: u64) -> Result<()> {
+        let Some(c) = self.chains.get(&device) else { return Ok(()) };
+        let (Some(place), Some(top), Some(sig)) = (c.end(), c.top, &c.sig) else { return Ok(()) };
+        let all = self.ways.iter().filter(|w| w.device == device).count();
+        if next <= place + 1 || all >= WAYS || self.ways.iter().any(|w| w.top == top) {
+            return Ok(());
+        }
+        self.ways.push(Way { device, place, top, sig: sig.clone(), whole: false });
+        Ok(cx.store.room_set(self.n, WAYS_KEPT, &self.ways)?)
+    }
+
+    /// The other ways that a chain went, as far as they lie between two places and are for someone.
+    fn other_ways(&self, cx: Cx, device: Hash, lo: u64, hi: u64, since: &Since) -> Result<Vec<Stretch>> {
+        let mut all = vec![];
+        for w in self.ways.iter().filter(|w| w.device == device && w.whole && w.place >= lo) {
+            let start = self.first_for(cx, &device, since)?.0.unwrap_or(u64::MAX);
+            let (mut place, mut hash, mut items, mut size) = (w.place, w.top, vec![], 0);
+            while place >= lo.max(start) && size <= PIECE && !self.is_shared(cx, &device, place)? {
+                let Some(i) = self.item(cx, &hash)?.filter(|i| i.link.at.ms >= since.ms) else { break };
+                hash = i.link.prev;
+                if place <= hi {
+                    size += 300 + i.body.as_ref().map_or(0, |b| b.len());
+                    items.push(i);
+                }
+                let Some(before) = place.checked_sub(1) else { break };
+                place = before;
+            }
+            if let Some(top) = items.first().map(|i| i.link.place) {
+                items.reverse();
+                let sig = (top == w.place).then(|| w.sig.clone());
+                all.push(Stretch { device, items, sig, floor: false, top });
+            }
+        }
+        Ok(all)
     }
 
     /// Fits operations that check out into their chain. Gives back whether they were let in.
@@ -3473,8 +3732,7 @@ impl Room {
                 new.push(hash);
                 break;
             }
-            let is_in = |a: i64, b: i64| (a..=b).contains(&l.at.ms) || l.at.ms > b && is_before(&list, l, b);
-            let cleared = between || list.cleared.iter().any(|(p, a, b)| Some(*p) == who && is_in(*a, *b));
+            let cleared = between || is_cleared(&list, who, l);
             let mut i = i.clone();
             if cleared || (i.body.is_some() && cx.store.is_dead(self.n, &hash)?) {
                 i.body = None;
@@ -3518,6 +3776,7 @@ impl Room {
     ) -> Result<()> {
         let l = &item.link;
         self.store_item(cx, item, shows, seen, reached)?;
+        self.note_end(cx, l.by, l.place)?;
         let c = self.chains.entry(l.by).or_default();
         c.add(l.place, l.place);
         if c.end() == Some(l.place) {
@@ -3526,6 +3785,12 @@ impl Room {
             c.sig = sig.cloned().or(c.sig.take());
         }
         cx.store.save_chain(self.n, &l.by, c)?;
+        // Without holes, there was only one way.
+        let is_one = c.clash.is_none() && c.end().is_none_or(|e| c.gap(e).is_none());
+        if is_one && self.ways.iter().any(|w| w.device == l.by) {
+            self.ways.retain(|w| w.device != l.by);
+            cx.store.room_set(self.n, WAYS_KEPT, &self.ways)?;
+        }
         // A clock that is far ahead doesn't pull everyone else along.
         if l.at.ms <= cx.now + AHEAD {
             self.newest = self.newest.max(l.at);

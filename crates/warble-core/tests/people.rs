@@ -1050,6 +1050,49 @@ fn an_old_copy_of_the_files() {
     assert!(!bob.rest.iter().any(|e| matches!(e, Event::TakenOff)));
 }
 
+/// The same, but something is written before anyone is there who knows more. It takes the place of what the others have.
+#[test]
+fn an_old_copy_that_goes_on_alone() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let mut bob = Pc::person("Bob");
+    let room = alice.make_room("Lounge");
+    let l = alice.invite(room, true);
+    bob.join(&l);
+    bob.say(room, "on Monday");
+    alice.reads(room, "on Monday");
+    let device = bob.me.as_ref().unwrap().device;
+    let (name, dir) = bob.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut bob = Pc::at(&name, dir);
+    bob.until("his room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    for text in ["on Tuesday", "again on Tuesday"] {
+        bob.say(room, text);
+        alice.reads(room, text);
+    }
+    drop(bob);
+    let (her, home) = alice.off();
+
+    let mut bob = Pc::at(&name, old);
+    bob.until("his room is back", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    bob.say(room, "on Wednesday, alone");
+    bob.reads(room, "on Wednesday, alone");
+    let mut alice = Pc::at(&her, home);
+    bob.until("he has a new key", |p| p.me.as_ref().is_some_and(|m| m.device != device));
+    bob.say(room, "with the new key");
+    let all = ["on Monday", "on Tuesday", "again on Tuesday", "on Wednesday, alone", "with the new key"];
+    for text in all {
+        alice.reads(room, text);
+        bob.reads(room, text);
+    }
+    let mut laptop = link(&mut bob, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    for text in all {
+        laptop.reads(room, text);
+    }
+}
+
 /// The same with another device of the same person, which goes on as if nothing had happened.
 #[test]
 fn an_old_copy_beside_another_device() {

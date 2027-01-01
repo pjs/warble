@@ -1205,6 +1205,63 @@ fn an_old_disk_image_is_noticed() {
     assert_eq!(w.texts(1), ["one", "two"], "and hand them back");
 }
 
+/// Bob writes something, puts an older copy of the data back and writes something else before the others are there.
+#[test]
+fn whoever_writes_on_an_old_disk_image_gets_everything_back() {
+    for (before, after) in [(2, 1), (1, 1), (3, 2), (1, 3), (120, 2)] {
+        // Alice is away until Bob is, so that she only hears of it from Carol. Dave comes back to Alice alone.
+        let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
+        w.run(12_000);
+        w.say(1, "one");
+        w.run(500);
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy).unwrap();
+        let again = Store::in_memory().unwrap();
+        copy.copy_to(&again).unwrap();
+        w.groups(&[&[0, 1]]);
+        for i in 0..before {
+            w.say(1, &format!("before {i}"));
+        }
+        w.run(2000);
+        w.groups(&[]);
+        let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
+        let p = &mut w.pcs[1];
+        p.store = copy;
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        for i in 0..after {
+            w.say(1, &format!("after {i}"));
+        }
+        w.run(500);
+        w.groups(&[&[0, 1]]);
+        // What has just been said shows no faster than someone types.
+        w.run(150_000);
+        assert!(w.saw(1, &Event::Clash(w.pcs[1].me.device)));
+        let all: Vec<_> = ["one".to_owned()]
+            .into_iter()
+            .chain((0..before).map(|i| format!("before {i}")))
+            .chain((0..after).map(|i| format!("after {i}")))
+            .collect();
+        w.groups(&[&[0, 2]]);
+        w.run(150_000);
+        w.groups(&[&[2, 3]]);
+        w.run(150_000);
+        // Erin is new, and Bob's old copy is put back once more. Neither meets anyone who wrote on it or was there.
+        let i = w.invite(3, true);
+        w.pcs.push(Pc::new("Erin"));
+        w.join_with(4, 3, &i);
+        w.run(150_000);
+        let p = &mut w.pcs[1];
+        p.store = again;
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        w.groups(&[&[1, 3]]);
+        w.run(150_000);
+        for i in 0..5 {
+            let lacks: Vec<_> = all.iter().filter(|t| !w.texts(i).contains(t)).collect();
+            assert!(lacks.is_empty(), "{before} before, {after} after: {} lacks {lacks:?}", w.pcs[i].name);
+        }
+    }
+}
+
 #[test]
 fn a_chain_that_goes_two_ways_stops() {
     let mut w = World::room(&["Carol", "Mallory", "Alice"]);
@@ -2922,4 +2979,137 @@ fn nobody_keeps_the_others_from_being_asked() {
         w.run(20);
     }
     assert!(w.texts(away).contains(&"while away".into()));
+}
+
+/// Also what is dated ahead and doesn't show yet.
+fn all_texts(w: &World, i: usize) -> Vec<String> {
+    let p = &w.pcs[i];
+    let who: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
+    let all = p.store.said_by(p.room.as_ref().unwrap().n, &who, 0, i64::MAX).unwrap();
+    all.into_iter()
+        .filter_map(|o| match o.what {
+            Some(What::Say { text, .. }) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn put_back(w: &mut World, i: usize, copy: Store) {
+    let (n, id) = w.pcs[i].room.as_ref().map(|r| (r.n, r.id)).unwrap();
+    let p = &mut w.pcs[i];
+    p.store = copy;
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+}
+
+/// Dan comes after Bob said something, and only then Bob goes on from an older copy.
+#[test]
+fn a_second_way_shows_no_newcomer_the_past() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy).unwrap();
+    for i in 0..3 {
+        w.say(1, &format!("before Dan {i}"));
+    }
+    w.run(2000);
+    w.groups(&[]);
+    w.pcs.push(Pc::new("Dan"));
+    w.join(2, 0);
+    w.cut(0, 2);
+    w.run(20_000);
+    put_back(&mut w, 1, copy);
+    w.say(1, "after Dan");
+    w.run(500);
+    w.connect(0, 1);
+    w.run(60_000);
+    assert!(all_texts(&w, 0).contains(&"after Dan".to_owned()));
+    w.connect(0, 2);
+    w.run(60_000);
+    assert!(!all_texts(&w, 2).iter().any(|t| t.starts_with("before")), "{:?}", all_texts(&w, 2));
+}
+
+/// Mallory is removed and goes another way after that. Alice hasn't heard of the removal and lacks the first way.
+#[test]
+fn whoever_was_removed_goes_no_second_way() {
+    let mut w = World::room(&["Carol", "Mallory", "Alice"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.groups(&[&[0, 1]]);
+    for i in 0..20 {
+        w.say(1, &format!("way A {i}"));
+    }
+    w.run(3000);
+    w.groups(&[]);
+    w.remove(0, 1);
+    w.run(20_000);
+    put_back(&mut w, 1, copy);
+    w.run(10_000);
+    for i in 0..15 {
+        w.say(1, &format!("after removal {i}"));
+    }
+    w.groups(&[&[1, 2]]);
+    w.run(30_000);
+    w.groups(&[&[0, 2]]);
+    w.run(60_000);
+    assert!(!all_texts(&w, 0).iter().any(|t| t.starts_with("after")), "{:?}", all_texts(&w, 0));
+}
+
+/// What is dated far ahead waits until its day comes, also beside a chain.
+#[test]
+fn a_second_way_that_is_far_ahead_waits() {
+    let mut w = World::room(&["Carol", "Mallory"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.say(1, "way A");
+    w.run(2000);
+    w.groups(&[]);
+    w.pcs[1].off = 400 * 86_400_000;
+    put_back(&mut w, 1, copy);
+    w.say(1, "far 0");
+    w.say(1, "far 1");
+    w.say(1, "far 2");
+    w.run(500);
+    w.groups(&[&[0, 1]]);
+    w.run(60_000);
+    assert!(all_texts(&w, 0).contains(&"far 1".to_owned()));
+    assert!(!w.texts(0).iter().any(|t| *t == "far 1" || *t == "far 2"), "{:?}", w.texts(0));
+}
+
+/// The second way comes in several pieces.
+#[test]
+fn a_long_second_way_comes_whole() {
+    for (before, after) in [(5, 1000), (1000, 5), (1000, 1000)] {
+        let mut w = World::room(&["Carol", "Bob"]);
+        w.run(12_000);
+        w.say(1, "one");
+        w.run(500);
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy).unwrap();
+        for i in 0..before {
+            w.say(1, &format!("before {i}"));
+        }
+        w.run(2000);
+        w.groups(&[]);
+        put_back(&mut w, 1, copy);
+        for i in 0..after {
+            w.say(1, &format!("after {i}"));
+        }
+        w.groups(&[&[0, 1]]);
+        w.run(120_000);
+        for i in [0, 1] {
+            let has = all_texts(&w, i);
+            let all = (0..before).map(|i| format!("before {i}")).chain((0..after).map(|i| format!("after {i}")));
+            let lacks: Vec<_> = all.filter(|t| !has.contains(t)).collect();
+            let some = &lacks[..lacks.len().min(6)];
+            assert!(lacks.is_empty(), "{before} before, {after} after: {} lacks {some:?}", w.pcs[i].name);
+        }
+    }
 }
