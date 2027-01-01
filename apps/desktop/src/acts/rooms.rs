@@ -3,6 +3,7 @@
 
 //! Making, joining, running and leaving rooms.
 
+use warble_core::is_blank;
 use warble_ui::Cx;
 
 use crate::app::{App, Place, act, dm};
@@ -44,7 +45,7 @@ impl App {
     pub fn make_room(&mut self, _: &mut Cx) {
         let Some(Dlg::New { name, icon: of, .. }) = &self.dlg else { return };
         let (name, of) = (name.trim().to_owned(), of.clone());
-        if name.is_empty() {
+        if is_blank(&name) {
             return;
         }
         self.shut();
@@ -62,21 +63,22 @@ impl App {
     /// Something was pasted that should be an invite.
     pub fn open_typed_link(&mut self, c: &mut Cx) {
         let Some(Dlg::New { link, .. }) = &self.dlg else { return };
-        let link = link.trim().to_owned();
+        let link = link.clone();
         self.open_link(c, &link);
     }
 
     /// Opens a link to a room or to a person.
     pub fn open_link(&mut self, c: &mut Cx, link: &str) {
-        match links::kind(link) {
-            Some(Kind::Room) => {
-                if !self.send(Cmd::ReadInvite(link.to_owned())) {
-                    self.at_door(c, Door { link: link.to_owned(), ..Door::default() });
+        match links::find(link) {
+            Some((Kind::Room, link)) => {
+                if !self.send(Cmd::ReadInvite(link.clone())) {
+                    self.at_door(c, Door { link, ..Door::default() });
                 }
             }
-            Some(Kind::Dm) => {
+            Some((Kind::Dm, link)) => {
                 self.shut();
-                self.send(Cmd::Knock(link.to_owned()));
+                self.send(Cmd::HoldInvite(None));
+                self.send(Cmd::Knock(link));
             }
             None => self.bad_invite(t!("That isn’t a Warble invite.")),
         }
@@ -84,6 +86,7 @@ impl App {
 
     /// The invite is no good, and why.
     pub fn bad_invite(&mut self, why: String) {
+        self.send(Cmd::HoldInvite(None));
         if matches!(self.dlg, Some(Dlg::New { .. })) {
             self.link_wrong = Some(why);
         } else {
@@ -99,6 +102,7 @@ impl App {
         {
             let id = id.clone();
             self.shut();
+            self.send(Cmd::HoldInvite(None));
             return self.go(&id);
         }
         // After signing in with nothing but the recovery code, nobody knows yet what you are called.
@@ -108,7 +112,7 @@ impl App {
 
     pub fn join_room(&mut self) {
         let Some(Dlg::JoinAs { door, name, face, step }) = &mut self.dlg else { return };
-        if name.trim().is_empty() {
+        if is_blank(name) {
             return;
         }
         *step = 1;
@@ -229,7 +233,7 @@ impl App {
     pub fn test_relay(&mut self) {
         let Some(url) = self.room(&self.room_set).map(|r| r.relay.clone()) else { return };
         if !warble_net::is_address(&url) {
-            self.toast(t!("That isn’t an address")).icon = Some("circle-alert");
+            self.fault(t!("That isn’t an address"));
             return;
         }
         self.testing = self.send(Cmd::TestRelay(url));
@@ -252,7 +256,7 @@ impl App {
     pub fn save_nick(&mut self, usual: bool) {
         let Some(Dlg::Nick { room, name, face }) = &self.dlg else { return };
         let (room, mut name, face) = (room.clone(), name.trim().to_owned(), face.clone());
-        if name.is_empty() && !usual {
+        if is_blank(&name) && !usual {
             return;
         }
         if usual || name == self.name(ME) {
@@ -357,13 +361,25 @@ impl App {
 
     /// Whether the words were right.
     pub fn offered(&mut self, yes: bool) {
-        let Some(Dlg::Hand { who: Some(who), bad, .. }) = &mut self.dlg else { return };
+        let Some(Dlg::Hand { room, who: Some(who), bad, .. }) = &mut self.dlg else { return };
         *bad = !yes;
         if yes {
-            let who = who.clone();
+            let (room, who) = (room.clone(), who.clone());
+            if let Some(r) = self.room_mut(&room) {
+                r.offered = Some(who.clone());
+            }
             self.shut();
             self.toast(t!("{name} has to accept first", name = self.name(&who)));
         }
+    }
+
+    /// You keep a room that you wanted to hand over.
+    pub fn take_back(&mut self, room: &Id) {
+        if let Some(r) = self.room_mut(room) {
+            r.offered = None;
+        }
+        self.send(Cmd::TakeOver { room: room.clone(), yes: false });
+        self.toast(t!("You’re still the owner")).icon = Some("crown");
     }
 
     /// Someone hands you a room. You decide, and everyone sees who the owner is now.
@@ -458,7 +474,9 @@ impl App {
         let Some(Dlg::Side { room, side, name }) = self.dlg.clone() else { return };
         let name: Id = name.trim().into();
         let Some(r) = self.room(&room) else { return };
-        if name.is_empty() || (Some(&name) != side.as_ref() && r.sides().any(|s| s.eq_ignore_ascii_case(&name))) {
+        // Its own name may also change by nothing but large and small letters.
+        let others = r.sides().filter(|s| Some(*s) != side.as_ref());
+        if name.is_empty() || others.into_iter().any(|s| s.eq_ignore_ascii_case(&name)) {
             return;
         }
         self.shut();

@@ -4,6 +4,7 @@
 //! What this copy of Warble knows about versions, kept in a file from one start to the next.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use semver::Version;
@@ -24,6 +25,9 @@ const DAY: i64 = 86_400_000;
 const LATE: i64 = DAY;
 /// How long no check may work out before Warble says so.
 const DEAF: i64 = 30 * DAY;
+/// How long a version that couldn't be put in place waits at least, and how often a start tries it.
+const PAUSE: i64 = 10 * 60_000;
+const TRIES: u32 = 3;
 
 /// How this crate reaches the web.
 pub trait Web {
@@ -81,8 +85,10 @@ pub struct State {
     seen: BTreeMap<String, i64>,
     /// The signed list of the version that is ready to be installed.
     ready: Option<String>,
-    /// The version that was last put in place at a start, so that one that fails isn't tried forever.
+    /// The version that was last put in place, how often that was tried, and when. One that fails isn't tried forever.
     tried: String,
+    tries: u32,
+    tried_at: i64,
 }
 
 pub struct Book {
@@ -148,7 +154,12 @@ impl Book {
         let new = self.path.with_extension("new");
         let r = serde_json::to_vec(&self.state)
             .map_err(std::io::Error::other)
-            .and_then(|b| std::fs::write(&new, b))
+            .and_then(|b| {
+                let mut f = std::fs::File::create(&new)?;
+                f.write_all(&b)?;
+                // Otherwise there may be an empty file with the right name after a power cut.
+                f.sync_all()
+            })
             .and_then(|()| std::fs::rename(&new, &self.path));
         if let Err(e) = r {
             log::warn!("what is known about updates couldn't be saved: {e}");
@@ -300,16 +311,43 @@ impl Book {
         self.list(self.state.ready.as_ref()?).ok().filter(|l| l.version > self.version)
     }
 
-    /// The same, but only the first time that it is asked about a version.
-    pub fn try_ready(&mut self) -> Option<List> {
+    /// The same for putting it in place at a start. If that failed before, it is tried again only after a while, and not for
+    /// ever.
+    pub fn try_ready(&mut self, now: i64) -> Option<List> {
         let l = self.ready()?;
-        let v = l.version.to_string();
-        if self.state.tried == v {
+        let soon = (0..PAUSE).contains(&(now - self.state.tried_at));
+        if self.has_failed() && (soon || self.state.tries >= TRIES) {
             return None;
         }
-        self.state.tried = v;
-        self.save();
+        self.tries(&l, now);
         Some(l)
+    }
+
+    /// This version is put in place now.
+    pub fn tries(&mut self, l: &List, now: i64) {
+        let v = l.version.to_string();
+        self.state.tries = if self.state.tried == v { self.state.tries + 1 } else { 1 };
+        (self.state.tried, self.state.tried_at) = (v, now);
+        self.save();
+    }
+
+    /// Whether the version that is ready was put in place before and still isn't the one that runs.
+    pub fn has_failed(&self) -> bool {
+        self.ready().is_some_and(|l| l.version.to_string() == self.state.tried)
+    }
+
+    /// The files of what was ready are gone, so it is to be downloaded again. If they went because it can't be put in place,
+    /// that isn't forgotten.
+    pub fn lose_ready(&mut self) {
+        self.state.ready = None;
+        self.save();
+    }
+
+    /// What was ready can't be installed after all, so it is to be downloaded again.
+    pub fn drop_ready(&mut self) {
+        self.state.ready = None;
+        (self.state.tried, self.state.tries, self.state.tried_at) = (String::new(), 0, 0);
+        self.save();
     }
 
     /// Whether this copy may be missing updates: a friend has a version that the website keeps quiet about, or no check

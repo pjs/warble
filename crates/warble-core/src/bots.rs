@@ -17,14 +17,15 @@ use tokio::sync::oneshot;
 use warble_crypto::hybrid::{Signature, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::{Hash, random};
-use warble_sync::cards::{BotCard, DeviceCard, Signed, check_device};
+use warble_sync::cards::{BotCard, DeviceCard, DeviceGone, Signed, check_device};
 use warble_sync::log::{Profile, What};
 use warble_sync::members::{Act, Icon, Kind, belonging};
 use warble_sync::store::{Op, Store};
 
 use crate::account::{self, Account, Kept, Secrets};
-use crate::api::{Cmd, Command, Event};
-use crate::node::{End, Node, clock, cx};
+use crate::api::{Cmd, Command, Event, Linking};
+use crate::doors::Found;
+use crate::node::{Node, OUT, clock, cx};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
@@ -131,6 +132,8 @@ pub struct MyBot {
     pub broken: Option<String>,
     pub log: Vec<(i64, String)>,
     pub keeps: bool,
+    /// The machine it runs on can't be reached, so nothing can be said about it or done with it.
+    pub away: bool,
 }
 
 /// Between a person's own device and their bot on another machine.
@@ -332,12 +335,9 @@ impl Node {
                 let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
-                let here = r.folder.as_ref().is_some_and(|f| f.0 == self.me.device);
-                if here && !self.bots.running.contains_key(&id) || self.net.link(&r.device.what.id()).is_none() {
-                    self.store.set(&renamed(&r.person.id()), &true)?;
-                } else {
-                    self.to_bot(&r, Far::Name(name));
-                }
+                // It gets the name with every new link until it goes by it. A link may break while the name is on its way.
+                self.store.set(&renamed(&r.person.id()), &true)?;
+                self.to_bot(&r, Far::Name(name));
             }
             Do::Remove(id) => self.remove_bot(&id)?,
             Do::Restart(id) => {
@@ -484,7 +484,15 @@ impl Node {
 
     fn turn_bot(&mut self, id: &str, on: bool) -> Res {
         let known = self.record(id);
-        if let Some(r) = known.as_ref().filter(|r| r.folder.as_ref().is_none_or(|f| f.0 != self.me.device)) {
+        let far = known.as_ref().filter(|r| r.folder.as_ref().is_none_or(|f| f.0 != self.me.device));
+        if far.is_some_and(|r| self.is_away(r)) {
+            return Err("this bot's computer can't be reached".into());
+        }
+        // One that is off holds nothing.
+        if !on && known.as_ref().is_some_and(|r| self.keeps.get::<Hash>("holds") == Some(r.person.id())) {
+            self.keep::<Hash>("holds", None)?;
+        }
+        if let Some(r) = far {
             self.to_bot(r, Far::On(on));
             return Ok(());
         }
@@ -722,6 +730,15 @@ impl Node {
 
     // ---- bots elsewhere ----
 
+    fn is_away(&self, r: &Record) -> bool {
+        self.net.link(&r.device.what.id()).is_none()
+    }
+
+    /// Whether this is a bot that its owner turned off from afar. It only waits to be turned on again.
+    pub fn is_asleep(&self) -> bool {
+        self.account.bot.is_some() && self.store.get("asleep").ok().flatten() == Some(true)
+    }
+
     fn to_bot(&self, r: &Record, f: Far) {
         self.send(&r.device.what.id(), &Wire::Bot(f));
     }
@@ -750,8 +767,13 @@ impl Node {
         if let Some(r) = self.records().into_iter().find(|r| Some(r.person.id()) == who)
             && let Ok(Some(true)) = self.store.get(&renamed(&r.person.id()))
         {
-            self.to_bot(&r, Far::Name(r.name.clone()));
-            let _ = self.store.unset(&renamed(&r.person.id()));
+            let p = r.person.id();
+            let says = self.places.values().find_map(|x| x.room.own_profile(&p));
+            if says.is_some_and(|x| clean(&x.name, 32) == r.name) {
+                let _ = self.store.unset(&renamed(&p));
+            } else {
+                self.to_bot(&r, Far::Name(r.name.clone()));
+            }
         }
         if let Some(who) = who.filter(|_| self.gone_bots().any(|(c, _)| c.id() == *d)) {
             self.send(d, &Wire::Bot(Far::Gone));
@@ -773,7 +795,7 @@ impl Node {
     pub fn report(&self) {
         let p = self.bots.program.as_ref();
         self.to_owner(&Far::State {
-            on: true,
+            on: !self.is_asleep(),
             broken: p.and_then(Program::trouble),
             keeps: p.is_none(),
             about: p.map(|p| p.toml.description.clone()).unwrap_or_default(),
@@ -815,9 +837,13 @@ impl Node {
                     self.store.set("asleep", &!on)?;
                     if on {
                         self.start_program();
-                    } else if let Some(p) = self.bots.program.take() {
-                        tokio::spawn(p.stop());
+                    } else {
+                        self.leave_voice();
+                        if let Some(p) = self.bots.program.take() {
+                            tokio::spawn(p.stop());
+                        }
                     }
+                    self.beat_soon();
                     self.to_owner(&Far::State {
                         on,
                         broken: None,
@@ -879,6 +905,7 @@ impl Node {
                 broken: toml.as_ref().err().cloned().or_else(|| s.and_then(|s| s.broken.clone())),
                 log: s.map(|s| s.log.clone()).unwrap_or_default(),
                 keeps: false,
+                away: false,
             });
         }
         for r in &records {
@@ -903,6 +930,7 @@ impl Node {
                 broken: if gone { Some("its folder is gone".into()) } else { s.and_then(|s| s.broken.clone()) },
                 log: s.map(|s| s.log.clone()).unwrap_or_default(),
                 keeps: s.is_some_and(|s| s.keeps),
+                away: !gone && self.is_away(r),
             });
         }
         if out != self.bots.shown {
@@ -1035,29 +1063,74 @@ impl Node {
         Ok(())
     }
 
-    /// Turns this PC into a bot. The person signs out here first, so nobody seems to be around who isn't.
-    pub fn become_bot(&mut self, code: &str) -> Res {
-        if !warble_crypto::codes::LinkSecret::is_code(code) {
-            return Err("this isn't a code for a bot".into());
+    /// Turns this PC into a bot. The person stays signed in until the code has worked, so that a wrong one costs nothing.
+    pub fn become_bot(&mut self, code: String) -> Res {
+        if !warble_crypto::codes::LinkSecret::is_code(&code) {
+            self.tell(Event::Linking(Linking::Wrong));
+            return Ok(());
         }
         // The code would be gone together with this device, or nobody could come back without it.
         if self.kept.safe() == crate::api::Safe::Unsaved || self.own_devices() < 2 && !self.is_code_saved() {
             return Err("save the recovery code first".into());
         }
-        self.secrets()?;
-        let me = self.me.device;
-        self.remove_device(&me)?;
-        self.store.set("become", &code.to_owned())?;
+        // By the time that someone has said yes on the other computer, the lock is closed again.
+        let card = self.goodbye(&self.me.device)?;
+        self.stop_turning();
+        let found = crate::doors::run_bot(self.machine.clone(), self.outside, code, self.out.clone());
         let jobs = self.jobs.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            jobs.run(|n| {
-                if n.signed_out().is_err() {
-                    n.end = Some(End::Again);
-                }
-            });
+        let task = tokio::spawn(async move {
+            let found = found.await;
+            jobs.run(|n| n.turn_into(found, card));
         });
+        self.turning = Some(task.abort_handle());
         Ok(())
+    }
+
+    /// Nobody wants this PC to become a bot any more, or another code is tried.
+    pub fn stop_turning(&mut self) {
+        if let Some(t) = self.turning.take() {
+            t.abort();
+        }
+    }
+
+    /// The code worked, so the person signs out here. The bot starts once those who are around know it, so that nobody
+    /// seems to be here who isn't.
+    fn turn_into(&mut self, found: Res<Found>, card: Signed<DeviceGone>) {
+        if self.turning.take().is_none() || self.end.is_some() {
+            return;
+        }
+        let done = found.and_then(|f| {
+            self.store.set(TURNS, &f)?;
+            self.turns = true;
+            self.take_out(&self.me.device.clone(), card)
+        });
+        match done {
+            Ok(()) => self.again_soon(),
+            // This person's own list decides, and there is no way back from there. Their other devices tell the rest.
+            Err(e) if self.has_left() => {
+                tracing::warn!("a room doesn't know yet that this device is gone: {e}");
+                self.again_soon();
+            }
+            Err(e) => {
+                tracing::debug!("this device doesn't become a bot: {e}");
+                self.turns = false;
+                self.store.unset(TURNS).unwrap_or_else(|e| tracing::warn!("what came of the code stays: {e}"));
+                self.tell(Event::Linking(Linking::Failed));
+            }
+        }
+    }
+
+    /// Goes on with becoming a bot if something came between, such as a power cut. If that was before this device left its
+    /// person's list, everything stays as it was.
+    pub fn turn_after_all(&mut self) -> Res {
+        match self.store.get::<Found>(TURNS) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) if self.has_left() => {
+                self.turns = true;
+                self.signed_out()
+            }
+            _ => Ok(self.store.unset(TURNS)?),
+        }
     }
 }
 
@@ -1068,6 +1141,19 @@ impl Record {
             _ => self.person.id().hex(),
         }
     }
+}
+
+/// What this device needs to become a bot, from when the code worked until it is one.
+pub const TURNS: &str = "turns into";
+
+/// Makes this device the bot that it was to become, once nothing of the person is left here.
+pub fn turn(store: &Store) -> Res<bool> {
+    let Some(f) = store.get::<Found>(TURNS)? else { return Ok(false) };
+    store.together(|| {
+        store.clear(OUT)?;
+        f.settle(store)
+    })?;
+    Ok(true)
 }
 
 /// The folder for bots when nobody has picked another one.

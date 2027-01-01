@@ -132,7 +132,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
                 })
         }
         Kind::When => {
-            let hint = if f.hint.is_empty() { t!("Tomorrow, 20:00") } else { f.hint.clone() };
+            let hint = if f.hint.is_empty() { t!("Tomorrow, {time}", time = when::evening()) } else { f.hint.clone() };
             input("in", v, hint)
                 .cls_if(bad, "bad")
                 .attr("id", id)
@@ -149,7 +149,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     };
     let limits = match f.kind {
         Kind::Number { min, max } if bad => Some(div("hint badt bfe").kid(t!("{min} to {max}", min = min, max = max))),
-        Kind::When if bad => Some(div("hint badt bfe").kid(t!("Such as tomorrow, 20:00"))),
+        Kind::When if bad => Some(div("hint badt bfe").kid(t!("Such as tomorrow, {time}", time = when::evening()))),
         _ => None,
     };
     div("bf")
@@ -734,6 +734,9 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
     } else if b.host.is_empty() {
         about += &format!(" {}", t!("Its folder stays on this {pc}.", pc = a.os.pc()));
     }
+    if a.holder.as_ref() == Some(id) {
+        about += &format!(" {}", t!("It also stops holding your direct messages."));
+    }
     let i = id.clone();
     let d = dialog(t!("Remove {name}?", name = name), 430.0).sub(about);
     Foot::new().danger().ok(d, t!("Remove"), move |a, c| {
@@ -769,17 +772,15 @@ pub fn run_as(a: &App) -> El<App> {
         return Foot::new().ok(d, t!("Save it now"), |a, c| a.ask(c, Dlg::recovery(Some(Dlg::RunAs))));
     }
     let d = dialog(t!("Turn this {pc} into your bot?", pc = pc), 440.0).sub(t!(
-        "You’re signed out here, and your identity and direct messages are deleted from this {pc}. Its room history stays with the bot.",
+        "Once the bot’s code works, you’re signed out here, and your identity and messages are deleted from this {pc}.",
         pc = pc
     ));
     Foot::new().ok(d, t!("Continue"), |a, c| {
-        a.lock(c, t!("Warble wants to sign you out of this {pc}.", pc = a.os.pc()), |a, c| {
-            a.shut();
-            a.leave();
-            a.send(Cmd::BecomeBot);
-            a.view = crate::app::View::Setup;
-            a.setup_step(c, super::setup::Step::Bot);
-        });
+        a.shut();
+        a.leave();
+        a.view = crate::app::View::Setup;
+        a.filled = super::setup::Filled { signed: true, ..Default::default() };
+        a.setup_step(c, super::setup::Step::Bot);
     })
 }
 

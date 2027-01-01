@@ -216,7 +216,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
                 }))
                 .kid(
                     div("row sm")
-                        .css("justify-content:space-between;margin-top:5px")
+                        .css("justify-content:space-between;margin-top:10px")
                         .kid(span("t2").kid(t!("Mute for me")))
                         .kid(sw(p.hush, t!("Mute {name} for me", name = p.name), move |a, on| a.set_hush(&u3, on))),
                 ),
@@ -385,7 +385,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
             a.last_seen(u)
         } else {
             let n = a.note_of(u);
-            if n.is_empty() && p.fresh { t!("New here") } else { n }
+            if n.is_empty() && p.fresh { t!("Same name as someone else") } else { n }
         };
         let role = match role {
             Role::Owner => Some(t!("Owner")),
@@ -430,6 +430,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let line = (bots_from > 0 && bots_from < all.len()).then(|| div("msep").key("bots"));
     div("mlist").kid(search).kid(
         div("sc")
+            .attr("data-grid", "")
             .kids(all[..bots_from].iter().map(row))
             .kid(line)
             .kids(all[bots_from..].iter().map(row))

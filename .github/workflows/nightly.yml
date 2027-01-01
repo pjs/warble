@@ -98,8 +98,7 @@ jobs:
           subject-path: files/*
       - run: |
           gh release create "v$VERSION" files/* --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease \
-            --title "Warble Dev $VERSION" --generate-notes \
-            --notes "The newest work on Warble, as it was last night. It installs beside Warble and may break."
+            --title "Warble Dev $VERSION" --generate-notes --notes "$(sed "s/{version}/$VERSION/g" .github/nightly.md)"
         env:
           GH_TOKEN: ${{ github.token }}
       # Two weeks of them are enough to find out when something broke. The tags stay, because the numbers follow from them.

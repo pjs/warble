@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 
+use warble_core::is_blank;
 use warble_ui::{Cx, El, Key, Kid, On};
 
 use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
@@ -13,10 +14,10 @@ use super::chat::{file_icon, own_emoji};
 use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};
 use super::people::bot_tag;
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
-use crate::app::{App, Os, Place, act};
+use crate::app::{App, Net, Os, Place, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
-use crate::model::{Art, Att, Id, ME, Portrait, Role, Source};
+use crate::model::{Art, Att, Id, ME, Portrait, Role, Shut, Source};
 use crate::os::NoCamera;
 use crate::{dlg, links, t, when};
 
@@ -59,7 +60,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Export { history, pass, see } => export(a, *history, pass.as_deref(), *see),
         Dlg::Import { pass, bad, .. } => import(a, pass, *bad),
         Dlg::Lock { why, pass, bad, .. } => lock(why, pass, *bad),
-        Dlg::NewEmoji { room, name, face } => new_emoji(room, name, face),
+        Dlg::NewEmoji { room, name, face } => new_emoji(a, room, name, face),
         Dlg::OldWarble { room } => old(a, room),
         Dlg::Quit => quit(a),
         Dlg::NewBot(b) => bots::new_bot(a, b),
@@ -257,7 +258,7 @@ pub fn portrait(p: &Portrait, room: bool, name: &str, size: f32) -> El<App> {
 // ---- rooms ----
 
 fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> {
-    let kind = links::kind(link);
+    let kind = links::find(link);
     let title = if join { t!("Join a room") } else { t!("New room") };
     let tabs = seg(
         &join,
@@ -284,9 +285,10 @@ fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> 
             .kid(div("").key("icon").kid(span("lab").kid(t!("Icon"))).kid(portraits(icon, true, name, |a, p| {
                 dlg!(a, Dlg::New { icon, .. } => *icon = p);
             })));
-        return Foot::new().off(name.trim().is_empty()).ok(d, t!("Create room"), |a, c| a.make_room(c));
+        return Foot::new().off(is_blank(name)).ok(d, t!("Create room"), |a, c| a.make_room(c));
     }
-    let wrong = kind.is_none() && link.trim().len() > 12;
+    let typed = link.trim().len();
+    let wrong = kind.is_none() && (typed > 12 || typed > 2 && !links::begins(link));
     let old = a.link_wrong.clone().filter(|_| !link.is_empty());
     let why = match &old {
         Some(w) => span("badt").kid(w.clone()),
@@ -366,7 +368,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
-            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(&door.by))))
+            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
             .foot(span("spin"))
             .foot(span("t2 f1").kid(match a.waiting.as_ref().and_then(|w| w.got) {
                 Some(n) => getting(n),
@@ -378,7 +380,7 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
             }))
             .show();
     }
-    Foot::new().off(name.trim().is_empty()).ok(d, t!("Join room"), |a, _| a.join_room())
+    Foot::new().off(is_blank(name)).ok(d, t!("Join room"), |a, _| a.join_room())
 }
 
 /// It goes on looking all the same, because they may update while it does.
@@ -392,23 +394,21 @@ fn getting(percent: u8) -> String {
 
 /// Whether an invite has been tried for so long that something may be wrong with it.
 fn is_late(a: &App) -> bool {
-    a.waiting.as_ref().is_some_and(|w| !w.strange && w.late <= a.now)
+    a.waiting.as_ref().is_some_and(|w| !w.strange && w.got.is_none() && w.late <= a.now)
 }
 
 /// Nobody can tell whether the others are away or the invite is of no use any more.
-fn no_answer(by: &str) -> String {
-    let why = t!("Nobody has answered yet. They may be offline, or this invite may have been used already.");
-    let ask = if by.is_empty() {
-        t!("If this takes too long, ask your friend for a new link.")
-    } else {
-        t!("If this takes too long, ask {name} for a new link.", name = by)
-    };
-    format!("{why} {ask}")
+fn no_answer(a: &App) -> String {
+    if a.net == Net::Off {
+        return t!("You’re offline. This goes on by itself when you’re back.");
+    }
+    t!("Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.")
 }
 
 fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
     let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
     let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
+    let late = !admin && is_late(a);
     let got = a.waiting.as_ref().and_then(|w| w.got);
     let title = if let Some(n) = got {
         getting(n)
@@ -430,14 +430,12 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
             t!("Nobody from this room is online yet.")
         })
         .icon(door_face(room))
-        .kid(
-            div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
-                div("f1")
-                    .kid(div("b5").kid(title))
-                    .kid(div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
+        .kid(div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
+            div("f1").kid(div("b5").kid(title)).kid(
+                (!late).then(|| div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
             ),
-        )
-        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(""))))
+        ))
+        .kid(late.then(|| para("hint").kid(no_answer(a))))
         .kid(long.then(|| {
             para("hint")
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
@@ -648,7 +646,7 @@ fn nick(a: &App, room: &Id, name: &str, who: &Portrait) -> El<App> {
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::Nick { face, .. } => *face = p)));
     let left = (!r.nick.is_empty() || r.face.is_some())
         .then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
-    Foot::new().off(name.trim().is_empty()).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
+    Foot::new().off(is_blank(name)).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
 }
 
 fn fives(code: &str) -> El<App> {
@@ -752,6 +750,12 @@ fn leave_own(a: &App, room: &Id) -> El<App> {
 
 fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
+    if a.code_here {
+        let d = dialog(t!("Save your recovery code first"), 440.0)
+            .sub(t!("Handing over a room takes its 24 words, and you haven’t saved them yet."));
+        let next = Dlg::Hand { room: room.clone(), who: None, words: None, bad: false };
+        return Foot::new().ok(d, t!("Save it now"), move |a, c| a.ask(c, Dlg::recovery(Some(next.clone()))));
+    }
     if let (Some(w), Some(u)) = (words, to) {
         let d = dialog(t!("Enter your recovery code"), 560.0)
             .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name_in(u, room)));
@@ -801,6 +805,10 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
     let owner = a.person(u).bot.as_ref().map(|b| b.owner.clone());
     let text = match &owner {
         Some(o) => t!("{name} stays. Only an admin can let the bot back in.", name = a.name_in(o, room)),
+        None if clear => t!(
+            "{name} keeps what others wrote, but gets nothing new. The room’s invite links stop working too.",
+            name = n
+        ),
         None => t!(
             "{name} keeps what they already have, but gets nothing new. The room’s invite links stop working too.",
             name = n
@@ -934,6 +942,7 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
             .click(move |a, _| turn_image(a, back))
     };
     let more = beside(a, true).is_some() || beside(a, false).is_some();
+    let broken = f.shut == Some(Shut::Broken);
     div("scrim").css("background:rgba(12,12,11,.88);padding:0").on(On::Down, |a, _| a.shut()).kid(
         div("")
             .role("dialog")
@@ -976,13 +985,23 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
                         "position:relative;width:{width}px;margin:0 auto;aspect-ratio:{ratio};\
                          border-radius:var(--r3);overflow:hidden"
                     ))
+                    // Nothing of the chat behind it shows where the picture will be.
+                    .css_if(f.picture.is_none(), "background:#1a1a18")
                     .kid(match &f.picture {
                         Some(p) => still(p, "scene"),
                         // The arrows lead to pictures that aren't on this PC as well.
                         None => button("img")
                             .css("width:100%;height:100%")
-                            .label(t!("Download {name}", name = f.name))
-                            .click(move |a, _| a.get_file(&c3, &id3, at))
+                            .label(match f.shut {
+                                Some(Shut::Huge) => t!("Show {name}", name = f.name),
+                                Some(Shut::Broken) => t!("Save {name}", name = f.name),
+                                None => t!("Download {name}", name = f.name),
+                            })
+                            .click(
+                                move |a, _| {
+                                    if broken { a.save_file(&c3, &id3, at) } else { a.get_file(&c3, &id3, at) }
+                                },
+                            )
                             .kid(super::chat::missing(a, f)),
                     }),
             )
@@ -1192,7 +1211,7 @@ fn mic_blocked(a: &App) -> El<App> {
 // ---- people ----
 
 fn new_dm(a: &App, text: &str) -> El<App> {
-    let link = links::kind(text) == Some(links::Kind::Dm);
+    let link = links::find(text);
     let want = text.trim().to_lowercase();
     let mut us: Vec<&Id> = a
         .people
@@ -1203,7 +1222,7 @@ fn new_dm(a: &App, text: &str) -> El<App> {
         .map(|(u, _)| u)
         .collect();
     us.sort_by_cached_key(|u| (a.is_bot(u), warble_core::by_name(&a.name(u))));
-    let none = (us.is_empty() && !link).then(|| {
+    let none = (us.is_empty() && link.is_none()).then(|| {
         if want.is_empty() {
             t!("People from your rooms show here. To write to someone else, paste their link.")
         } else {
@@ -1211,7 +1230,7 @@ fn new_dm(a: &App, text: &str) -> El<App> {
         }
     });
     let first = us.first().filter(|_| !want.is_empty()).map(|u| (*u).clone());
-    let typed = link.then(|| text.trim().to_owned());
+    let typed = link.clone().map(|(_, l)| l);
     let rows = us.into_iter().map(|u| {
         let room = a.rooms.iter().find(|(_, r)| r.role(u).is_some()).map(|(_, r)| r.name.clone());
         let u2 = u.clone();
@@ -1227,13 +1246,13 @@ fn new_dm(a: &App, text: &str) -> El<App> {
             })
     });
     let list = div("sc").css("height:292px;margin:0 -8px");
-    let list = if link {
-        let url = text.trim().to_owned();
+    let list = if let Some((kind, url)) = link {
+        let room = kind == links::Kind::Room;
         list.kid(
             button("mi")
                 .css("min-height:42px")
                 .kid(ic("link", 16.0))
-                .kid(span("").kid(t!("Open this link")))
+                .kid(span("").kid(if room { t!("Open this invite") } else { t!("Open this link") }))
                 .click(move |a, c| a.follow(c, &url)),
         )
     } else {
@@ -1338,7 +1357,7 @@ fn scan(a: &App) -> El<App> {
         },
     );
     let mut view = div("").css(
-        "aspect-ratio:4/3;border-radius:var(--r3);background:#1d1d1c;position:relative;overflow:hidden;display:grid;place-items:center;margin-top:6px",
+        "aspect-ratio:4/3;flex-shrink:0;border-radius:var(--r3);background:#1d1d1c;position:relative;overflow:hidden;display:grid;place-items:center;margin-top:6px",
     );
     if let Some(v) = &a.camera {
         view = view.kid(div("").css("position:absolute;inset:0").body(Body::Video { of: v.clone(), cover: true }));
@@ -1722,10 +1741,15 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
 fn reset(a: &App, words: &[String]) -> El<App> {
     let talks = a.voice.is_some() || a.call.is_some();
     let bots = a.bots.iter().any(|b| !b.fresh);
+    let text = [
+        Some(t!(
+            "Use this if a device was stolen. Your other devices are signed out once they reach someone you share a room with, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."
+        )),
+        talks.then(|| t!("You also leave voice, and can join again right after.")),
+        bots.then(|| t!("Your bots leave their rooms. You can turn them on again in Settings.")),
+    ];
     let d = dialog(t!("Reset your identity"), 560.0)
-        .sub(t!("Use this if a device was stolen. Your other devices are signed out once they reach someone you share a room with, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
-        .kid(talks.then(|| para("t2").kid(t!("You also leave voice, and can join again right after."))))
-        .kid(bots.then(|| para("t2").kid(t!("Your bots leave their rooms. You can turn them on again in Settings."))))
+        .sub(text.into_iter().flatten().collect::<Vec<_>>().join(" "))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
         .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))
@@ -1866,8 +1890,15 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
     Foot::new().off(pass.trim().is_empty() || a.opening).ok(d, t!("Open backup"), |a, _| a.import())
 }
 
-fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
-    let fits = name.len() >= 2 && matches!(of, Portrait::Own(..));
+fn new_emoji(a: &App, room: &Id, name: &str, of: &Portrait) -> El<App> {
+    // The new one would take the place of the other in everything that was written with it.
+    let taken = a.room(room).is_some_and(|r| r.emoji.iter().any(|e| e.name == name));
+    let fits = name.len() >= 2 && !taken && matches!(of, Portrait::Own(..));
+    let hint = match name.len() {
+        1 => Some(div("hint").css("margin-top:5px").kid(t!("Two letters or more."))),
+        _ if taken => Some(div("hint badt").css("margin-top:5px").kid(t!("There’s already an emoji with that name."))),
+        _ => None,
+    };
     let show = match of {
         Portrait::Own(p, _) => own_emoji(name, p).css("width:48px;height:48px"),
         _ => ic_w("image-plus", 24.0, 1.55),
@@ -1883,20 +1914,29 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                     .kid(show)
                     .click(|a, _| a.pick_picture(|a, p| dlg!(a, Dlg::NewEmoji { face, .. } => *face = p))),
             )
-            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(
-                input("in", name, "").attr("id", "first").label(t!("Name")).field(|f| f.max = Some(24)).on(
-                    On::Input,
-                    |a, c| {
-                        let n: String = c.text.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
-                        dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
-                    },
-                ),
-                move |a, _| {
-                    if fits {
-                        a.add_emoji(&r2);
-                    }
-                },
-            ))),
+            .kid(
+                div("f1")
+                    .kid(label("lab").kid(t!("Name")))
+                    .kid(enter(
+                        input("in", name, "")
+                            .cls_if(taken, "bad")
+                            .attr_if(taken, "aria-invalid", "true")
+                            .attr("id", "first")
+                            .label(t!("Name"))
+                            .field(|f| f.max = Some(24))
+                            .on(On::Input, |a, c| {
+                                let n: String =
+                                    c.text.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+                                dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
+                            }),
+                        move |a, _| {
+                            if fits {
+                                a.add_emoji(&r2);
+                            }
+                        },
+                    ))
+                    .kid(hint),
+            ),
     );
     Foot::new().off(!fits).ok(d, t!("Add"), move |a, _| a.add_emoji(&r))
 }
@@ -1926,12 +1966,13 @@ fn quit(a: &App) -> El<App> {
         t!("Friends can’t reach you until you open it again.")
     };
     let file = a.giving.then(|| t!("You’re still sending a file. It goes on once you open Warble again."));
+    let text = [Some(text), file].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let keep = match a.os {
         Os::Windows => t!("Keep it in the tray"),
         Os::Mac => t!("Keep it in the menu bar"),
         Os::Linux => t!("Keep it running"),
     };
-    let d = dialog(t!("Quit Warble?"), 400.0).sub(text).kid(file.map(|f| div("t2").css("margin-top:8px").kid(f)));
+    let d = dialog(t!("Quit Warble?"), 400.0).sub(text);
     Foot::new().left(Some(btn("g", keep).click(|a, _| a.hide()))).ok(d, t!("Quit"), |a, _| {
         a.shut();
         a.leave();

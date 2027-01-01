@@ -420,6 +420,9 @@ impl App {
             self.send(crate::cmd::Cmd::SeedSaved(None));
             return self.done_recovery();
         }
+        if matches!(self.dlg, Some(Dlg::JoinAs { .. })) {
+            self.send(crate::cmd::Cmd::HoldInvite(None));
+        }
         self.dlg = None;
     }
 }

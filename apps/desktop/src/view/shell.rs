@@ -92,6 +92,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
         .kid(off.as_ref().map(|(i, _)| ic(i, 14.0)))
         .kid(off.map(|(_, l)| hidden(l)))
+        .kid(p.fresh.then(|| span("chip w").kid(t!("New"))))
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
@@ -189,6 +190,7 @@ pub fn room(a: &App, id: &Id) -> El<App> {
             span("rt row")
                 .css("gap:6px")
                 .kid(quiet.then(|| ic("bell-off", 14.0)))
+                .kid(a.comes_back(id).then(|| span("spin").css("width:13px;height:13px")))
                 .kid((can && !open).then(|| faces(a, &talkers)))
                 .kid((at > 0).then(|| {
                     let label = if at == 1 { t!("1 mention") } else { t!("{n} mentions", n = at) };
@@ -331,7 +333,13 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
         let id = dm(&c.with);
-        let sub = if answered { reached(p) } else { t!("Calling") };
+        let lost = answered && (p.lost || a.net != Net::Ok);
+        let sub = match (answered, a.net == Net::Ok) {
+            (false, _) => t!("Calling"),
+            (true, false) => t!("Reconnecting"),
+            (true, true) if p.lost => t!("Can’t reach {name}", name = a.name(&c.with)),
+            _ => reached(p),
+        };
         return Some(
             div("vcard")
                 .kid(
@@ -341,7 +349,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                         .kid(
                             span("f1")
                                 .kid(span("el b6").css("display:block").kid(p.name.clone()))
-                                .kid(span("sub").kid(sub)),
+                                .kid(span("sub").css_if(lost, "color:var(--warnt)").kid(sub)),
                         ),
                 )
                 .kid(share_button(a))
@@ -368,6 +376,9 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         t!("Reconnecting")
     } else if let Some(b) = bad {
         b
+    } else if room.channel(&v.side).iter().all(|u| &**u == ME) && v.side.is_empty() {
+        // There is no connection that could be good.
+        t!("Nobody else is here yet")
     } else if v.side.is_empty() {
         t!("Good connection")
     } else {
@@ -477,12 +488,13 @@ fn device_items(a: &App, mic: bool) -> Vec<Item> {
     let list = if mic { &a.mics } else { &a.speakers };
     let now = if mic { &a.prefs.mic } else { &a.prefs.speakers };
     let mut out = vec![Item::head(if mic { t!("Microphone") } else { t!("Speakers") })];
-    out.extend(list.iter().map(|d| {
-        let name = d.clone();
-        Item::new(d.clone()).check(d == now).on(move |a, _| {
-            if mic { a.set(|p| p.mic.clone_from(&name)) } else { a.set(|p| p.speakers.clone_from(&name)) }
+    let one = |shown: String, name: String| {
+        Item::new(shown).check(name == *now).on(move |a, _| {
+            a.set(|p| name.clone_into(if mic { &mut p.mic } else { &mut p.speakers }));
         })
-    }));
+    };
+    out.push(one(t!("System default"), String::new()));
+    out.extend(list.iter().map(|d| one(d.clone(), d.clone())));
     out.push(Item::sep());
     if mic {
         out.push(Item::new(t!("Voice activation")).check(!a.prefs.push).on(|a, _| a.set(|p| p.push = false)));
@@ -545,9 +557,15 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             a.items(c, items, Open::default());
         });
     let ear = with_key(a, ear, a.key("Deafen"));
-    let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
-        .cls_if(a.view == View::Settings, "on")
-        .click(|a, _| if a.view == View::Settings { a.view = View::App } else { a.settings("profile") });
+    let gear =
+        with_key(a, ib("settings", t!("Settings")), "Ctrl+,").cls_if(a.view == View::Settings, "on").click(|a, c| {
+            match a.view {
+                // The second click of a double click doesn't close it again.
+                View::Settings if c.clicks > 1 => {}
+                View::Settings => a.view = View::App,
+                _ => a.settings("profile"),
+            }
+        });
     let name = a.name(ME);
     let look = Look { size: 26.0, presence: true, ..Look::default() };
     if rail {
@@ -719,7 +737,7 @@ fn rail(a: &App) -> Vec<El<App>> {
                 .kid(mine.then(|| rail_people(a, id)).flatten()),
         );
     }
-    if let Some(w) = &a.waiting {
+    if let Some(w) = a.waits_for() {
         let name = w.room.clone();
         list = list.kid(
             button("ri")
@@ -799,7 +817,7 @@ fn rooms(a: &App) -> Vec<El<App>> {
                 .kid(heading(t!("Rooms"), t!("New room"), |a, c| a.ask(c, Dlg::new_room())))
                 .kids(a.rooms.iter().map(|(id, _)| room(a, id)))
                 .kid((a.rooms.is_empty() && a.waiting.is_none()).then(|| hint(t!("Rooms you make or join show here"))));
-            if let Some(w) = &a.waiting {
+            if let Some(w) = a.waits_for() {
                 list = list.kid(
                     button("nr mut")
                         .kid(super::art::room_art(&w.room, &w.art, 20.0))
@@ -849,7 +867,11 @@ fn live(a: &App, n: usize) -> El<App> {
         .tip(tip)
         .kid(ic("monitor", 16.0))
         .kid(span("").kid(n.to_string()).kid(span("hl").kid(rest)))
-        .click(|a, _| a.toggle_streams())
+        .click(|a, c| {
+            if c.clicks < 2 {
+                a.toggle_streams()
+            }
+        })
 }
 
 fn join_top(a: &App, id: &Id, sides: &[Id]) -> El<App> {
@@ -981,6 +1003,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
     let mut out = vec![
         button("title")
             .attr("id", "title")
+            .attr("aria-haspopup", "dialog")
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
             .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
@@ -1049,7 +1072,11 @@ pub fn shell(a: &App) -> El<App> {
     let toggle = (!setup).then(|| {
         let e =
             with_key(a, ib_s("panel-left", 18.0, if rail { t!("Show sidebar") } else { t!("Hide sidebar") }), "Ctrl+B")
-                .click(|a, _| a.toggle_rail());
+                .click(|a, c| {
+                    if c.clicks < 2 {
+                        a.toggle_rail()
+                    }
+                });
         if mac { e } else { e.menu(|a, c| app_menu(a, c)) }
     });
     let word = if mac || rail {
@@ -1074,11 +1101,13 @@ pub fn shell(a: &App) -> El<App> {
     let lead = lead.kid(lights).kid(left.map(|e| e.key("left"))).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
+    let buttons = window_buttons(a, a.maximized);
     let top = grip(div("head"))
         .cls_if(bare, "bare")
+        .cls_if(buttons.is_none(), "free")
         .kids(head(a))
         .kid(fill.then(|| span("f1").key("fill")))
-        .kid(window_buttons(a, a.maximized).map(|e| e.key("buttons")));
+        .kid(buttons.map(|e| e.key("buttons")));
 
     let mut body = div("body");
     if setup {
@@ -1122,7 +1151,7 @@ fn update_row(a: &App, rail: bool) -> Option<El<App>> {
             button("nr").kid(ic("circle-alert", 18.0)).kid(span("nm").kid(l)).click(|a, _| a.settings("general"))
         });
     }
-    if a.update.ready.is_none() && a.update.newer.is_some() {
+    if a.update.ready.is_none() && a.update.newer.is_some() && !a.update.coming {
         let l = t!("Update available");
         return Some(if rail {
             button("ri").label(l.clone()).tip(l).kid(ic("download", 18.0)).click(|a, _| a.settings("general"))
@@ -1151,6 +1180,8 @@ pub fn update_card(a: &App) -> El<App> {
     let next = a.update.ready.clone().unwrap_or_else(|| VERSION.into());
     let text = if a.voice.is_some() || a.call.is_some() {
         t!("You’ll drop out of voice for a few seconds, then rejoin automatically.")
+    } else if crate::os::DEV {
+        t!("Takes a few seconds. A test version can’t always open what an older one saved.")
     } else {
         t!("Takes a few seconds. Your rooms stay as they are.")
     };

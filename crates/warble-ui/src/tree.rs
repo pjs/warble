@@ -115,6 +115,8 @@ pub struct Keep {
     pub size: (f32, f32),
     /// Whether its handler knows it as close to its end.
     pub near: Option<bool>,
+    /// Whether its handler knows it as out of sight over the top.
+    pub above: Option<bool>,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
@@ -200,7 +202,7 @@ impl<S> Tree<S> {
         let mut edit_text = None;
         if let Body::Field(f) = &el.body {
             match &mut keep.edit {
-                Some(e) => e.sync(&f.value),
+                Some(e) => e.sync(&f.value, f.secret),
                 None => keep.edit = Some(Edit::new(&f.value)),
             }
             let text = keep.edit.as_ref().map(|e| {

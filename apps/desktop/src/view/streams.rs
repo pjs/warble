@@ -127,7 +127,13 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
         }
         if !matches!(at, At::Pop | At::Full) {
             let u = u.clone();
-            ov = ov.kid(vb("picture-in-picture-2", t!("Pop out")).click(move |a, _| a.pop_out(&u)));
+            ov = ov.kid(vb("picture-in-picture-2", t!("Pop out")).click(move |a, c| {
+                a.pop_out(&u);
+                // Whoever uses the mouse may be in the middle of something else.
+                if c.keyboard {
+                    c.ask(warble_ui::Ask::Raise(format!("pop {u}")));
+                }
+            }));
         }
         ov = ov.kid(if at == At::Full {
             vb("minimize", t!("Exit full screen")).click(|a, _| a.full = None)
@@ -148,7 +154,8 @@ fn tile(a: &App, u: &Id, at: At, show: bool, more: Option<El<App>>) -> Option<El
                     let who = a.name_here(u);
                     let l =
                         t!("You reach {name} only through a public relay, and those don’t carry streams.", name = who);
-                    Some(div("far").kid(l))
+                    // The last picture may still be there, and these words have to be read over it.
+                    Some(div("far").cls_if(s.still.is_some(), "dim").kid(l))
                 }
                 (_, true) if &**u == ME => {
                     Some(div("far dim").kid(t!("This window is minimized, so the others see its last picture.")))
@@ -528,13 +535,15 @@ pub fn pop(a: &App, u: &Id) -> El<App> {
     let Some(s) = a.stream(u) else { return div("") };
     let see = p.opacity as f32 / 100.0;
     let frame = |e: El<App>| {
-        div("popw").css("position:absolute;inset:0").kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
+        // The window ends where the picture does, so of a shadow only the corners would be left.
+        let around = div("popw").css("position:absolute;inset:0;box-shadow:none");
+        around.kid(div("").css(format!("opacity:{see};height:100%")).kid(e))
     };
     if p.through {
         return frame(div("vid").css("aspect-ratio:auto;background:none").kid(picture(s, true, s.title.clone())));
     }
     let (u1, u2, u3, u4) = (u.clone(), u.clone(), u.clone(), u.clone());
-    let clear = span("row").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
+    let clear = span("row see").css("gap:2px").tip(t!("Opacity")).kid(ic("eye", 16.0)).kid(
         slide(p.opacity as f32, (30.0, 100.0), t!("Opacity"), move |a, x| a.pop(&u1).opacity = x as u32)
             .css("width:56px"),
     );
@@ -609,7 +618,9 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
     let mac = a.os == Os::Mac;
     let title = a.title_of(&w.room).unwrap_or_else(|| t!("Streams"));
     let n = every.len();
+    let buttons = window_buttons(a, maximized);
     let bar = super::shell::grip(div("tb"))
+        .cls_if(buttons.is_none(), "free")
         .kid(left_buttons(a, maximized))
         .kid(if mac { div("lights").attr("id", "window-buttons").css("width:81px") } else { app_icon(20.0) })
         .kid(span("el").kid(title))
@@ -624,7 +635,7 @@ pub fn window(a: &App, maximized: bool) -> El<App> {
         }))
         .kid(on_top(a, w.top))
         .kid(vb("undo-2", t!("Move back to Warble")).click(|a, _| a.streams_back()))
-        .kid(window_buttons(a, maximized));
+        .kid(buttons);
     let mut e =
         section("swin").cls_if(maximized, "max").label(t!("Streams window")).css("position:absolute;inset:0").kid(bar);
     let look = |u: Option<Id>| {
@@ -716,6 +727,7 @@ pub fn full(a: &App) -> Option<El<App>> {
     let moved = |a: &mut App, c: &mut warble_ui::Cx| a.still = (c.now, false);
     Some(
         div("fullv")
+            .attr("data-cover", "")
             .cls_if(a.still.1, "still")
             .on(On::Move, moved)
             .on(On::Enter, moved)
