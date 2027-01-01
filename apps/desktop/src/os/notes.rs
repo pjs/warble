@@ -185,7 +185,7 @@ enum Do {
     Close(String),
     /// All of them.
     Clear,
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     Look,
 }
 
@@ -234,7 +234,7 @@ impl Notes {
                             sys.close(&id);
                         }
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(not(windows))]
                     Do::Look => sys.look(),
                 }
             }
@@ -271,9 +271,9 @@ impl Notes {
     }
 
     /// Finds out whether the system shows them.
-    #[cfg_attr(not(target_os = "macos"), expect(clippy::unused_self, reason = "only a Mac says so"))]
+    #[cfg_attr(windows, expect(clippy::unused_self, reason = "Windows doesn't say so"))]
     pub fn look(&self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         let _ = self.0.send(Do::Look);
     }
 }
@@ -385,6 +385,15 @@ mod sys {
             })?;
             self.bus = Some(bus);
             Ok(())
+        }
+
+        /// Nothing may be there that shows any, or it came or went since the last time.
+        pub fn look(&mut self) {
+            let there = match &self.bus {
+                Some(bus) => bus.call_method(Some(TO), AT, Some(TO), "GetCapabilities", &()).is_ok(),
+                None => self.connect().is_ok(),
+            };
+            tell(&self.wake, crate::os::News::Notes(there));
         }
 
         /// This one takes the place of the one before by itself, so it doesn't matter if it is shown again.

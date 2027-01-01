@@ -491,7 +491,12 @@ impl App {
         if !self.send(Cmd::AllowBot(true)) {
             let id = self.new_bot(&name, &b.host, false);
             self.bot_rooms(&id, b.rooms);
+            self.bot_came(&name);
         }
+    }
+
+    /// The other computer runs the bot now.
+    pub fn bot_came(&mut self, name: &str) {
         self.toast(t!("{name} is online", name = name)).icon = Some("circle-check");
     }
 

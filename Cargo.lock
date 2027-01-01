@@ -9611,6 +9611,7 @@ dependencies = [
  "nokhwa",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications 0.3.2",
  "qrcodegen",
@@ -9888,6 +9889,7 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
+ "x11rb 0.14.0",
 ]
 
 [[package]]

@@ -11,7 +11,7 @@ use warble_crypto::hybrid::Use;
 use warble_crypto::identity::Master;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{FileRef, Profile, What};
-use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, resetting};
+use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, Settings, handing, resetting};
 use warble_sync::room::{Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
@@ -19,7 +19,7 @@ use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::bots::TURNS;
 use crate::node::{End, Leaves, Node, OUT, PAGE, Place, clock, cx};
 use crate::own::{CODE_SAVED, FORMER};
-use crate::people::{by_name, clean};
+use crate::people::{by_name, clean, room_name};
 use crate::wire::Want;
 use crate::{Fail, Res, files};
 
@@ -409,7 +409,7 @@ impl Node {
         let live = live.filter(|(_, i)| !(i.card.once && i.used > 0));
         Some(RoomView {
             id: *id,
-            settings: l.settings.clone(),
+            settings: Settings { name: room_name(l), ..l.settings.clone() },
             since: match l.members.get(&self.me.id) {
                 Some(m) => m.joined.ms,
                 None => l.gone.get(&self.me.id).map_or(0, |g| g.at),

@@ -338,6 +338,19 @@ impl App {
         }
     }
 
+    /// A browser gives a file another name until all of it is there. It can be sent, but it won't be of much use.
+    pub fn half_there(&mut self, files: &[std::path::PathBuf]) {
+        const ENDS: [&str; 4] = ["crdownload", "part", "partial", "opdownload"];
+        let half = |f: &&std::path::PathBuf| {
+            let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            ENDS.contains(&&*end)
+        };
+        if let Some(f) = files.iter().find(half) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            self.toast(t!("{name} is still being downloaded", name = name)).icon = Some("circle-alert");
+        }
+    }
+
     pub fn pick_files(&mut self, pictures: bool) {
         self.choose.push(Choose::Send(pictures));
     }

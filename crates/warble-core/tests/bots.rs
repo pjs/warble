@@ -409,6 +409,11 @@ fn a_bot_on_another_machine() {
     assert_eq!(machine, "Tower's PC");
     tower.hear("it waits", |e| matches!(e, Event::Bots(Tell::Waiting)).then_some(()));
     alice.send(Cmd::Bots(Do::Allow(true)));
+    let name = alice.hear("it got there", |e| match e {
+        Event::Bots(Tell::Came(name)) => Some(name.clone()),
+        _ => None,
+    });
+    assert_eq!(name, "Helper");
     tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
     let bot = tower.id();
     tower.until("it also knows who isn't here", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
@@ -470,6 +475,29 @@ fn a_bot_on_another_machine() {
     let (name, dir) = alice.off();
     let mut alice = Pc::at(&name, dir);
     alice.until("what it wrote still has its name", |p| p.people.get(&bot).is_some_and(|x| x.name == "Helper"));
+}
+
+/// The other machine is turned off before its owner has said yes. They hear of that, and there is no bot.
+#[test]
+fn a_machine_that_does_not_wait() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    alice.send(Cmd::Bots(Do::Code { name: "Spare".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    drop(tower);
+    alice.hear("it is gone", |e| matches!(e, Event::Bots(Tell::Left)).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    alice.see();
+    assert!(!alice.rest.iter().any(|e| list(e, |b| b.name == "Spare").is_some()), "there is no bot");
 }
 
 /// A spare device of someone becomes their bot. They stay signed in there until that has worked, and then nothing of them

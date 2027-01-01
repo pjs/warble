@@ -2714,7 +2714,9 @@ impl Room {
             // An answer can be on its way for long, and every request costs everyone a change of the keys. It may come from
             // anyone here, behind whatever else they have to send.
             let lag = self.peers.get(&w.of).map_or(0, |p| p.lag(cx.tick)).max(self.slowest(cx).min(OUT_LAG / 3));
-            let wait = (10_000 << (self.wishes.len() - 1).min(4)) + 3 * lag;
+            // Only those who had time to answer and didn't make the next one wait longer.
+            let silent = self.wishes.iter().filter(|w| !w.gone).count().saturating_sub(1);
+            let wait = (10_000 << silent.min(4)) + 3 * lag;
             // Someone else may do better, so they come first.
             if !w.gone && cx.tick < w.asked + wait + if w.of == peer { 1000 } else { 0 } {
                 if self.peers.get(&peer).is_some_and(|p| p.echo.is_none() && cx.tick - p.heard >= 1000) {

@@ -32,7 +32,7 @@ enum Want {
     /// Ends the Warble that is running.
     Quit,
     /// Shows what another Warble has to say or ask before it has a window.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     Ask(String, bool),
     /// Making and trying bots.
     Bot(Vec<String>),
@@ -66,7 +66,7 @@ fn read(args: &[String]) -> Want {
                 };
             }
             "quit" => return Want::Quit,
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
@@ -174,7 +174,7 @@ impl Tries {
 }
 
 fn say(text: &str) {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     if os::ask::ask(text, false).is_some() {
         return;
     }
@@ -185,7 +185,7 @@ fn say(text: &str) {
 
 /// Asks whether to start with nothing.
 fn fresh(why: &str) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     if let Some(yes) = os::ask::ask(why, true) {
         return yes;
     }
@@ -299,7 +299,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
         Want::Quit => return tell_first(&dir, "quit"),
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         Want::Ask(text, question) => return os::ask::show(text, question),
         Want::Bot(args) => {
             let places =
@@ -468,7 +468,7 @@ mod tests {
             Want::Bot(["test", "--in", "dice", "--help"].map(str::to_owned).into())
         );
         assert_eq!(want("--version"), Want::Version);
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         for (flag, question) in [("--say", false), ("--ask", true)] {
             let words = "Warble can’t start.";
             assert_eq!(read(&[flag.to_owned(), words.to_owned()]), Want::Ask(words.into(), question));

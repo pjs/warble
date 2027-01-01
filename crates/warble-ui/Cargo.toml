@@ -51,6 +51,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11rb = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

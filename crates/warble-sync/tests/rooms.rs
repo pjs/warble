@@ -3200,3 +3200,37 @@ fn nobody_keeps_the_others_from_being_asked() {
     }
     assert!(w.texts(away).contains(&"while away".into()));
 }
+
+/// Dee asks for the keys, and everyone she asks goes away before they can answer. That says nothing about the next one, so
+/// she doesn't wait for minutes when the answer of that one gets lost.
+#[test]
+fn whoever_was_passed_by_asks_again_soon() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Dee"]);
+    w.groups(&[&[0, 1, 2]]);
+    for i in 0..50 {
+        w.with(i % 3, |r, cx| r.renew(cx)).unwrap();
+        w.run(200);
+    }
+    w.welcomes = Some((3, Welcomes::Lost));
+    let asks = |w: &mut World| {
+        for _ in 0..3000 {
+            if w.wire.iter().any(|m| m.1 == 3 && matches!(m.3, Msg::Package(_))) {
+                return;
+            }
+            w.run(20);
+        }
+        panic!("she asks nobody");
+    };
+    for i in 0..6 {
+        w.connect(3, i % 3);
+        asks(&mut w);
+        w.cut(3, i % 3);
+        w.run(1000);
+    }
+    w.groups(&[&[0, 1, 2, 3]]);
+    asks(&mut w);
+    w.run(5000);
+    w.welcomes = None;
+    w.run(45_000);
+    w.agree(&[0, 1, 2, 3]);
+}

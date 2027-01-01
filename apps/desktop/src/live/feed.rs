@@ -226,7 +226,7 @@ impl Live {
         self.safe = v.safe;
         a.holder = v.holds.as_ref().map(|h| self.ids.person(h));
         let now = a.clock;
-        a.devices = v.devices.iter().map(|d| device(d, now)).collect();
+        a.devices = devices(&v.devices, now);
         a.devices.sort_by_key(|d| !d.here);
         let old = a.devices.iter().find(|d| d.old && !self.said.old.contains(&d.id));
         if let Some((id, name)) = old.map(|d| (d.id.clone(), d.name.clone()))
@@ -824,6 +824,19 @@ fn named(name: &str, me: bool) -> String {
 /// How long a device can be out of sight before Warble asks whether to remove it. It still has the keys to every room.
 const OLD: i64 = 90 * 86_400_000;
 
+/// Two that go by the same name also say since when they are there, or nobody could tell which one to remove.
+fn devices(all: &[api::DeviceView], now: i64) -> Vec<Device> {
+    let name = |d: &api::DeviceView| d.name.to_lowercase();
+    let one = |d: &api::DeviceView| {
+        let mut out = device(d, now);
+        if all.iter().filter(|x| name(x) == name(d)).count() > 1 {
+            out.seen += &format!(". {}", t!("Added {when}", when = when::moment(d.made, now)));
+        }
+        out
+    };
+    all.iter().map(one).collect()
+}
+
 fn device(d: &api::DeviceView, now: i64) -> Device {
     let small = ["laptop", "book"].iter().any(|w| d.name.to_lowercase().contains(w));
     let away = now - d.seen;
@@ -884,6 +897,25 @@ mod tests {
         assert_eq!(quality("Source"), "Source");
         assert_eq!(left(5 * 86_400_000 + 1, 0), "5 days left");
         assert_eq!(left(1000, 5000), "Less than an hour left");
+    }
+
+    #[test]
+    fn devices_with_the_same_name() {
+        let now = when::now();
+        let d = |id: u8, name: &str, days: i64| api::DeviceView {
+            id: Hash([id; 48]),
+            name: name.into(),
+            system: "Linux".into(),
+            online: true,
+            seen: now,
+            made: now - days * 86_400_000,
+            here: id == 1,
+        };
+        let all: Vec<String> =
+            devices(&[d(1, "PC", 40), d(2, "Laptop", 30), d(3, "pc", 20)], now).into_iter().map(|d| d.seen).collect();
+        assert!(all[0].starts_with("this device. Added ") && all[2].starts_with("online now. Added "), "{all:?}");
+        assert_ne!(all[0].split_once('.').unwrap().1, all[2].split_once('.').unwrap().1);
+        assert_eq!(all[1], "online now");
     }
 
     #[test]

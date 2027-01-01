@@ -101,6 +101,10 @@ pub enum Tell {
     Asks {
         machine: String,
     },
+    /// That machine has all it needs to run the bot of this name.
+    Came(String),
+    /// That machine went away before it had that, so there is no bot.
+    Left,
     /// This machine waits for the owner to say yes.
     Waiting,
     /// It was turned on for the first time, and that worked.
@@ -208,6 +212,12 @@ impl Bots {
 
 /// How long a bot waits until it tells everyone again what it can do, for those who heard it from nobody.
 const TELL: Duration = Duration::from_secs(600);
+
+/// What a bot is to be called, if anyone would see something of it.
+fn bot_name(s: &str) -> Res<String> {
+    let name = clean(s, 32);
+    if name.is_empty() { Err("a bot needs a name".into()) } else { Ok(name) }
+}
 
 fn record_name(p: &Hash) -> String {
     format!("bot/{}", p.hex())
@@ -317,7 +327,8 @@ impl Node {
         match d {
             Do::List => self.look_for_bots(),
             Do::New { name, language } => {
-                let folder = crate::program::new_bot(&self.bots_dir, &clean(&name, 32), &language)?;
+                let called = bot_name(&name)?;
+                let folder = crate::program::new_bot(&self.bots_dir, &called, &language)?;
                 self.look_for_bots();
                 self.tell(Event::Bots(Tell::Made { name, folder }));
             }
@@ -331,7 +342,7 @@ impl Node {
             }
             Do::Rooms { id, rooms } => self.set_bot_rooms(&id, &rooms)?,
             Do::Name { id, name } => {
-                let name = clean(&name, 32);
+                let name = bot_name(&name)?;
                 let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
@@ -345,7 +356,7 @@ impl Node {
                     self.to_bot(&r, Far::Restart);
                 }
             }
-            Do::Code { name, rooms } => self.bot_code(clean(&name, 32), rooms)?,
+            Do::Code { name, rooms } => self.bot_code(bot_name(&name)?, rooms)?,
             Do::Allow(yes) => {
                 if let Some(a) = self.bots.answer.take() {
                     let _ = a.send(yes);
@@ -688,6 +699,14 @@ impl Node {
         }
         self.dirty.peers = true;
         Ok(())
+    }
+
+    /// Takes back a bot that no machine came to run.
+    pub fn drop_bot(&mut self, bot: &Hash) -> Res {
+        let id = self.records().into_iter().find(|r| r.person.id() == *bot).map(|r| r.id(&self.me.device));
+        let r = id.map_or(Ok(()), |id| self.remove_bot(&id));
+        self.show_bots();
+        r
     }
 
     /// Signs a bot that another machine is to run, and adds it to its rooms.
@@ -1170,6 +1189,14 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01 00:00:00");
         assert_eq!(utc(1_709_209_805_123), "2024-02-29 12:30:05");
         assert_eq!(utc(1_798_761_599_000), "2026-12-31 23:59:59");
+    }
+
+    #[test]
+    fn a_bot_needs_a_name() {
+        assert_eq!(bot_name(" Dice ").unwrap(), "Dice");
+        for empty in ["", "  ", "\u{3164}", "\u{200b}\u{200d}"] {
+            assert!(bot_name(empty).is_err(), "{empty:?}");
+        }
     }
 
     #[test]

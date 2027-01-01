@@ -2089,3 +2089,43 @@ fn names_come_out_from_behind_the_card() {
     let (list, card) = (rect(&s, ".sb-list"), rect(&s, ".sb-bot >> .note"));
     assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
 }
+
+/// A file goes to the chat that is open. One that is let go on the list of rooms was meant for another one.
+#[test]
+fn the_list_of_rooms_takes_no_files() {
+    for name in ["main", "rail"] {
+        let s = screen(name, SIZE, false).unwrap();
+        let takes = |what: &str| {
+            let r = s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+            s.stage.ui.takes_files(warble_ui::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0))
+        };
+        assert!(!takes(".side"), "{name}");
+        assert!(takes("[id=composer]"), "{name}");
+    }
+}
+
+/// On a computer without a browser the link can still be taken elsewhere, and trying again doesn't pile up notices.
+#[test]
+fn a_link_that_nothing_opens() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for url in ["https://example.org/1", "https://example.org/2"] {
+        warble_ui::window::Program::unopened(&mut s.app, url.into());
+    }
+    s.show();
+    assert_eq!(s.app.toasts.iter().filter(|t| t.text == "No browser opened").count(), 1);
+    assert!(s.click("Copy link"));
+    let copied = |a: &warble_ui::Ask| matches!(a, warble_ui::Ask::Copy(t) if t == "https://example.org/2");
+    assert!(s.stage.left.iter().any(copied));
+}
+
+/// What a browser still works on is sent as it is, but not without a word.
+#[test]
+fn a_file_that_is_still_being_downloaded() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let before = s.app.toasts.len();
+    s.app.half_there(&["/a/party.zip".into(), "/a/notes.txt".into()]);
+    assert_eq!(s.app.toasts.len(), before);
+    s.app.half_there(&["/a/notes.txt".into(), "/a/Map.zip.CRDOWNLOAD".into(), "/a/b.part".into()]);
+    assert_eq!(s.app.toasts.len(), before + 1);
+    assert!(s.app.toasts.iter().any(|t| t.text == "Map.zip.CRDOWNLOAD is still being downloaded"));
+}

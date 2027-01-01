@@ -595,7 +595,8 @@ pub struct App {
     pub mic_blocked: bool,
     /// The system keeps Warble off the local network.
     pub lan_blocked: bool,
-    /// The system shows no notifications of Warble, because it was told so. Only a Mac says that.
+    /// The system shows no notifications of Warble, because it was told so on a Mac, or because this desktop has
+    /// nothing that could.
     pub notes_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,

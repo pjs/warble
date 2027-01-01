@@ -643,6 +643,8 @@ pub struct DeviceView {
     pub system: String,
     pub online: bool,
     pub seen: i64,
+    /// When it was linked.
+    pub made: i64,
     pub here: bool,
 }
 

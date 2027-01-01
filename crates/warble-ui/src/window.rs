@@ -199,6 +199,8 @@ pub trait Program: Sized + 'static {
     fn token(&mut self, _window: &str) -> Option<String> {
         None
     }
+    /// This link was to open in the browser, and none came up.
+    fn unopened(&mut self, _url: String) {}
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
@@ -232,6 +234,8 @@ enum Signal<W> {
     Reader(accesskit_winit::Event),
     /// What the clipboard has, for the paste with this number.
     Got(u64, Got),
+    /// Nothing opens this link.
+    Unopened(String),
     /// A character that came in two halves.
     #[cfg(windows)]
     Whole(WindowId, char),
@@ -321,6 +325,8 @@ struct Pane<P> {
     holes: bool,
     files: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    /// Where they were let go, if the system says so.
+    drop_at: Option<Point>,
     cursor: Cursor,
     focused: bool,
     covered: bool,
@@ -898,6 +904,41 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
     }
 }
 
+/// Where the mouse is right now, in the pixels of the window. While something is dragged, no event says so.
+#[cfg(windows)]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else { return None };
+    let (x, y) = on_screen(false)?;
+    let mut p = POINT { x, y };
+    // SAFETY: the window is open, and the point is only written to.
+    let known = unsafe { ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p) }.as_bool();
+    known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
+}
+
+#[cfg(target_os = "macos")]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    let n = mac(w)?;
+    let (at, high) = (n.mouseLocationOutsideOfEventStream(), n.contentView()?.frame().size.height);
+    // A Mac counts from the bottom.
+    Some(LogicalPosition::new(at.x, high - at.y).to_physical(w.scale_factor()))
+}
+
+/// Wayland doesn't say it, but there nothing is dropped either.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let id = match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok()?,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => return None,
+    };
+    let (x, _) = x11rb::connect(None).ok()?;
+    let p = x.query_pointer(id).ok()?.reply().ok().filter(|p| p.same_screen)?;
+    Some(PhysicalPosition::new(f64::from(p.win_x), f64::from(p.win_y)))
+}
+
 /// Where on the screens the mouse is, or where it was when it did what Windows is just telling of.
 #[cfg(windows)]
 fn on_screen(then: bool) -> Option<(i32, i32)> {
@@ -1451,6 +1492,7 @@ impl<P: Program> Runner<P> {
             holes: false,
             files: Vec::new(),
             dropped: Vec::new(),
+            drop_at: None,
             cursor: Cursor::Default,
             focused: false,
             covered: false,
@@ -1938,7 +1980,10 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::Cursor(c) => p.window.set_cursor(cursor(c)),
-                    Ask::Open(url) => open_link(&url),
+                    Ask::Open(url) => {
+                        let proxy = self.proxy.clone();
+                        open_link(&url.clone(), move || drop(proxy.send_event(Signal::Unopened(url))));
+                    }
                     Ask::Copy(t) => {
                         if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_text(t)
@@ -2104,25 +2149,45 @@ fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::
     to.text(text)
 }
 
-/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.
-pub fn open_link(url: &str) {
+/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message. `fails` runs if no browser
+/// comes up.
+fn open_link(url: &str, fails: impl FnOnce() + Send + 'static) {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control) {
         return;
     }
     #[cfg(target_os = "windows")]
-    let run = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let mut run = std::process::Command::new("rundll32");
+    #[cfg(target_os = "windows")]
+    run.arg("url.dll,FileProtocolHandler");
     #[cfg(target_os = "macos")]
-    let run = std::process::Command::new("open").arg(url).spawn();
+    let mut run = std::process::Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let run = {
-        let mut c = std::process::Command::new("xdg-open");
-        // What Warble itself was started with is of no use to the browser.
-        c.arg(url).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID").spawn()
-    };
-    match run {
+    let mut run = std::process::Command::new("xdg-open");
+    // What Warble itself was started with is of no use to the browser.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    run.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
+    run.arg(url);
+    opens(run, fails);
+}
+
+/// What is said this much later about opening a link was said by the browser when it was closed.
+const OPENS: Duration = Duration::from_secs(10);
+
+/// Starts what opens a link, and sees whether it does.
+fn opens(mut run: std::process::Command, fails: impl FnOnce() + Send + 'static) {
+    let began = Instant::now();
+    match run.spawn() {
         // Someone has to wait for it, or it stays behind as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => log::warn!("the browser could not be opened: {e}"),
+        Ok(mut child) => drop(std::thread::spawn(move || {
+            if child.wait().is_ok_and(|s| !s.success()) && began.elapsed() < OPENS {
+                log::warn!("nothing opens links");
+                fails();
+            }
+        })),
+        Err(e) => {
+            log::warn!("the browser could not be opened: {e}");
+            fails();
+        }
     }
 }
 
@@ -2174,6 +2239,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 }
             }
             Signal::Got(turn, got) => self.got(turn, got),
+            Signal::Unopened(url) => {
+                self.program.unopened(url);
+                self.refresh();
+            }
             #[cfg(windows)]
             Signal::Whole(id, c) => {
                 if let Some(name) = self.named(id) {
@@ -2365,6 +2434,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::DroppedFile(f) => {
                 // They come one by one, and belong together in the order they come in.
                 p.files.clear();
+                if p.dropped.is_empty() {
+                    p.drop_at =
+                        mouse_now(&p.window).map(|at| at.to_logical::<f32>(scale)).map(|at| Point::new(at.x, at.y));
+                }
                 p.dropped.push(f);
             }
             _ => {}
@@ -2382,7 +2455,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let now = self.now();
         for (name, p) in &mut self.panes {
             if !p.dropped.is_empty() {
-                self.program.files_dropped(name, std::mem::take(&mut p.dropped));
+                let files = std::mem::take(&mut p.dropped);
+                if p.drop_at.take().is_none_or(|at| p.ui.takes_files(at)) {
+                    self.program.files_dropped(name, files);
+                } else {
+                    self.program.files_over(name, &[]);
+                }
                 p.ui.stale = true;
                 p.draw_soon();
             }
@@ -2444,6 +2522,20 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what opens links itself says that there is no browser. One that runs until someone closes it is there.
+    #[test]
+    #[cfg(unix)]
+    fn a_browser_that_is_missing() {
+        let fails = |what: &str| {
+            let (tell, told) = std::sync::mpsc::channel();
+            opens(std::process::Command::new(what), move || tell.send(()).unwrap());
+            told.recv_timeout(Duration::from_secs(5)).is_ok()
+        };
+        assert!(fails("false"));
+        assert!(fails("/there/is/no/such/program"));
+        assert!(!fails("true"));
+    }
 
     #[test]
     fn what_is_pulled_stays_on_the_mouse() {

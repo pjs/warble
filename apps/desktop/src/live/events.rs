@@ -930,6 +930,20 @@ impl Live {
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
                 }
             }
+            Tell::Came(name) => {
+                self.allowed = false;
+                a.bot_came(&name);
+            }
+            Tell::Left => {
+                // Whoever has stopped waiting for it needs no word about it.
+                let waits = matches!(&a.dlg, Some(Dlg::NewBot(b)) if b.step > 1);
+                if waits {
+                    a.shut();
+                }
+                if std::mem::take(&mut self.allowed) || waits {
+                    a.fault(t!("The other device went away"));
+                }
+            }
             Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
             Tell::Suggest { bot, command, param, text, options } => {
                 let bot = self.ids.person(&bot);
@@ -1121,7 +1135,7 @@ impl Live {
             os::News::Buttons(b) => a.buttons = b,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
-            #[cfg(target_os = "macos")]
+            #[cfg(not(windows))]
             os::News::Notes(yes) => a.notes_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {

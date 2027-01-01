@@ -148,6 +148,8 @@ pub struct Live {
     beside: HashSet<Hash>,
     /// Which folder or person each bot in the list stands for.
     bots: HashMap<Id, String>,
+    /// Another machine was allowed to run a bot, and hasn't got what it needs for that yet.
+    allowed: bool,
     people: HashMap<Hash, PersonView>,
     saved: HashMap<[u8; 32], PathBuf>,
     /// The picture that is open over everything.
@@ -287,6 +289,7 @@ impl App {
             safe: api::Safe::default(),
             beside: HashSet::new(),
             bots: HashMap::new(),
+            allowed: false,
             people: HashMap::new(),
             saved,
             full: None,
@@ -854,6 +857,10 @@ impl Program for App {
                 l.system.look_at_notes();
             }
         });
+    }
+
+    fn unopened(&mut self, url: String) {
+        self.no_browser(url);
     }
 
     fn holes(&mut self, window: &str, on: RawWindowHandle, holes: &[Hole], scale: f32) {
