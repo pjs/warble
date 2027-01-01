@@ -412,6 +412,7 @@ impl Node {
     /// Where this person has a say over messages, everything the removed ones may still pass on is off by now.
     pub fn after_removal(&mut self, room: &Hash, who: &[Hash]) -> Res {
         self.calls.drop_people(room, who);
+        self.hush_removed(room, who)?;
         self.dirty.doors = true;
         if let Some(p) = self.places.get_mut(room) {
             p.flood.retain(|w, _| !who.contains(w));

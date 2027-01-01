@@ -27,6 +27,8 @@ const SOON: i64 = 2000;
 const STAY: usize = 10 * PAGE;
 /// Someone hears of a message that has to wait if it isn't for longer than this, and of so many at most.
 const SLOWED: (i64, usize) = (600_000, 500);
+/// Whoever says too much at once calls someone by name no more often than this.
+const CALLS: i64 = 60_000;
 /// What came while this device was off is told after this long, because the other devices of this person may have read it.
 /// What is newer than `JUST_NOW`, in milliseconds, is told at once.
 const CATCH_UP: Duration = Duration::from_secs(4);
@@ -450,6 +452,8 @@ impl Node {
                     }
                 } else if op.shows <= self.now {
                     self.on_shown(room, who, op, what, false)?;
+                } else if self.is_removed(room, who) {
+                    self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 } else if op.shows < self.now + SLOWED.0 && self.slowed.len() < SLOWED.1 {
                     self.slowed.push((op.shows, *room, op.hash));
                     self.next_show = self.next_show.map(|t| t.min(op.shows));
@@ -523,6 +527,23 @@ impl Node {
             self.store.set_seen(p.room.n, &[call])?;
             self.dirty.chats.insert(*room);
         }
+        Ok(())
+    }
+
+    /// Whether someone was taken out of a room and isn't back.
+    fn is_removed(&self, room: &Hash, who: &Hash) -> bool {
+        let l = self.places[room].room.list();
+        !l.members.contains_key(who) && l.gone.get(who).is_some_and(|g| g.by != *who)
+    }
+
+    /// What people who were removed said last may still have to wait, because it was too much at once. It shows later, but
+    /// nobody is called for it, and it isn't new to anyone.
+    pub fn hush_removed(&mut self, room: &Hash, who: &[Hash]) -> Res {
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let theirs = |o: &Op| o.shows > self.now && p.room.person_of(&o.link.by).is_some_and(|w| who.contains(&w));
+        let wait = self.store.unseen(p.room.n, i64::MAX)?;
+        let wait: Vec<Hash> = wait.iter().filter(|o| theirs(o)).map(|o| o.hash).collect();
+        self.store.set_seen(p.room.n, &wait)?;
         Ok(())
     }
 
@@ -717,13 +738,33 @@ impl Node {
         Ok(marks::named(text, names).into_iter().any(is_mine))
     }
 
-    fn tell_of(&self, room: &Hash, who: &Hash, msg: &Hash, text: &str, at_you: bool) {
+    /// What this person is called in a room, and what everyone is. They go by the name they have there and by their own. Of two
+    /// that begin alike, the longer one counts.
+    fn names_at(&self, room: &Hash) -> (Vec<String>, Vec<String>) {
+        let called = |who: &Hash| [self.profile(who, Some(room)), self.profile(who, None)].into_iter().flatten();
+        let all = self.places[room].room.list().members.keys().flat_map(called).map(|p| p.name);
+        let mut mine: Vec<String> = called(&self.me.id).map(|p| p.name).collect();
+        mine.extend([self.mine().name, marks::EVERYONE.into()]);
+        let names = all.chain(mine.clone()).collect();
+        (mine, names)
+    }
+
+    /// Calls this person to a message, with what it says by now. It may have been changed before it came here.
+    /// What was too much at once doesn't call them again and again.
+    fn tell_of(&mut self, room: &Hash, who: &Hash, op: &Op, late: bool) -> Res {
+        let Some(m) = self.msg_view(room, op)? else { return Ok(()) };
+        let at_you = self.is_at_me(room, &m.text, m.re.as_ref(), m.ask.is_some() && !self.is_quiet(who))?;
         let wanted = match self.tells(room) {
             Tell::All => at_you || !late,
             Tell::Mentions => at_you,
             Tell::Nothing => false,
         };
-        if wanted {
+        let called = self.places[room].called.get(who).is_some_and(|t| (0..CALLS).contains(&(self.now - t)));
+        let again = at_you && called && op.shows > op.link.at.ms;
+        if wanted && !again {
+            if at_you && let Some(p) = self.places.get_mut(room) {
+                p.called.insert(*who, self.now);
+            }
             // Without any words, it says what came.
             let text = match (m.text.trim(), &m.ask, m.files.first()) {
                 ("", Some(a), _) => clean(&a.ask.title, 200),

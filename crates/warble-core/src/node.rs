@@ -110,6 +110,8 @@ pub struct Place {
     /// Who has been slowed down lately, for telling the admins about a flood.
     pub flood: HashMap<Hash, Flood>,
     pub flooder: Option<Hash>,
+    /// When someone last called this person by name.
+    pub called: HashMap<Hash, i64>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
     /// Until when it is left alone, after something of it couldn't be stored.
@@ -151,6 +153,7 @@ impl Place {
             events,
             flood: HashMap::new(),
             flooder: None,
+            called: HashMap::new(),
             greeted: false,
             rests: None,
             early: vec![],
