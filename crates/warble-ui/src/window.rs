@@ -17,7 +17,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
-use winit::keyboard::{Key as Code, NamedKey};
+use winit::keyboard::{Key as Code, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
@@ -1271,6 +1271,22 @@ fn twice() -> Duration {
     return Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval().clamp(0.1, 5.0));
     #[cfg(not(any(windows, target_os = "macos")))]
     Duration::from_millis(450)
+}
+
+/// The letter that a shortcut calls a key by. On a layout for another alphabet, such as Cyrillic or Greek, it is the Latin one
+/// that is printed on the same key.
+fn latin(c: char, at: PhysicalKey) -> char {
+    use KeyCode::*;
+    const KEYS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR,
+        KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    // Latin letters with accents end here.
+    if c <= '\u{24f}' {
+        return c;
+    }
+    let n = KEYS.iter().position(|k| at == PhysicalKey::Code(*k));
+    n.map_or(c, |n| char::from(b'a' + n as u8))
 }
 
 fn key(code: &Code) -> Key {
@@ -2726,7 +2742,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     return;
                 }
                 let plain = match event.key_without_modifiers() {
-                    Code::Character(c) => c.chars().next(),
+                    Code::Character(c) => c.chars().next().map(|c| latin(c, event.physical_key)),
                     _ => None,
                 };
                 let mods = p.ui.mods;
@@ -2894,6 +2910,19 @@ mod tests {
         assert!(fails("false"));
         assert!(fails("/there/is/no/such/program"));
         assert!(!fails("true"));
+    }
+
+    #[test]
+    fn shortcuts_on_every_layout() {
+        let at = |k| PhysicalKey::Code(k);
+        // Cyrillic, Greek, Hebrew and Arabic.
+        for c in ['с', 'ψ', 'ב', 'ؤ'] {
+            assert_eq!(latin(c, at(KeyCode::KeyC)), 'c');
+        }
+        // A layout that only moves the Latin letters keeps them where it has them.
+        assert_eq!(latin('z', at(KeyCode::KeyY)), 'z');
+        assert_eq!(latin('ł', at(KeyCode::KeyL)), 'ł');
+        assert_eq!(latin('ж', at(KeyCode::Semicolon)), 'ж');
     }
 
     #[test]
