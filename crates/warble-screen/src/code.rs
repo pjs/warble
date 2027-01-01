@@ -359,11 +359,26 @@ pub const MOST: (c_int, c_int) = (4096, 2304);
 
 impl Decode for Decoder {
     fn decode(&mut self, b: &[u8], to: &mut Picture) -> Res<bool> {
+        let len = c_int::try_from(b.len()).map_err(|_| "a frame is too big")?;
+        self.take(to, |it, planes, about| Ok(call!(it, DecodeFrameNoDelay, b.as_ptr(), len, planes, about)))
+    }
+}
+
+impl Decoder {
+    /// Gives the next picture that is still inside, once there are no more frames. Pictures that others were made from
+    /// can come out late.
+    pub fn flush(&mut self, to: &mut Picture) -> Res<bool> {
+        self.take(to, |it, planes, about| Ok(call!(it, FlushFrame, planes, about)))
+    }
+
+    fn take(
+        &mut self,
+        to: &mut Picture,
+        work: impl FnOnce(*mut h264::ISVCDecoder, *mut *mut u8, *mut h264::SBufferInfo) -> Res<h264::DECODING_STATE>,
+    ) -> Res<bool> {
         let mut planes = [ptr::null_mut::<u8>(); 3];
         let mut about = h264::SBufferInfo::default();
-        let len = c_int::try_from(b.len()).map_err(|_| "a frame is too big")?;
-        let r = call!(self.it, DecodeFrameNoDelay, b.as_ptr(), len, planes.as_mut_ptr(), &mut about);
-        ok("decode", r)?;
+        ok("decode", work(self.it, planes.as_mut_ptr(), &mut about)?)?;
         if about.iBufferStatus != 1 || planes.iter().any(|p| p.is_null()) {
             return Ok(false);
         }

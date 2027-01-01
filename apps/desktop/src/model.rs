@@ -483,6 +483,8 @@ pub struct Play {
     /// Where to go on, as soon as the slider has rested there since then.
     pub jump: Option<(f64, f64)>,
     pub video: Option<Arc<dyn Video>>,
+    /// You were told that its sound can't be played.
+    pub told: bool,
 }
 
 /// A video from a site that plays in the chat. There is only one at a time.

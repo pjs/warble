@@ -56,6 +56,8 @@ pub enum Say {
     },
     /// Stereo at 48 kHz.
     Sound(Vec<f32>),
+    /// The clip has sound that can't be played.
+    Mute,
     Done,
     Fail(u8),
 }
@@ -153,6 +155,7 @@ impl Say {
             Self::Small(b) => Out::new(4).send(b, to),
             Self::Video { at, width, height, planes } => Out::new(5).n(*at).n(*width).n(*height).send(planes, to),
             Self::Sound(s) => Out::new(6).send(&s.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>(), to),
+            Self::Mute => Out::new(9).send(&[], to),
             Self::Done => Out::new(7).send(&[], to),
             Self::Fail(w) => Out::new(8).n(u32::from(*w)).send(&[], to),
         }
@@ -194,6 +197,7 @@ impl Say {
                 Self::Sound(m.rest().chunks_exact(4).map(|b| clean(s(b))).collect())
             }
             7 => Self::Done,
+            9 => Self::Mute,
             8 => Self::Fail(m.n()? as u8),
             _ => return Err(wrong()),
         })
@@ -224,6 +228,7 @@ mod tests {
             Say::Image { width: 2, height: 1, ms: 40, rgba: vec![9; 8] },
             Say::Video { at: 40, width: 4, height: 2, planes: vec![0; 12] },
             Say::Sound(vec![0.5, -0.25]),
+            Say::Mute,
             Say::Done,
             Say::Fail(1),
         ];

@@ -259,6 +259,14 @@ impl Live {
             .filter(|(k, c)| c.is_over() || !a.playing.contains_key(k))
             .map(|(k, _)| k.clone())
             .collect();
+        for k in self.clips.iter().filter(|(_, c)| c.is_mute()).map(|(k, _)| k) {
+            if let Some(p) = a.playing.get_mut(k)
+                && !std::mem::replace(&mut p.told, true)
+            {
+                a.toast(t!("The sound of this video can’t be played")).icon = Some("volume-x");
+                changed = true;
+            }
+        }
         for k in clips {
             self.clips.remove(&k);
             a.playing.remove(&k);
