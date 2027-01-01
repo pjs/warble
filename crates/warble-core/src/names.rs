@@ -143,6 +143,12 @@ impl Node {
         same.into_iter().find(|(w, m, _)| rank(w, m) < mine).map(|(.., n)| clean(&n, 32))
     }
 
+    /// The names of someone that look like another's, in the rooms you share.
+    pub fn same_names(&self, who: &Hash) -> Vec<String> {
+        let rooms = self.places.values().filter(|p| p.is_room() && self.looks_like(&p.room, who).is_some());
+        rooms.filter_map(|p| Some(plain(&p.room.profile(who)?.name))).collect()
+    }
+
     /// The lines about new names in a part of a chat.
     pub fn name_lines(&self, room: &Hash, part: std::ops::RangeInclusive<i64>) -> Vec<MsgView> {
         let l = self.places[room].room.list();

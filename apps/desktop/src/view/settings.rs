@@ -16,7 +16,7 @@ use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
 use crate::app::{App, Field, Net, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Person, Role};
+use crate::model::{Id, ME, Notify, Person, Role, Secret};
 use crate::os::update::Stop;
 use crate::{t, when};
 
@@ -474,7 +474,7 @@ fn recovery(a: &App) -> El<App> {
                 Some(t!("An encrypted file of your identity and rooms. You can include message history.")),
                 btn("", t!("Export")).click(|a, c| {
                     let lost = !a.code_saved && !a.code_here;
-                    a.ask(c, Dlg::Export { history: true, pass: lost.then(String::new), see: false });
+                    a.ask(c, Dlg::Export { history: true, pass: lost.then(Secret::default), see: false });
                 }),
             ),
             line(
@@ -487,7 +487,7 @@ fn recovery(a: &App) -> El<App> {
         .group(vec![line(
             t!("Reset your identity"),
             Some(t!("Signs out your other devices and gives you a new recovery code. You’ll need the current one.")),
-            btn("dt", t!("Reset")).click(|a, c| a.ask(c, Dlg::Reset { words: vec![String::new(); 24] })),
+            btn("dt", t!("Reset")).click(|a, c| a.ask(c, Dlg::Reset { words: vec![String::new(); 24].into() })),
         )])
         .show()
 }

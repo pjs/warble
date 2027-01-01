@@ -118,7 +118,8 @@ pub enum Ask {
     /// Moves the focus this many buttons on in the menu that is open.
     Step(i32),
     Copy(String),
-    /// The same, but it stays out of the clipboard's history and isn't handed to other devices.
+    /// The same, but it stays out of the clipboard's history and isn't handed to other devices. After two minutes it is
+    /// taken off the clipboard again, unless something else is there by then.
     CopySecret(String),
     /// Puts a picture on the clipboard.
     CopyPicture(crate::Picture),

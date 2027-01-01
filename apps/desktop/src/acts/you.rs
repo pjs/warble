@@ -8,7 +8,7 @@ use warble_ui::Cx;
 use crate::app::{Act, App, Choose, Field, Open, Popup, Typed, View, act};
 use crate::cmd::{BotSet, Cmd};
 use crate::dialog::Dlg;
-use crate::model::{Art, Bot, Id, ME, MyBot, Person, Portrait, Role};
+use crate::model::{Art, Bot, Id, ME, MyBot, Person, Portrait, Role, Secret, SecretWords};
 use crate::view::setup::{Filled, Step};
 use crate::{dlg, t};
 
@@ -127,8 +127,10 @@ impl App {
             Step::Code | Step::Backup => 24,
             _ => 0,
         };
-        if words != self.filled.words.len() {
-            self.filled.words = vec![String::new(); words];
+        // Nothing typed on one page waits on another.
+        if to != self.step || words != self.filled.words.len() {
+            self.filled.words = vec![String::new(); words].into();
+            (self.filled.bot, self.filled.digits) = (Secret::default(), Secret::default());
         }
         if self.step == Step::Mic && to != Step::Mic && self.mic_test.is_some() {
             self.toggle_mic_test();
@@ -144,7 +146,7 @@ impl App {
     }
 
     /// Signs in with the words that another device shows.
-    pub fn link_here(&mut self, words: String) -> bool {
+    pub fn link_here(&mut self, words: Secret) -> bool {
         self.filled.asking = true;
         self.filled.wrong = None;
         self.send(Cmd::LinkHere(words))
@@ -159,6 +161,18 @@ impl App {
         self.filled = Filled::default();
         self.view = View::App;
         self.cur = self.home();
+    }
+
+    /// The setup is over, and nothing of what was filled in there stays.
+    pub fn signed_in(&mut self) {
+        self.filled = Filled::default();
+        self.view = View::App;
+        self.cur = "home".into();
+    }
+
+    /// Whether the setup is over, whatever page is open.
+    pub fn is_inside(&self) -> bool {
+        self.view != View::Setup
     }
 
     pub fn finish_linked(&mut self) {
@@ -238,13 +252,13 @@ impl App {
     }
 
     /// A passphrase to use when you can't think of one: words from the same list as the recovery code.
-    pub fn suggest(&self) -> String {
-        crate::codes::passphrase(5)
+    pub fn suggest(&self) -> Secret {
+        crate::codes::passphrase(5).into()
     }
 
     /// Locks the identity with a passphrase, or else with what the system has for that. The system may ask first, and
     /// it can say no.
-    pub fn lock_identity(&mut self, pass: Option<String>) {
+    pub fn lock_identity(&mut self, pass: Option<Secret>) {
         self.lock_failed = false;
         if pass.is_none() {
             if !self.send(Cmd::SeedLocked) {
@@ -264,13 +278,25 @@ impl App {
 
     pub fn done_recovery(&mut self) {
         (self.code_saved, self.code_here) = (true, false);
-        self.seed.clear();
+        self.seed = SecretWords::default();
         let back = match self.dlg.take() {
             Some(Dlg::Recovery { back, .. }) => back,
             _ => None,
         };
         self.dlg = back.map(|b| *b);
         self.toast(t!("Recovery code saved")).icon = Some("shield-check");
+    }
+
+    /// Lets go of what only an open dialog may show. An answer can come when that is closed already.
+    pub fn forget_codes(&mut self) {
+        let asks = |d: &Dlg| matches!(d, Dlg::Recovery { .. });
+        let locked = matches!(&self.dlg, Some(Dlg::Lock { back: Some(b), .. }) if asks(b));
+        if !self.seed.is_empty() && !locked && !self.dlg.as_ref().is_some_and(asks) {
+            self.seed = SecretWords::default();
+        }
+        if !self.link_words.is_empty() && !matches!(self.dlg, Some(Dlg::LinkDevice { .. })) {
+            self.link_words = SecretWords::default();
+        }
     }
 
     // ---- devices ----
@@ -309,7 +335,7 @@ impl App {
     pub fn reset_identity(&mut self, _: &mut Cx) {
         let Some(Dlg::Reset { words }) = &self.dlg else { return };
         // It stays until it worked, so nobody types all the words again because one of them was wrong.
-        let cmd = Cmd::NewIdentity(words.join(" "));
+        let cmd = Cmd::NewIdentity(words.join(" ").into());
         if !self.send(cmd) {
             self.shut();
         }
@@ -332,7 +358,7 @@ impl App {
         if pass.trim().is_empty() || self.opening {
             return;
         }
-        let cmd = Cmd::Restore { path: path.clone(), secret: pass.trim().to_owned() };
+        let cmd = Cmd::Restore { path: path.clone(), secret: pass.trim().to_owned().into() };
         self.send(cmd);
     }
 
@@ -349,11 +375,20 @@ impl App {
     /// Closes the window but keeps running.
     pub fn hide(&mut self) {
         self.shut();
+        // What waited for the lock would open where nobody sees it.
+        self.pending = None;
         self.send(Cmd::Hide);
         self.hidden = true;
     }
 
     // ---- one person ----
+
+    /// Takes the mark off someone with a name like another's.
+    pub fn allow_same_name(&mut self, who: &Id) {
+        self.edit(who).fresh = false;
+        self.menu = None;
+        self.send(Cmd::SameName(who.clone()));
+    }
 
     pub fn set_volume(&mut self, who: &Id, percent: u32) {
         self.edit(who).volume = percent;

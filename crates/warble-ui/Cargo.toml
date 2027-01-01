@@ -24,6 +24,7 @@ unicode-script = "0.5"
 unicode-segmentation = "1"
 wgpu = "31"
 winit = "0.30"
+zeroize = "1.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -17,7 +17,7 @@ use super::tags::{Body, Element, button, div, input, label, p as para, span};
 use crate::app::{App, Net, Os, Place, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
-use crate::model::{Art, Att, Id, ME, Portrait, Role, Shut, Source};
+use crate::model::{Art, Att, Id, ME, Portrait, Role, Secret, SecretWords, Shut, Source};
 use crate::os::NoCamera;
 use crate::{dlg, links, t, when};
 
@@ -57,7 +57,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::RemoveDevice { id } => remove_device(a, id),
         Dlg::Reset { words } => reset(a, words),
         Dlg::Address => address(),
-        Dlg::Export { history, pass, see } => export(a, *history, pass.as_deref(), *see),
+        Dlg::Export { history, pass, see } => export(a, *history, pass.as_ref().map(|p| p.as_str()), *see),
         Dlg::Import { pass, bad, .. } => import(a, pass, *bad),
         Dlg::Lock { why, pass, bad, .. } => lock(why, pass, *bad),
         Dlg::NewEmoji { room, name, face } => new_emoji(a, room, name, face),
@@ -143,10 +143,12 @@ pub fn enter(e: El<App>, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
 }
 
 /// The same as [`copy`], for something that must not stay in the system's clipboard history or go to other devices.
-fn copy_secret(text: String, label: String, class: &str) -> El<App> {
+fn copy_secret(text: Secret, label: String, class: &str) -> El<App> {
     btn_i(class, "copy", label).click(move |a, c| {
-        c.ask(warble_ui::Ask::CopySecret(text.clone()));
-        a.toast(t!("Copied")).icon = Some("check");
+        c.ask(warble_ui::Ask::CopySecret(text.to_string()));
+        let t = a.toast(t!("Copied"));
+        t.icon = Some("check");
+        t.more = t!("Warble takes it off the clipboard again in two minutes.");
     })
 }
 
@@ -748,7 +750,7 @@ fn leave_own(a: &App, room: &Id) -> El<App> {
         .show()
 }
 
-fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
+fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&SecretWords>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
     if a.code_here {
         let d = dialog(t!("Save your recovery code first"), 440.0)
@@ -794,7 +796,7 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: b
         .kid(div("sc").css("max-height:300px;margin:4px -8px 0").role("radiogroup").kids(list));
     Foot::new().off(to.is_none()).ok(d, t!("Continue"), |a, c| {
         c.focus("first");
-        dlg!(a, Dlg::Hand { words, .. } => *words = Some(vec![String::new(); 24]));
+        dlg!(a, Dlg::Hand { words, .. } => *words = Some(vec![String::new(); 24].into()));
     })
 }
 
@@ -1459,12 +1461,13 @@ pub fn word_entry(
                     .attr_if(bad, "aria-description", t!("This isn’t one of the words"))
                     .css("border:0;background:none;width:100%;min-width:0;font:500 13px/18px var(--mono)")
                     .on(On::Input, move |a, c| {
-                        let typed: Vec<String> = c.text.split_whitespace().map(str::to_lowercase).collect();
+                        let typed: SecretWords =
+                            c.text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().into();
                         let ends = c.text.ends_with(char::is_whitespace) && typed.len() == 1;
                         edit(a, &|w: &mut Vec<String>| {
                             if typed.len() > 1 {
                                 let from = if typed.len() >= w.len() { 0 } else { i };
-                                for (slot, t) in w[from..].iter_mut().zip(&typed) {
+                                for (slot, t) in w[from..].iter_mut().zip(typed.iter()) {
                                     slot.clone_from(t);
                                 }
                             } else {
@@ -1515,7 +1518,7 @@ pub fn lock_name(a: &App) -> String {
 /// A passphrase nobody can guess needs at least this many letters.
 pub const LONG: usize = 12;
 
-fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
+fn recovery(a: &App, step: u8, words: &[Secret; 3], pass: &str) -> El<App> {
     let pc = a.os.pc();
     if step == 2 {
         let own = !a.has_lock();
@@ -1555,7 +1558,7 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                             bare_input(pass, t!("Four or more random words"), t!("Passphrase")).attr("id", "first").on(
                                 On::Input,
                                 |a, c| {
-                                    dlg!(a, Dlg::Recovery { pass, .. } => pass.clone_from(&c.text));
+                                    dlg!(a, Dlg::Recovery { pass, .. } => *pass = c.text.clone().into());
                                 },
                             ),
                         )
@@ -1595,7 +1598,7 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                     .kid(ic("eye-off", 14.0))
                     .kid(t!("Hidden while you share your screen")),
             );
-        return Foot::new().no(t!("Later")).left(Some(copy_secret(a.seed.join(" "), t!("Copy"), "g"))).ok(
+        return Foot::new().no(t!("Later")).left(Some(copy_secret(Secret::new(a.seed.join(" ")), t!("Copy"), "g"))).ok(
             d,
             t!("I wrote them down"),
             |a, c| {
@@ -1614,7 +1617,7 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
             .css("gap:12px;position:relative")
             .kid(label("t2").css("width:66px;flex:none;white-space:nowrap").kid(t!("Word {n}", n = i + 1)))
             .kid(
-                input("in", words[j].clone(), "")
+                input("in", words[j].as_str(), "")
                     .cls_if(bad, "bad")
                     .attr_if(bad, "aria-invalid", "true")
                     .attr("id", if j == 0 { "first".to_owned() } else { format!("check{j}") })
@@ -1622,7 +1625,7 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                     .attr_if(bad, "aria-description", t!("This isn’t the right word"))
                     .css("font-family:var(--mono);font-size:13.5px")
                     .on(On::Input, move |a, c| {
-                        dlg!(a, Dlg::Recovery { words, .. } => words[j].clone_from(&c.text));
+                        dlg!(a, Dlg::Recovery { words, .. } => words[j] = c.text.clone().into());
                     }),
             )
             .kid(span("okt").css("position:absolute;right:11px;top:10px").kid(ok.then(|| ic("check", 16.0))))
@@ -1654,7 +1657,7 @@ fn lock(why: &str, pass: &str, bad: bool) -> El<App> {
                     .label(t!("Passphrase"))
                     .field(|f| f.secret = true)
                     .on(On::Input, |a, c| {
-                        dlg!(a, Dlg::Lock { pass, bad, .. } => { pass.clone_from(&c.text); *bad = false; });
+                        dlg!(a, Dlg::Lock { pass, bad, .. } => { *pass = c.text.clone().into(); *bad = false; });
                     }),
                 |a, c| a.try_unlock(c),
             ))
@@ -1730,7 +1733,7 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
     dialog(t!("Remove {name}?", name = name), 440.0)
         .sub(t!("It’s signed out and gets nothing new. If it was stolen, reset your identity instead."))
         .foot(btn("g", t!("It was stolen")).click(|a, c| {
-            a.ask(c, Dlg::Reset { words: vec![String::new(); 24] });
+            a.ask(c, Dlg::Reset { words: vec![String::new(); 24].into() });
         }))
         .foot(span("f1"))
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
@@ -1789,7 +1792,7 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                 &pass.is_some(),
                 vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
                 t!("Unlock it with"),
-                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
+                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(Secret::default)),
             ))
         }));
     let d =
@@ -1824,7 +1827,7 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                                 .attr("id", "first")
                                 .field(|f| f.secret = !see)
                                 .on(On::Input, |a, c| {
-                                    dlg!(a, Dlg::Export { pass, .. } => *pass = Some(c.text.clone()));
+                                    dlg!(a, Dlg::Export { pass, .. } => *pass = Some(c.text.clone().into()));
                                 }),
                         )
                         .kid(end),
@@ -1880,7 +1883,7 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
                     .label(name)
                     .field(|f| f.secret = secret)
                     .on(On::Input, |a, c| {
-                        dlg!(a, Dlg::Import { pass, bad, .. } => { pass.clone_from(&c.text); *bad = false; });
+                        dlg!(a, Dlg::Import { pass, bad, .. } => { *pass = c.text.clone().into(); *bad = false; });
                     }),
                 |a, _| a.import(),
             ))

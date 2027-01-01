@@ -288,10 +288,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     if let (true, Some(r)) = (over, room) {
         if fresh {
             let u = u.clone();
-            e = e.kid(line("check", t!("Clear the New mark")).click(move |a, _| {
-                a.edit(&u).fresh = false;
-                a.menu = None;
-            }));
+            e = e.kid(line("check", t!("Clear the New mark")).click(move |a, _| a.allow_same_name(&u)));
         }
         if p.bot.is_none() {
             let (u, r, is) = (u.clone(), r.clone(), role == Some(Role::Admin));
@@ -381,11 +378,13 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
         let up = a.up(u);
         let doing = if p.bot.is_some() {
             bots::owner(a, u)
+        } else if p.fresh {
+            // Nothing they write about themselves may hide this.
+            t!("Same name as someone else")
         } else if !up {
             a.last_seen(u)
         } else {
-            let n = a.note_of(u);
-            if n.is_empty() && p.fresh { t!("Same name as someone else") } else { n }
+            a.note_of(u)
         };
         let role = match role {
             Role::Owner => Some(t!("Owner")),

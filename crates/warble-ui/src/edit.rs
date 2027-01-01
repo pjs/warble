@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroize;
 
 use crate::text::Layout;
 
@@ -42,9 +43,21 @@ pub struct Edit {
     fresh: bool,
 }
 
+/// A field that goes takes what was typed in it along, because that can be a passphrase.
+impl Drop for Edit {
+    fn drop(&mut self) {
+        self.text.zeroize();
+        self.pending.zeroize();
+        self.undo.iter_mut().chain(&mut self.redo).for_each(|(t, _)| t.zeroize());
+    }
+}
+
 impl Edit {
     pub fn new(text: &str) -> Self {
-        Self { text: text.to_owned(), caret: text.len(), anchor: text.len(), ..Self::default() }
+        let mut e = Self::default();
+        text.clone_into(&mut e.text);
+        (e.caret, e.anchor) = (text.len(), text.len());
+        e
     }
 
     /// Takes over a value the app set. That can be undone, unless it is only what the app made of something typed just now.
@@ -275,7 +288,8 @@ mod tests {
 
     #[test]
     fn stops_blinking() {
-        let mut e = Edit { touched: 5.0, ..Edit::default() };
+        let mut e = Edit::default();
+        e.touched = 5.0;
         let (mut now, mut shown) = (5.0, vec![]);
         while let (on, Some(next)) = e.blinks(now) {
             shown.push(on);

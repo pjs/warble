@@ -13,7 +13,6 @@ use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
 use warble_ui::{Ask, Cx};
-use zeroize::Zeroizing;
 
 use super::ids::hex;
 use super::pictures::{Key, Pictures, Plain, Size};
@@ -103,10 +102,6 @@ fn lighten(o: &Opener, kinds: &mut [FileKind]) {
     }
 }
 
-fn hide(s: String) -> Zeroizing<String> {
-    Zeroizing::new(s)
-}
-
 fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -191,7 +186,7 @@ impl Live {
                 self.system.find_lock();
                 self.send(Do::Words);
             }
-            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(|p| Opens::Passphrase(hide(p))))),
+            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(Opens::Passphrase))),
             // The system keeps a key of its own for it, and only gives it out to you.
             Cmd::SeedLocked => self.system.make_lock(|l, a, key| {
                 if let Some(key) = key {
@@ -203,7 +198,7 @@ impl Live {
             }),
             Cmd::Unlock(what) => {
                 if self.safe == api::Safe::Passphrase {
-                    self.send(Do::Unlock(Opens::Passphrase(hide(what))));
+                    self.send(Do::Unlock(Opens::Passphrase(what)));
                 } else if self.safe == api::Safe::System {
                     self.system.ask_who(&what);
                 } else {
@@ -213,11 +208,11 @@ impl Live {
             }
             Cmd::Recover(w) => {
                 self.said.file = false;
-                self.send(Do::Recover(hide(w)));
+                self.send(Do::Recover(w));
             }
-            Cmd::LinkHere(w) => self.send(Do::LinkHere(w)),
+            Cmd::LinkHere(w) => self.send(Do::LinkHere(w.to_string())),
             Cmd::LinkOther => {
-                a.link_words.clear();
+                a.link_words = Default::default();
                 self.send(Do::LinkOther);
             }
             Cmd::LinkDigits(d) => self.send(Do::LinkDigits(d)),
@@ -227,17 +222,17 @@ impl Live {
             Cmd::NewAddress => self.send(Do::NewAddress),
             Cmd::NewIdentity(w) => {
                 self.renewing = true;
-                self.send(Do::NewIdentity(hide(w)));
+                self.send(Do::NewIdentity(w));
             }
             Cmd::Export { path, history, pass } => {
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 let t = a.toast(t!("Making the backup"));
                 (t.icon, t.until) = (Some("hard-drive"), None);
-                self.send(Do::Export { path, history, pass: pass.map(hide) });
+                self.send(Do::Export { path, history, pass });
             }
             Cmd::Restore { path, secret } => {
                 (self.said.file, a.opening) = (true, true);
-                self.send(Do::Restore { path, secret: hide(secret) });
+                self.send(Do::Restore { path, secret });
             }
             Cmd::Weigh => self.send(Do::Weigh),
 
@@ -311,7 +306,7 @@ impl Live {
                 self.on(h(&room).zip(h(&who)), |(room, who)| Do::SetRole { room, who, role });
             }
             Cmd::HandOver { room, who, words } => {
-                self.on(h(&room).zip(h(&who)), |(room, who)| Do::HandOver { room, who, words: hide(words) });
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::HandOver { room, who, words });
             }
             Cmd::TakeOver { room, yes } => self.on(h(&room), |room| Do::TakeOver { room, yes }),
             Cmd::Invite { room, history } => {
@@ -364,6 +359,8 @@ impl Live {
             Cmd::Block { who, yes } => self.on(h(&who), |who| Do::Block { who, yes }),
             Cmd::SafetyNumber(u) => self.on(h(&u), Do::SafetyNumber),
             Cmd::Verified { who, yes } => self.on(h(&who), |who| Do::Verified { who, yes }),
+            Cmd::SameName(u) => self.on(h(&u), Do::SameName),
+            Cmd::StreamVolume { who, percent } => self.on(h(&who), |who| Do::StreamVolume { who, percent }),
             Cmd::Volume { who, percent } => self.on(h(&who), |who| Do::Volume { who, percent }),
             Cmd::Hush { who, yes } => self.on(h(&who), |who| Do::Hush { who, yes }),
             Cmd::QuietBot { who, yes } => self.on(h(&who), |who| Do::QuietBot { who, yes }),
@@ -527,7 +524,7 @@ impl Live {
                 os::open_folder(&one.unwrap_or(dir));
             }
             // The code it takes is what signs this person out, so that nothing is lost before there is one.
-            Cmd::RunBot(code) => self.send(Do::RunBot(code)),
+            Cmd::RunBot(code) => self.send(Do::RunBot(code.to_string())),
             Cmd::StopBeingBot => self.send(Do::Bots(bots::Do::Quit)),
         }
     }
@@ -930,6 +927,6 @@ fn picked_backup(a: &mut App, c: Chosen) {
         a.filled.wrong = None;
         return;
     }
-    let d = Dlg::Import { path, size: m.len(), saved, locked, pass: String::new(), bad: false };
+    let d = Dlg::Import { path, size: m.len(), saved, locked, pass: crate::model::Secret::default(), bad: false };
     a.wishes.push(crate::app::act(move |a, c| a.ask(c, d.clone())));
 }

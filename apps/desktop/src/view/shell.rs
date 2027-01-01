@@ -473,15 +473,19 @@ pub fn share_items(a: &App) -> Vec<Item> {
     } else {
         Item::new(t!("Show your stream")).icon("eye").on(|a, _| a.show_self())
     };
-    vec![
+    let mut l = vec![
         Item::head(format!("{}\n{}", t!("Sharing {title}", title = s.stream.title), watchers(a))),
         Item::new(t!("Quality")).icon("sliders-horizontal").value(s.stream.quality.clone()).sub(quality),
-        Item::new(sound.0).icon(sound.1).on(|a, _| a.set_share(|s| s.sound = !s.sound)),
         mirror,
         Item::new(t!("Share something else")).icon("monitor").on(|a, c| a.open_share(c)),
         Item::sep(),
         Item::new(t!("Stop sharing")).icon("monitor-x").danger().on(|a, _| a.stop_share()),
-    ]
+    ];
+    // Some systems give out no sound, so there is none to turn on.
+    if !a.no_stream_sound {
+        l.insert(2, Item::new(sound.0).icon(sound.1).on(|a, _| a.set_share(|s| s.sound = !s.sound)));
+    }
+    l
 }
 
 fn device_items(a: &App, mic: bool) -> Vec<Item> {

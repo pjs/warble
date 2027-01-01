@@ -189,7 +189,7 @@ impl Node {
                     self.hub.hush(&who, self.is_blocked(&who) || self.is_hushed(&who));
                 }
             }
-            "verified" | "name" => self.dirty.everyone = true,
+            "verified" | "same" | "name" => self.dirty.everyone = true,
             "tell" => self.dirty.rooms.extend(hash(rest)),
             "link" => self.dirty.doors = true,
             "holds" => {
