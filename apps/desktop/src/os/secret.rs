@@ -53,7 +53,10 @@ pub fn key(dir: &Path) -> Result<Key, Fail> {
     let entry = keyring::Entry::new(super::APP_ID, "database").map_err(|e| Fail::Shut(e.to_string()));
     let entry = match entry {
         Ok(e) => e,
-        Err(_) if cfg!(target_os = "linux") && !old => return from_file(dir, old),
+        Err(_) if cfg!(target_os = "linux") && !old => {
+            log::warn!("there is no keyring, so the key goes into a file: {:?}", keyring::Entry::store_status());
+            return from_file(dir, old);
+        }
         Err(e) => return Err(e),
     };
     match entry.get_secret() {
