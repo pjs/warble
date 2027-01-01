@@ -224,9 +224,14 @@ impl Live {
             }
         }
         warble_screen::code::use_card(a.prefs.hardware);
+        let was = (a.card_fails, a.pointer_waits);
+        a.card_fails = warble_screen::code::card_fails();
+        a.pointer_waits = false;
+        self.curtain.hold(a.shows_secret());
         if let Some(s) = &self.share {
-            s.hold(a.shows_secret());
+            a.pointer_waits = !s.show_pointer(a.prefs.stream_cursor);
         }
+        changed |= was != (a.card_fails, a.pointer_waits);
         changed |= self.compare_watched(a);
         self.compare_line(a);
         self.compare_beside(a);
@@ -254,6 +259,14 @@ impl Live {
             .filter(|(k, c)| c.is_over() || !a.playing.contains_key(k))
             .map(|(k, _)| k.clone())
             .collect();
+        for k in self.clips.iter().filter(|(_, c)| c.is_mute()).map(|(k, _)| k) {
+            if let Some(p) = a.playing.get_mut(k)
+                && !std::mem::replace(&mut p.told, true)
+            {
+                a.toast(t!("The sound of this video can’t be played")).icon = Some("volume-x");
+                changed = true;
+            }
+        }
         for k in clips {
             self.clips.remove(&k);
             a.playing.remove(&k);
@@ -314,7 +327,7 @@ impl Live {
 
     /// Says with a sound that someone else came into the same voice or left it.
     fn compare_mates(&mut self, a: &App) {
-        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME).collect();
+        let now: HashSet<Id> = a.mates().into_iter().filter(|u| &**u != ME && !a.person(u).blocked).collect();
         let was = std::mem::replace(&mut self.said.mates.0, now.clone());
         if was == now || a.voice.is_none() {
             return;
@@ -465,6 +478,11 @@ impl Live {
             if look.is_none() {
                 self.show_chat(a, &a.cur.clone());
             }
+        }
+        let stay = (a.far > 0).then_some(&a.cur).and_then(|c| self.ids.hash(c));
+        if stay != self.said.stay {
+            self.said.stay = stay;
+            self.send(Do::Stay(stay));
         }
         for (id, c) in &a.chats {
             let known = self.said.drafts.get(id);
@@ -672,11 +690,19 @@ impl Live {
         let (title, game) = of.map_or((String::new(), false), |s| (s.title.clone(), s.kind == Source::Game));
         let Some(phone) = self.phone.clone() else { return };
         let no = self.coming.as_ref().map_or(self.shared, |c| c.no) + 1;
-        let showing = Showing { title, game, sound, ..Showing::default() };
+        let plain = match kind {
+            warble_screen::Kind::Game => t!("Game"),
+            warble_screen::Kind::Screen => t!("Screen"),
+            warble_screen::Kind::Window => t!("Window"),
+        };
+        let showing = Showing { title, plain, game, sound, ..Showing::default() };
         self.coming = Some(Coming { no, showing, news: vec![] });
         let on = Arc::new(AtomicBool::new(false));
         let out = Arc::new(Out { hub: self.core.media().clone(), on: on.clone() });
         let (quality, cursor) = (name_of(quality), a.prefs.stream_cursor);
+        // Before the capture begins, so that not even its first picture shows a secret.
+        self.curtain.hold(a.shows_secret());
+        let curtain = self.curtain.clone();
         let (news, heard) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("share news".into()).spawn(move || {
@@ -690,7 +716,7 @@ impl Live {
                 if !warble_screen::find::allowed() {
                     return Err(None);
                 }
-                let w = warble_screen::What { id: &id, kind, quality, sound, cursor };
+                let w = warble_screen::What { id: &id, kind, quality, sound, cursor, curtain: &curtain };
                 Share::start(w, out, phone, news).map_err(|e| Some(e.to_string()))
             },
             move |l, a, r| {
@@ -703,7 +729,6 @@ impl Live {
                         }
                         let Some(of) = &mut a.share else { return };
                         of.asking = false;
-                        s.hold(a.shows_secret());
                         // The one before ends first, so that the two never go out together.
                         l.share = None;
                         (l.share, l.shared, l.showing) = (Some(s), no, Some(c.showing));
@@ -776,7 +801,7 @@ impl Live {
                     s.stream.title = t!("Window");
                 }
                 let Some(s) = &mut self.showing else { return };
-                s.title = t!("Window");
+                (s.title, s.plain) = (t!("Window"), t!("Window"));
                 let s = s.clone();
                 if !s.layers.is_empty() {
                     self.send(Do::Show(Some(s)));

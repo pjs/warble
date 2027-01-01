@@ -122,6 +122,8 @@ pub struct Line {
     pub width: f32,
     pub range: Range<usize>,
     pub glyphs: Vec<Glyph>,
+    /// Whether the paragraph is read from right to left.
+    pub rtl: bool,
 }
 
 impl Line {
@@ -183,6 +185,17 @@ impl Layout {
             }
         }
         (i, x)
+    }
+
+    /// The same for a caret that is at the end of a line which goes on below, rather than at the start of that one.
+    pub fn caret_late(&self, at: usize) -> (usize, f32) {
+        let (i, x) = self.caret(at);
+        match i.checked_sub(1).map(|i| (i, &self.lines[i])) {
+            Some((up, l)) if l.range.end == at && self.lines[i].range.start == at => {
+                (up, l.glyphs.iter().map(|g| g.left + g.width).fold(0.0, f32::max))
+            }
+            _ => (i, x),
+        }
     }
 
     /// The place in the text nearest to a point.
@@ -308,6 +321,26 @@ impl Fallback for Others {
     }
 }
 
+/// Whose shapes the characters get that Chinese, Japanese and Korean share, going by the languages that someone has set,
+/// the favourite first. These are the names that the lists of fonts know.
+fn reads(languages: impl IntoIterator<Item = String>) -> &'static str {
+    let of = |l: String| {
+        let l = l.to_lowercase().replace('_', "-");
+        let mut parts = l.split(['-', '.', '@']);
+        let first = parts.next()?;
+        let has = |p: &[&str]| parts.clone().any(|x| p.contains(&x));
+        match first {
+            "ja" => Some("ja"),
+            "ko" => Some("ko"),
+            "zh" if has(&["hk", "mo"]) => Some("zh-HK"),
+            "zh" if has(&["tw", "hant"]) => Some("zh-TW"),
+            "zh" => Some("zh-CN"),
+            _ => None,
+        }
+    };
+    languages.into_iter().find_map(of).unwrap_or("en-US")
+}
+
 /// Lets the letters of one of our fonts be fitted to whole rows of pixels. That only happens for fonts without
 /// instructions of their own. Ours have a few in `prep`, but they do nothing except stop it, so the table is emptied.
 fn fitted(font: &[u8]) -> Vec<u8> {
@@ -328,6 +361,34 @@ pub struct Text {
     cache: HashMap<u64, (Rc<Layout>, u32)>,
     metrics: HashMap<(Family, u16), (f32, f32)>,
     pass: u32,
+    /// Something was to be written that Warble's own fonts don't have, and the system's aren't there yet.
+    lacks: bool,
+    /// How often other fonts came. What was laid out before the last time is out of date.
+    pub edition: u32,
+}
+
+/// Every font there is: Warble's own, and the system's for every script they don't cover.
+pub struct Fonts(FontSystem);
+
+impl Fonts {
+    /// It can take a while to find the system's.
+    pub fn find(system: bool) -> Self {
+        let own = [
+            &include_bytes!("../fonts/HankenGrotesk.ttf")[..],
+            &include_bytes!("../fonts/WarbleSerif.ttf")[..],
+            &include_bytes!("../fonts/JetBrainsMono.ttf")[..],
+        ];
+        // Ours come first, so they have the same numbers with and without the system's.
+        let mut db = fontdb::Database::new();
+        for f in own {
+            db.load_font_source(fontdb::Source::Binary(Arc::new(fitted(f))));
+        }
+        if system {
+            db.load_system_fonts();
+        }
+        let locale = reads(sys_locale::get_locales());
+        Self(FontSystem::new_with_locale_and_db_and_fallback(locale.into(), db, Others::default()))
+    }
 }
 
 impl Default for Text {
@@ -339,28 +400,36 @@ impl Default for Text {
 impl Text {
     /// Opens Warble's own fonts, and the system's for every script they don't cover.
     pub fn new(system: bool) -> Self {
-        let own = [
-            &include_bytes!("../fonts/HankenGrotesk.ttf")[..],
-            &include_bytes!("../fonts/WarbleSerif.ttf")[..],
-            &include_bytes!("../fonts/JetBrainsMono.ttf")[..],
-        ];
-        let mut db = fontdb::Database::new();
-        for f in own {
-            db.load_font_source(fontdb::Source::Binary(Arc::new(fitted(f))));
+        Self {
+            fonts: Fonts::find(system).0,
+            swash: SwashCache::new(),
+            cache: HashMap::new(),
+            metrics: HashMap::new(),
+            pass: 0,
+            lacks: false,
+            edition: 0,
         }
-        if system {
-            db.load_system_fonts();
+    }
+
+    /// Goes on with these fonts. If something [is lacking](Text::lacks), everything has to be laid out again after it.
+    pub fn take(&mut self, all: Fonts) {
+        self.fonts = all.0;
+        // Each window lays its texts out again by itself when this changes.
+        if std::mem::take(&mut self.lacks) {
+            self.cache.clear();
+            self.edition += 1;
         }
-        let locale = std::env::var("LANG").ok().and_then(|l| Some(l.split('.').next()?.replace('_', "-")));
-        let locale = locale.filter(|l| l.len() > 1).unwrap_or_else(|| "en-US".into());
-        let fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, Others::default());
-        Self { fonts, swash: SwashCache::new(), cache: HashMap::new(), metrics: HashMap::new(), pass: 0 }
+    }
+
+    /// Whether anything was written since the last [`Text::take`] that may look different with more fonts.
+    pub fn lacks(&self) -> bool {
+        self.lacks
     }
 
     /// Lets go of paragraphs that have not been used for a while. Called once per layout.
     pub fn tick(&mut self) {
         self.pass += 1;
-        if self.pass % 64 == 0 {
+        if self.pass.is_multiple_of(64) {
             let old = self.pass - 64;
             self.cache.retain(|_, (_, used)| *used >= old);
         }
@@ -489,21 +558,47 @@ impl Text {
         }
     }
 
-    /// Ends the last line with three dots.
+    /// Ends the last line with three dots. What doesn't fit is what would be read last, wherever in the line that is.
     fn cut(&mut self, l: &mut Layout, runs: &[Run], width: f32) {
         let Some(line) = l.lines.last_mut() else { return };
-        let run = line.glyphs.last().map_or(0, |g| g.run);
+        let run = line.glyphs.iter().max_by_key(|g| g.range.start).map_or(0, |g| g.run);
         let Some(face) = runs.get(run as usize).map(|r| r.face.clone()) else { return };
         let dots = self.layout(&[Run { text: "…".into(), face, node: 0, space: None }], Fit::default());
         let Some(dot) = dots.lines.first().and_then(|x| x.glyphs.first()) else { return };
-        while line.glyphs.last().is_some_and(|g| g.left + g.width + dot.width > width) {
-            line.glyphs.pop();
+        // Letters that belong together, such as one and its accent, go together.
+        let mut parts: Vec<(u32, f32)> = line.glyphs.iter().map(|g| (g.range.start, g.width)).collect();
+        parts.sort_by_key(|p| std::cmp::Reverse(p.0));
+        let mut left: f32 = parts.iter().map(|p| p.1).sum();
+        let mut end = line.range.end as u32;
+        for part in parts.chunk_by(|a, b| a.0 == b.0) {
+            if left + dot.width <= width {
+                break;
+            }
+            left -= part.iter().map(|p| p.1).sum::<f32>();
+            end = part[0].0;
         }
-        let left = line.glyphs.last().map_or(0.0, |g| g.left + g.width);
-        let end = line.glyphs.last().map_or(line.range.start as u32, |g| g.range.end);
-        let run = line.glyphs.last().map_or(run, |g| g.run);
-        line.glyphs.push(Glyph { x: left + dot.x, left, run, range: end..line.range.end as u32, ..dot.clone() });
-        line.width = left + dot.width;
+        let start = line.glyphs.iter().map(|g| g.left).fold(f32::MAX, f32::min);
+        line.glyphs.retain(|g| g.range.start < end);
+        // Letters come in the order they are read. From here on, it is where they are that matters.
+        line.glyphs.sort_by(|a, b| a.left.total_cmp(&b.left));
+        let run = line.glyphs.iter().max_by_key(|g| g.range.start).map_or(run, |g| g.run);
+        let whole: f32 = line.glyphs.iter().map(|g| g.width).sum::<f32>() + dot.width;
+        // The dots are where reading ends: on the right, or on the left.
+        let dots = Glyph { run, range: end..line.range.end as u32, rtl: line.rtl, ..dot.clone() };
+        let mut at = 0.0;
+        if line.rtl {
+            // A line that was wrapped keeps its place on the right.
+            at = if start > 0.5 { (line.width.min(width) - whole).max(0.0) } else { 0.0 };
+            line.glyphs.insert(0, dots);
+        } else {
+            line.glyphs.push(dots);
+        }
+        for g in &mut line.glyphs {
+            g.x += at - g.left;
+            g.left = at;
+            at += g.width;
+        }
+        line.width = at;
         l.cut = true;
     }
 
@@ -585,6 +680,7 @@ impl Text {
                 up = up.max(a);
                 down = down.max(d);
                 right = right.max(g.x + g.w);
+                self.lacks |= g.glyph_id == 0;
                 glyphs.push(Glyph {
                     font: g.font_id,
                     id: g.glyph_id,
@@ -610,6 +706,7 @@ impl Text {
                 width: right,
                 range: from..to.unwrap_or(from).min(whole.max(from)),
                 glyphs,
+                rtl: r.rtl,
             });
             top += up + down;
         }
@@ -671,6 +768,18 @@ mod tests {
     }
 
     #[test]
+    fn it_says_when_more_fonts_would_help() {
+        let mut t = Text::new(false);
+        let write = |t: &mut Text, what: &str| drop(t.layout(&[run(what)], Fit::default()));
+        write(&mut t, "Bring soup");
+        assert!(!t.lacks());
+        write(&mut t, "\u{13000}");
+        assert!(t.lacks());
+        t.take(Fonts::find(false));
+        assert!(!t.lacks());
+    }
+
+    #[test]
     fn a_tab_keeps_columns_apart() {
         let mut t = Text::new(false);
         for word in ["", "i", "it", "Sum", "Oats", "Total", "Apples", "Carrots", "Blueberries"] {
@@ -695,6 +804,49 @@ mod tests {
         assert!(cut.cut && cut.lines.len() == 1 && cut.width <= 120.0);
         let two = t.layout(&words, Fit { width: Some(120.0), wrap: true, lines: Some(2), ..Fit::default() });
         assert!(two.cut && two.lines.len() == 2);
+    }
+
+    /// The dots are at the end of what is read, which is on the left in Arabic and Hebrew, and nothing lies under them.
+    #[test]
+    fn cuts_where_reading_ends() {
+        let mut t = Text::new(false);
+        let narrow = Fit { width: Some(90.0), ellipsis: true, ..Fit::default() };
+        for (text, left) in [
+            ("Bring soup for the winter map", false),
+            ("محمد عبد الرحمن بن خالد الأندلسي", true),
+            ("שלום לכולם וברוכים הבאים לחדר", true),
+            ("Map of שלום לכולם וברוכים הבאים", false),
+        ] {
+            let l = t.layout(&[run(text)], narrow);
+            let line = &l.lines[0];
+            assert!(l.cut && line.width <= 90.0, "{text}");
+            let dots = if left { line.glyphs.first() } else { line.glyphs.last() }.unwrap();
+            assert_eq!(dots.range.end as usize, text.len(), "{text}");
+            let start = line.glyphs.iter().map(|g| g.range.start).min();
+            assert_eq!(start, Some(0), "{text}: its start is there");
+            let first = line.glyphs.iter().rfind(|g| g.range.start == 0).unwrap();
+            assert!(!left || first.left + first.width > line.width - 0.1, "{text}: it starts on the right");
+            for pair in line.glyphs.windows(2) {
+                assert!((pair[0].left + pair[0].width - pair[1].left).abs() < 0.01, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_characters_look_like_at_home() {
+        let fonts = |l: &[&str]| {
+            let of = reads(l.iter().map(|l| (*l).to_owned()));
+            PlatformFallback.script_fallback(unicode_script::Script::Han, of)
+        };
+        let all = [&["zh-CN"], &["ja-JP"], &["ko-KR"], &["zh-TW"], &["zh-HK"]].map(|l| fonts(l));
+        for (i, f) in all.iter().enumerate() {
+            assert!(!f.is_empty() && !all[..i].contains(f), "{f:?}");
+        }
+        assert_eq!(fonts(&["en-US", "ja-JP"]), all[1], "the second language tells, if the first doesn't use them");
+        assert_eq!(fonts(&["zh-Hant-TW"]), all[3]);
+        assert_eq!(fonts(&["zh-Hant-HK"]), all[4]);
+        assert_eq!(fonts(&["zh_Hans_SG.UTF-8"]), all[0]);
+        assert_eq!(fonts(&["tr-TR"]), fonts(&[]));
     }
 
     #[test]

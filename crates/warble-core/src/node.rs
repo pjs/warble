@@ -14,12 +14,12 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use warble_crypto::hybrid::Key;
 use warble_crypto::{Hash, pack, unpack_open};
-use warble_net::{Here, Net, Options, Peer};
+use warble_net::{Here, MESSAGE, Net, Options, Peer};
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{Act, Kind, List, Members, Reach, SignedChange};
-use warble_sync::room::{self, Me, Msg, Out, Room, To};
-use warble_sync::store::{Store, StoreError};
+use warble_sync::room::{self, Checked, Me, Msg, Out, Room, To};
+use warble_sync::store::{CHECKED, CLEARED, Store, StoreError};
 
 use crate::account::{Account, Kept, Secrets, kept};
 use crate::api::{Cmd, Event, Linking, PersonView, RoomView, Talker, Tell};
@@ -32,8 +32,9 @@ use crate::ladder::Ladder;
 use crate::own::Keeps;
 use crate::papers::Papers;
 use crate::people::Heard;
+use crate::spots::Spots;
 use crate::tags::Tags;
-use crate::wire::{Beat, Signal, Wire};
+use crate::wire::{Beat, Pieces, Signal, Wire, pieces};
 use crate::{Config, Fail, Helping, Machine, Res, media};
 
 /// What a room needs from outside for each step. A macro, so that the parts can be borrowed one by one.
@@ -74,7 +75,7 @@ impl Jobs {
 /// The time by this computer's clock when Warble last ran.
 const CLOCK: &str = "clock";
 /// In a room with this many people or fewer, everyone is close.
-const FEW: usize = 10;
+pub const FEW: usize = 10;
 
 /// How many messages are put on the screen at once.
 pub const PAGE: usize = 60;
@@ -89,20 +90,28 @@ pub struct Place {
     pub beats: HashMap<Hash, (Beat, Instant)>,
     /// Whom each device in voice only reaches through a public relay.
     pub far: HashMap<Hash, (Vec<Hash>, Instant)>,
+    /// How those who share a stream pack it. Early versions don't say.
+    pub packing: HashMap<Hash, (u8, Instant)>,
     /// How many messages are on the screen: the newest ones, or those before the one in `around`, and `after` it.
     pub loaded: usize,
     pub after: usize,
     pub around: Option<Hash>,
+    /// The first message on the screen while someone has scrolled up. It stays there when new ones come.
+    pub top: Option<(Moment, Hash)>,
     /// Something new has come after what is on the screen.
     pub came: bool,
     /// The first message that was new when someone last looked, and how many were.
     pub new: Option<(Hash, u32)>,
     pub late: Option<(u32, Vec<Hash>, Hash)>,
+    /// How far this person had read before they looked this time.
+    pub read: Option<Moment>,
     /// How many member changes were looked at.
     pub events: usize,
     /// Who has been slowed down lately, for telling the admins about a flood.
     pub flood: HashMap<Hash, Flood>,
     pub flooder: Option<Hash>,
+    /// When someone last called this person by name.
+    pub called: HashMap<Hash, i64>,
     /// Who still has to be told what the room's name and picture of this person are.
     pub greeted: bool,
     /// Until when it is left alone, after something of it couldn't be stored.
@@ -132,15 +141,19 @@ impl Place {
             kind,
             beats: HashMap::new(),
             far: HashMap::new(),
+            packing: HashMap::new(),
             loaded: PAGE,
             after: PAGE,
             around: None,
+            top: None,
             came: false,
             new: None,
             late: None,
+            read: None,
             events,
             flood: HashMap::new(),
             flooder: None,
+            called: HashMap::new(),
             greeted: false,
             rests: None,
             early: vec![],
@@ -188,10 +201,12 @@ pub struct Known {
     /// They are blocked, and share no room with this person. They don't get a link, so to them it looks as if this person
     /// were never online.
     pub shut: bool,
+    /// A room or chat with them allows the public relays.
+    pub public: bool,
 }
 
 /// What has to be shown anew.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Dirty {
     pub me: bool,
     pub everyone: bool,
@@ -230,12 +245,17 @@ pub struct Leaves {
 pub struct Node {
     pub dir: PathBuf,
     pub bots_dir: PathBuf,
+    /// See [`Config::build`].
+    pub build: String,
+    /// What the next start doesn't have to check again, until it is stored.
+    checked: Option<Vec<Checked>>,
     /// The program behind this bot, if this is one that has one.
     pub program_dir: Option<PathBuf>,
     pub talks: crate::program::Talks,
     pub machine: Machine,
     pub outside: bool,
     pub crowd: usize,
+    pub spare: u64,
     /// The port that was set by hand, or 0.
     pub port: u16,
     pub store: Store,
@@ -258,6 +278,14 @@ pub struct Node {
     pub kept: Kept,
     pub open: Option<(Secrets, Instant)>,
     pub looking: Option<Hash>,
+    /// When this person came back to Warble. What was said before that and only comes now is new to them.
+    pub here_since: i64,
+    /// How far this person has read where their other devices don't know it yet, and when to tell them.
+    pub to_mark: BTreeMap<Hash, (crate::own::ReadMark, Instant)>,
+    /// When their other devices were told last.
+    pub marked: Option<Instant>,
+    /// Notes of this person that newer ones have replaced.
+    pub outdated: Vec<Hash>,
     pub dirty: Dirty,
     pub sent_people: HashMap<Hash, PersonView>,
     pub sent_rooms: HashMap<Hash, RoomView>,
@@ -269,10 +297,15 @@ pub struct Node {
     pub files: Files,
     pub calls: Calls,
     pub doors: Doors,
+    /// The pictures that were deleted last from rooms, by their names, in case one should come back.
+    pub emoji_gone: VecDeque<(Hash, String, warble_sync::log::FileRef)>,
+    /// The rooms that this person has left while nobody was there to hear it.
+    pub byes: HashMap<Hash, crate::bye::Bye>,
     pub ladder: Ladder,
     pub bots: crate::bots::Bots,
     pub hold: crate::hold::Hold,
     pub tags: Tags,
+    pub spots: Spots,
     pub helps: Helping,
     pub host: Offer,
     pub beat_due: Option<Instant>,
@@ -290,6 +323,10 @@ pub struct Node {
     read: Option<Instant>,
     /// Nothing can be saved here at the moment, and this is when to try again whether that is over.
     pub cant_save: Option<Instant>,
+    /// What is in the message boxes and couldn't be saved yet.
+    pub unkept: HashMap<Hash, (String, Option<Hash>)>,
+    /// Which file the database is.
+    db: Option<FileMark>,
     /// The file of the database is damaged.
     broken: bool,
     /// When something may have to appear that waits for its time.
@@ -300,23 +337,46 @@ pub struct Node {
     pub apart: (bool, BTreeSet<Hash>),
     /// The chat that is open, the way it was shown last.
     pub sent_chat: Option<Box<crate::api::ChatView>>,
+    /// How many messages are unread in each room, as far as they were counted.
+    pub counted: std::cell::RefCell<HashMap<Hash, crate::chat::Counted>>,
+    /// Rooms with so many new messages that they are marked as read bit by bit, see [`Node::read_on`].
+    pub reading: BTreeMap<Hash, (i64, i64)>,
     /// Messages that came faster than anyone types, and when each of them shows.
     pub slowed: Vec<(i64, Hash, Hash)>,
+    /// What came while this device was off: when to tell of it, the room, and which message.
+    pub caught_up: Vec<(Instant, Hash, Hash)>,
+    pub began: Instant,
+    /// What the others were told last that this person says about themselves.
+    pub status_told: String,
     pub end: Option<End>,
     /// The rooms that still have to begin again, because there was no space on the disk for it.
     pub again: HashSet<Hash>,
     /// This device goes on with a new key or as someone new, and that is stored already. It starts over in a moment, and
     /// until then it still goes by the old one, but nothing it hears counts any more.
     pub moved_on: bool,
+    /// What comes in parts at the moment, from each device.
+    pub pieces: HashMap<Hash, Pieces>,
     pub leaves: Option<Leaves>,
+    /// It has just started, so the rooms go out without what takes long to work out. That follows right after.
+    pub brief: bool,
+    /// The chat to tell of before all others.
+    first: Option<Hash>,
     /// Asks another computer for a bot to run here.
     pub turning: Option<tokio::task::AbortHandle>,
     /// The bot that this device becomes once the person who was signed in here is out.
     pub turns: bool,
     /// What was written in a room that this device is still being let into, and since when each waits.
     pub unsent: Vec<(Instant, Cmd)>,
+    /// Messages whose files are being encrypted, each with a number of its own.
+    pub sealing: Vec<(u64, Cmd)>,
     ticks: u64,
+    /// When this device last gave itself new keys in a room.
+    renewed: Option<Instant>,
     refused: VecDeque<String>,
+    /// What [`crate::Cmd::Still`] brought.
+    pub still: Option<Vec<u8>>,
+    /// The one from the last time couldn't be deleted yet.
+    old_still: bool,
 }
 
 /// Opens the account or waits until there is one, then serves it. When it says that it has stopped, the store is closed.
@@ -327,7 +387,15 @@ pub async fn run(
     out: mpsc::UnboundedSender<Event>,
     hub: Arc<media::Hub>,
     shelf: crate::papers::Shared,
+    still: &std::sync::mpsc::Sender<Vec<u8>>,
 ) {
+    // The window waits for it, so it comes before everything else.
+    if let Ok(Some((at, s))) = store.get::<(i64, Vec<u8>)>(STILL) {
+        // Every end writes down when it was. An older version, which doesn't know of the picture, may have been here since.
+        if store.get::<i64>(CLOCK).is_ok_and(|c| c == Some(at)) {
+            let _ = still.send(s);
+        }
+    }
     serve(c, store, todo, &out, hub, shelf).await;
     let _ = out.send(Event::Stopped);
 }
@@ -344,11 +412,19 @@ async fn serve(
         let _ = out.send(Event::Invited(link));
     }
     let (mut signed_in, mut key) = (false, zeroize::Zeroizing::new(c.key));
+    let mut db = mark_of(&c.dir);
     loop {
         match Account::load(&store) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                crate::files::clear(&c.dir);
+                // Without that, the database itself got lost, and the files may still be of use with a copy of it. And if
+                // the folder was replaced meanwhile, they belong to someone else.
+                if let Ok(Some(true)) = store.get(CLEARED)
+                    && mark_of(&c.dir) == db
+                    && crate::files::clear(&c.dir)
+                {
+                    let _ = store.unset(CLEARED);
+                }
                 match crate::bots::turn(&store) {
                     Ok(true) => {
                         if signed_in {
@@ -375,9 +451,10 @@ async fn serve(
             }
         }
         match Node::start(&c, store, out.clone(), hub.clone(), shelf.clone()).await {
-            Ok((mut n, incoming, work)) => {
+            Ok((mut n, incoming, opens, work)) => {
                 signed_in = true;
-                n.serve(incoming, work, &mut todo).await;
+                n.db = db;
+                n.serve(incoming, opens, work, &mut todo).await;
                 let over = !matches!(n.end, Some(End::Again | End::Out));
                 // Whoever quits before the bot starts is gone from here all the same.
                 if over
@@ -388,13 +465,25 @@ async fn serve(
                 }
                 n.close().await;
                 let stays = n.stays();
+                let still = n.still.take().filter(|_| matches!(n.end, Some(End::Stop)) && !n.turns);
                 store = n.store;
+                let kept = match still {
+                    Some(s) => store.set(CLOCK, &n.now).and_then(|()| store.set(STILL, &(n.now, s))),
+                    // It is gone already, unless the disk was full.
+                    None => store.unset(STILL),
+                };
+                if let Err(e) = kept {
+                    warn!("the picture for the next start can't be changed: {e}");
+                }
                 if matches!(n.end, Some(End::Out)) {
                     // Something may have been written since, such as a text that was still in a message box.
                     if let Err(e) = store.clear(stays) {
                         warn!("something may be left of who was signed in here: {e}");
                     }
-                    if let Some(new) = &c.new_key {
+                    // If the folder was replaced meanwhile, the database in it is someone else's.
+                    if let Some(new) = &c.new_key
+                        && mark_of(&c.dir) == db
+                    {
                         store = match anew(&c.dir, store, &mut key, new).await {
                             Ok(s) => s,
                             Err(e) => {
@@ -403,6 +492,7 @@ async fn serve(
                                 break;
                             }
                         };
+                        db = mark_of(&c.dir);
                     }
                 }
                 if over {
@@ -418,10 +508,32 @@ async fn serve(
     }
 }
 
+/// One step of the clock, and how many it takes at once while there is no call.
+const STEP: Duration = Duration::from_millis(50);
+const CALM: u32 = 4;
+
+/// Tells a file from another one with the same name.
+#[cfg(unix)]
+type FileMark = (u64, u64);
+#[cfg(not(unix))]
+type FileMark = ();
+
+fn mark_of(dir: &Path) -> Option<FileMark> {
+    let m = std::fs::metadata(dir.join("warble.db")).ok()?;
+    #[cfg(unix)]
+    return Some((std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        Some(())
+    }
+}
+
 /// Begins a new database with a new key for a device that was signed out. Something of the old one may still be on the
 /// disk or in a backup, and with this nothing opens that any more.
 async fn anew(dir: &Path, old: Store, key: &mut [u8; 32], new: &crate::NewKey) -> Res<Store> {
     let (port, turns) = (old.get::<u16>("port")?, old.get::<Found>(TURNS).ok().flatten());
+    let cleared = old.get::<bool>(CLEARED)?;
     drop(old);
     // Another name first: if that doesn't work, nothing was touched, and the old one goes on.
     match std::fs::rename(dir.join("warble.db"), dir.join(GOING)) {
@@ -442,6 +554,10 @@ async fn anew(dir: &Path, old: Store, key: &mut [u8; 32], new: &crate::NewKey) -
     if let Some(f) = turns {
         store.set(TURNS, &f)?;
     }
+    // The files next to it are still to go.
+    if let Some(c) = cleared {
+        store.set(CLEARED, &c)?;
+    }
     Ok(store)
 }
 
@@ -459,6 +575,14 @@ pub fn clear_old(dir: &Path) {
         match std::fs::remove_file(dir.join(f)) {
             Err(e) if e.kind() != ErrorKind::NotFound => warn!("{f} of the old database stays: {e}"),
             _ => {}
+        }
+    }
+    let kept = format!("warble.db{}", warble_sync::store::KEPT);
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with(&kept)
+            && let Err(e) = std::fs::remove_file(f.path())
+        {
+            warn!("a file of the old database stays: {e}");
         }
     }
     crate::settle(dir);
@@ -486,11 +610,18 @@ fn cant_start(dir: &Path, why: &Fail, out: &mpsc::UnboundedSender<Event>) {
     let _ = out.send(Event::CantStart);
 }
 
+/// Something new shows at once. While more and more comes, it is gathered for this long, so that showing it takes no time
+/// from the rest.
+const GATHER: Duration = Duration::from_millis(30);
+
 /// How often to try whether things can be saved again.
 const SAVES: Duration = Duration::from_secs(10);
 
 /// Nobody has to answer for this long before Warble asks around, and it asks again after this long.
 const QUIET: Duration = Duration::from_secs(20);
+
+/// Where [`crate::Cmd::Still`] is kept.
+const STILL: &str = warble_sync::store::STILL;
 
 /// No relay lets this device in, and no friend is there.
 pub struct Quiet {
@@ -518,6 +649,9 @@ pub fn clock() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Opens the way to the others. See [`Net::new`].
+type Opens = tokio::task::JoinHandle<warble_net::Result<()>>;
+
 impl Node {
     async fn start(
         c: &Config,
@@ -525,7 +659,7 @@ impl Node {
         out: mpsc::UnboundedSender<Event>,
         hub: Arc<media::Hub>,
         shelf: crate::papers::Shared,
-    ) -> Res<(Self, warble_net::Incoming, mpsc::UnboundedReceiver<Job>)> {
+    ) -> Res<(Self, warble_net::Incoming, Opens, mpsc::UnboundedReceiver<Job>)> {
         let account = Account::load(&store)?.ok_or("nobody is signed in")?;
         let me = account.me()?;
         let options = Options {
@@ -535,8 +669,9 @@ impl Node {
             port: if c.port == 0 { store.get("port")?.unwrap_or(0) } else { c.port },
             outside: c.outside,
         };
-        let (net, incoming) = Net::start(options).await?;
-        store.set("port", &net.port())?;
+        // The way out opens beside the rooms, because neither needs the other.
+        let (net, incoming, opens) = Net::new(options);
+        let opens = tokio::spawn(opens);
         let (jobs, work) = mpsc::unbounded_channel();
         let now = clock();
         if let Some(was) = store.get::<i64>(CLOCK)?.filter(|was| *was > now) {
@@ -544,9 +679,10 @@ impl Node {
         }
         store.set(CLOCK, &now)?;
         let (mut places, mut closed) = (BTreeMap::new(), 0);
-        for (n, id) in store.rooms()? {
-            let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
-            match Room::open(cx, n, id) {
+        let cx = room::Cx { store: &store, me: &me, now, tick: ticks() };
+        let (rooms, checked) = Room::open_all(cx, store.rooms()?, &c.build);
+        for (id, r) in rooms {
+            match r {
                 Ok(r) => {
                     if r.unread() > 0 {
                         warn!("{} entries of a room are from another version, so they don't count", r.unread());
@@ -573,12 +709,16 @@ impl Node {
             who(n).into_iter().for_each(|w| hub.hush(&w, yes));
         }
         let tags = Tags::load(&store, &me.device)?;
+        let spots = Spots::load(&store)?;
         let mut n = Self {
             dir: c.dir.clone(),
             bots_dir: c.bots.clone(),
+            build: c.build.clone(),
+            checked,
             machine: c.machine.clone(),
             outside: c.outside,
             crowd: c.crowd,
+            spare: c.spare,
             port: c.port,
             files: Files::new(&store)?,
             store,
@@ -599,6 +739,10 @@ impl Node {
             kept,
             open: None,
             looking: None,
+            here_since: now,
+            to_mark: BTreeMap::new(),
+            marked: None,
+            outdated: vec![],
             dirty: Dirty {
                 me: true,
                 everyone: true,
@@ -616,12 +760,17 @@ impl Node {
             sent_near: BTreeSet::new(),
             calls: Calls::default(),
             doors: Doors::default(),
+            emoji_gone: VecDeque::new(),
+            byes: HashMap::new(),
             ladder: Ladder::default(),
             bots: crate::bots::Bots::new(c.beside),
             program_dir: c.program.clone(),
+            brief: true,
+            first: c.first,
             talks: crate::program::Talks::default(),
             hold: crate::hold::Hold::default(),
             tags,
+            spots,
             helps,
             host: Offer::new(upload),
             beat_due: Some(Instant::now()),
@@ -632,34 +781,55 @@ impl Node {
             stale: None,
             read: None,
             cant_save: None,
+            unkept: HashMap::new(),
+            db: None,
             broken: false,
+            counted: Default::default(),
+            reading: BTreeMap::new(),
             next_show: None,
             shown: now,
             apart: (false, BTreeSet::new()),
             sent_chat: None,
             slowed: vec![],
+            caught_up: vec![],
+            began: Instant::now(),
+            status_told: String::new(),
             end: None,
             again: HashSet::new(),
             moved_on: false,
+            pieces: HashMap::new(),
             leaves: None,
             turning: None,
             turns: false,
             unsent: vec![],
+            sealing: vec![],
             ticks: 0,
+            renewed: None,
             refused: VecDeque::new(),
+            still: None,
+            old_still: false,
         };
         if closed > 0 {
             n.tell(Event::CantOpen(closed));
         }
         n.load_keeps()?;
+        n.status_told = n.status().map(|s| s.0).unwrap_or_default();
+        for who in n.keeps.all("hush/").filter_map(|(w, _)| crate::own::hash(w)) {
+            n.hub.hush(&who, true);
+        }
+        n.load_marks()?;
+        n.load_reading()?;
         n.turn_after_all()?;
         for who in n.keeps.all("block/").filter_map(|(w, _)| crate::own::hash(w)) {
             n.hub.hush(&who, true);
         }
         // What changed right before this was closed may not be in the copy that friends hold.
+        n.load_hold()?;
         n.hold.due = true;
         n.load_doors()?;
+        n.load_byes()?;
         n.sweep_files()?;
+        n.miss_files()?;
         n.bring_to_life();
         for id in n.places.keys().copied().collect::<Vec<_>>() {
             n.note_names(&id)?;
@@ -668,12 +838,13 @@ impl Node {
             n.dirty.rooms.insert(*id);
             n.dirty.chats.insert(*id);
         }
-        Ok((n, incoming, work))
+        Ok((n, incoming, opens, work))
     }
 
     async fn serve(
         &mut self,
         mut inc: warble_net::Incoming,
+        mut opens: Opens,
         mut work: mpsc::UnboundedReceiver<Job>,
         todo: &mut mpsc::UnboundedReceiver<Cmd>,
     ) {
@@ -692,10 +863,54 @@ impl Node {
                 hub.clone().stream(net.clone(), from, about, r);
             }
         });
-        let mut clock = tokio::time::interval(Duration::from_millis(50));
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = Instant::now();
+        let mut shown = Instant::now();
         self.step(|_| Ok(()));
+        // The other chats follow right after the one that shows, and so do the codes of the rooms.
+        let first = self.first.take().and_then(|c| self.chat_room(&c)).filter(|r| self.dirty.chats.contains(r));
+        let others = first.map(|r| std::mem::replace(&mut self.dirty.chats, [r].into()));
+        if let Some(r) = first {
+            // The line above the new messages is in its first picture, or everything would jump when it comes.
+            let read = self.read_to(&r);
+            self.places.get_mut(&r).into_iter().for_each(|p| p.read = read);
+            if let Err(e) = self.mark_new(&r) {
+                warn!("what is new shows a moment later: {e}");
+            }
+        }
         self.flush();
+        let heads = others.iter().flatten().filter(|r| Some(**r) != first).filter_map(|r| {
+            let head = self.chat_head(r);
+            head.unwrap_or_else(|e| {
+                warn!("what is new in a chat shows a moment later: {e}");
+                None
+            })
+        });
+        let heads: Vec<_> = heads.collect();
+        if !heads.is_empty() {
+            self.tell(Event::Heads(heads));
+        }
+        self.tell(Event::Loaded);
+        self.brief = false;
+        // From here on something may change, so the picture of how it was doesn't hold any more.
+        self.forget_still();
+        if let Some(c) = self.checked.take()
+            && let Err(e) = self.store.set(CHECKED, &c)
+        {
+            warn!("the next start checks all signatures again: {e}");
+        }
+        self.dirty.rooms.extend(self.places.keys());
+        self.dirty.chats.extend(others.into_iter().flatten().filter(|r| Some(*r) != first));
+        self.flush();
+        // By now everything shows. All that people do from here on needs the way out, or may.
+        let opened = match (&mut opens).await {
+            Ok(r) => r.map_err(Fail::from).and_then(|()| self.keep_port()),
+            Err(e) => Err(Fail::Said(e.to_string())),
+        };
+        if let Err(e) = opened {
+            warn!("the core couldn't start: {e}");
+            self.tell(Event::CantStart);
+            self.end = Some(End::Stop);
+        }
         while self.end.is_none() {
             // Whichever is ready gets its turn, so that a flood of one kind never holds up the others.
             tokio::select! {
@@ -711,15 +926,34 @@ impl Node {
                     Some(Cmd::Stop) | None => self.end = Some(End::Stop),
                     Some(c) => self.step(|n| n.command(c)),
                 },
-                _ = clock.tick() => {
+                // The next step of the clock may be further away than that.
+                () = tokio::time::sleep_until((shown + GATHER).into()), if self.dirty != Dirty::default() => {}
+                () = tokio::time::sleep_until((last + STEP * self.steps()).into()) => {
+                    last = Instant::now();
                     self.step(Self::tick);
+                    if self.dirty != Dirty::default() {
+                        shown = Instant::now();
+                    }
                     self.flush();
                 }
+            }
+            if shown.elapsed() >= GATHER && self.dirty != Dirty::default() {
+                shown = Instant::now();
+                self.flush();
             }
         }
         let _ = self.store.set(CLOCK, &self.now);
         voice.abort();
         streams.abort();
+    }
+
+    /// Whatever can't be deleted now is deleted later, as on a full disk.
+    fn forget_still(&mut self) {
+        let gone = self.store.unset(STILL);
+        self.old_still = gone.is_err();
+        if let Err(e) = gone {
+            warn!("the picture from the last time is still there: {e}");
+        }
     }
 
     /// Does one thing, and everything that follows from it.
@@ -735,7 +969,7 @@ impl Node {
             Err(Fail::Locked) => self.tell(Event::NeedsLock),
             Err(Fail::Version) => tracing::warn!("they use another version"),
             Err(Fail::Broken) => self.is_broken(),
-            Err(e @ (Fail::Old | Fail::Key | Fail::Unread(..) | Fail::Gone(_) | Fail::Said(_))) => {
+            Err(e @ (Fail::Old | Fail::Newer | Fail::Key | Fail::Unread(..) | Fail::Gone(_) | Fail::Said(_))) => {
                 debug!("refused: {e}");
                 self.refused.push_back(e.to_string());
             }
@@ -799,6 +1033,44 @@ impl Node {
         }
     }
 
+    /// Whether the database is still where it was opened. Linux and macOS let someone delete or replace it meanwhile, and
+    /// then everything is written to a file that is gone once this ends.
+    pub fn is_in_place(&self) -> bool {
+        self.db.is_none() || mark_of(&self.dir) == self.db
+    }
+
+    /// What is in the message boxes, also where it couldn't be saved yet.
+    pub fn drafts(&self) -> Res<Vec<(Hash, String, Option<Hash>)>> {
+        let mut all = self.store.drafts()?;
+        all.retain(|(c, ..)| !self.unkept.contains_key(c));
+        all.extend(self.unkept.iter().map(|(c, (text, re))| (*c, text.clone(), *re)));
+        Ok(all)
+    }
+
+    /// Puts something into a message box or empties it. What couldn't be saved there before doesn't count any more.
+    pub fn set_draft(&mut self, chat: &Hash, text: &str, re: Option<&Hash>) -> Res {
+        self.store.set_draft(chat, text, re)?;
+        self.unkept.remove(chat);
+        Ok(())
+    }
+
+    /// Saves what is in the message boxes. That also holds what couldn't be sent, and the boxes don't say it a second
+    /// time, so what fails is tried again once there is space.
+    pub fn keep_drafts(&mut self) {
+        let store = &self.store;
+        self.unkept.retain(|chat, (text, re)| match store.set_draft(chat, text, re.as_ref()) {
+            Ok(()) => false,
+            Err(e) => {
+                warn!("what is in a message box isn't kept yet: {e}");
+                true
+            }
+        });
+        // With every letter comes another one, which isn't to put off the next look.
+        if !self.unkept.is_empty() && self.cant_save.is_none() {
+            self.not_saved();
+        }
+    }
+
     /// Looks whether things can be saved again.
     fn saves_tick(&mut self) {
         if self.cant_save.is_none_or(|t| t > Instant::now()) {
@@ -807,12 +1079,13 @@ impl Node {
         // About as much as a few messages need, both in the database and next to it, where the files are.
         let some = vec![0_u8; 64 * 1024];
         let file = crate::files::folder(&self.dir).join("try.part");
-        let there = self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
+        let there = self.is_in_place() && self.store.set(TRY, &some).is_ok() && std::fs::write(&file, &some).is_ok();
         let _ = (self.store.unset(TRY), std::fs::remove_file(&file));
         if there {
             self.cant_save = None;
             self.tell(Event::CantSave(false));
-            self.look_for_files(None);
+            self.keep_drafts();
+            self.look_for_files_anew();
         } else {
             self.cant_save = Some(Instant::now() + SAVES);
         }
@@ -857,11 +1130,17 @@ impl Node {
 
     async fn close(&mut self) {
         self.stop_turning();
+        if !self.moved_on && !matches!(self.end, Some(End::Out)) {
+            self.tell_marks(|_| true);
+            self.keep_drafts();
+        }
         if matches!(self.end, Some(End::Stop)) {
             self.note_seen();
             if let Err(e) = self.keep_unsent() {
                 warn!("something that wasn't sent yet is lost: {e}");
             }
+        } else {
+            self.give_back_unsent();
         }
         let bots = self.stop_bots().await;
         self.leave_voice();
@@ -879,6 +1158,15 @@ impl Node {
         if tokio::time::timeout(Duration::from_secs(3), bots.join_all()).await.is_err() {
             warn!("a bot takes too long to stop");
         }
+    }
+
+    /// Keeps where this device listens, so that others find it there the next time.
+    fn keep_port(&self) -> Res {
+        let port = self.net.port();
+        if self.store.get("port")? != Some(port) {
+            self.store.set("port", &port)?;
+        }
+        Ok(())
     }
 
     pub fn tell(&self, e: Event) {
@@ -933,6 +1221,9 @@ impl Node {
     pub fn send(&self, to: &Hash, w: &Wire) {
         let Some(l) = self.net.link(to) else { return };
         let b = pack(w);
+        if let Some(all) = pieces(&b, MESSAGE) {
+            return all.for_each(|(left, p)| l.send(pack(&Wire::Piece(left, p.to_vec()))));
+        }
         match w {
             Wire::Call { msg, .. } if msg.is_big() => l.send_keys(b),
             Wire::Call { .. } => l.send_first(b),
@@ -950,6 +1241,8 @@ impl Node {
     pub fn add_place(&mut self, r: Room) -> Hash {
         let id = r.id;
         self.places.insert(id, Place { events: 0, ..Place::new(r) });
+        // A room has its secret before anyone else is in it.
+        self.spots.due = true;
         self.dirty.peers = true;
         self.dirty.rooms.insert(id);
         self.dirty.chats.insert(id);
@@ -1016,8 +1309,8 @@ impl Node {
                     // Voices between two are sealed with something of the room's keys.
                     self.set_routes();
                 }
-                if *id == self.account.own && std::mem::take(&mut self.hold.ring_due) {
-                    self.new_ring()?;
+                if *id == self.account.own {
+                    self.change_ring()?;
                 }
             }
             room::Event::Beside(_) => {
@@ -1048,6 +1341,7 @@ impl Node {
                 }
                 self.dirty.chats.insert(*id);
             }
+            room::Event::Keys(to, keys) => self.give_keys(id, to, keys),
             room::Event::SetBack => self.needs_new_key()?,
             room::Event::Apart => {
                 self.dirty.chats.insert(*id);
@@ -1067,16 +1361,22 @@ impl Node {
                 if !link.is_former() {
                     self.knows_address(&d)?;
                 }
+                if let Err(e) = self.give_notes(&d) {
+                    debug!("another device gets the notes with the history only: {e}");
+                }
                 self.ask_names(&d);
                 self.attach(&d);
                 self.introduce(&d);
                 self.give_tag(&d);
+                self.forget_spots(&d);
                 self.beat_due = Some(Instant::now() + Duration::from_millis(150));
                 self.offer_copies(&d);
                 self.ask_back(&d)?;
+                self.no_stranger(&d)?;
                 self.hand_over_held(&d)?;
                 self.look_for_files(Some(&d));
                 self.hub.linked(&d, true);
+                self.link_in_call(&d);
                 self.dirty_person_of(&d);
                 self.on_link_for_bots(&d);
                 self.on_way();
@@ -1087,6 +1387,7 @@ impl Node {
                     p.room.link_down(cx, &d);
                 }
                 self.hub.linked(&d, false);
+                self.pieces.remove(&d);
                 if let Some(h) = self.heard.get_mut(&d) {
                     // What it said about that in a room may have been for keys that this device doesn't have yet.
                     h.bye |= left;
@@ -1133,6 +1434,9 @@ impl Node {
         }
         match w {
             Wire::Room { room, msg } => {
+                if !self.places.contains_key(&room) && self.on_bye(d, &room, &msg)? {
+                    return Ok(());
+                }
                 self.attach_to(&room, d);
                 let cx = cx!(self);
                 match self.places.get_mut(&room) {
@@ -1143,8 +1447,12 @@ impl Node {
                         if let Some((_, again)) = self.unknown.get_mut(&(room, *d)) {
                             *again = true;
                         } else {
-                            self.unknown.insert((room, *d), (Instant::now(), false));
-                            self.send(d, &Wire::Unknown(room));
+                            // Whoever is at the door of this very room gets everything there.
+                            let comes = self.joins(&room);
+                            self.unknown.insert((room, *d), (Instant::now(), comes));
+                            if !comes {
+                                self.send(d, &Wire::Unknown(room));
+                            }
                         }
                     }
                 }
@@ -1156,12 +1464,12 @@ impl Node {
                 // Someone who isn't in it any more has nothing to begin with here.
                 if self.relevant(&room, d) && self.places[&room].room.members().reach(d) == Reach::All {
                     let all = self.places[&room].room.members().missing(&[]);
-                    self.send(d, &Wire::Start(all));
+                    self.send(d, &Wire::Start(all.into()));
                     // It can't read what was said before it came, and people say their names only once.
                     self.send(d, &Wire::Names(room, self.places[&room].room.names()));
                 }
             }
-            Wire::Start(changes) => self.on_start(d, changes)?,
+            Wire::Start(changes) => self.on_start(d, changes.list)?,
             Wire::Names(room, names) => {
                 // They are signed, so it doesn't matter who hands them on.
                 if self.relevant(&room, d) {
@@ -1170,6 +1478,18 @@ impl Node {
             }
             Wire::NamesHash(all) => self.on_names_hash(d, &all),
             Wire::NamesKnown(room, all) => self.on_names_known(d, &room, all),
+            Wire::Piece(left, p) => {
+                // Only this person's own devices, and those that are asked for lost rooms, have that much to say.
+                let who = self.known.get(d).map(|k| k.person);
+                let own = who.is_some_and(|p| p == self.me.id || self.account.bot == Some(p));
+                if (own || self.was_near(d))
+                    && let Some(b) = self.pieces.entry(*d).or_default().add(left, p)
+                    && let Ok(w) = unpack_open::<Wire>(&b)
+                    && !matches!(w, Wire::Piece(..))
+                {
+                    self.on_wire(d, w)?;
+                }
+            }
             Wire::NamesWanted(room, which) => self.on_names_wanted(d, &room, which),
             Wire::Here { here, open } => self.on_here(d, here, open),
             Wire::Found { device, here } => self.on_found(d, &device, here),
@@ -1179,7 +1499,7 @@ impl Node {
             Wire::Copy(c) => self.on_copy(d, *c)?,
             Wire::Keeps(l) => {
                 if self.known.get(d).is_some_and(|k| k.person == self.me.id) {
-                    self.take_copied(l)?;
+                    self.take_copied(l, *d)?;
                 }
             }
             Wire::Hold(b) => self.on_hold(d, b)?,
@@ -1187,8 +1507,14 @@ impl Node {
             Wire::Bot(b) => self.on_far_bot(d, b)?,
             Wire::Tag(t) => self.on_tag(d, t)?,
             Wire::HasTag => self.on_has_tag(d)?,
+            Wire::Spot { room, mark, secret } => self.on_spot(d, &room, mark, secret)?,
             Wire::Back { card, rooms } => self.on_back(d, &card, &rooms),
             Wire::Welcome(w) => self.on_welcome(d, *w)?,
+            Wire::Aside(room, a) => {
+                if self.relevant(&room, d) {
+                    self.on_aside(&room, d, a);
+                }
+            }
         }
         Ok(())
     }
@@ -1238,9 +1564,18 @@ impl Node {
         }
         let mut all: HashMap<Hash, Known> = HashMap::new();
         let me = self.me.id;
-        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool, close: bool| {
-            let new = || Known { person, card: card.clone(), dial: false, close: person == me, seen: 0, shut: false };
+        let mut add = |d: &Hash, person: Hash, card: &DeviceCard, dial: bool, close: bool, public: bool| {
+            let new = || Known {
+                person,
+                card: card.clone(),
+                dial: false,
+                close: person == me,
+                seen: 0,
+                shut: false,
+                public: false,
+            };
             let k = all.entry(*d).or_insert_with(new);
+            k.public |= public;
             k.dial |= dial;
             k.close |= close;
             if card.version > k.card.version {
@@ -1251,9 +1586,10 @@ impl Node {
             let list = p.room.list();
             let inside = list.members.contains_key(&self.me.id);
             let blocked = p.with(&self.me.id).is_some_and(|w| self.is_blocked(&w));
+            let public = list.is_direct() || list.settings.relays;
             for (who, m) in &list.members {
                 for (d, c) in &m.devices {
-                    add(d, *who, c, inside && !blocked, list.members.len() <= FEW);
+                    add(d, *who, c, inside && !blocked, list.members.len() <= FEW, public);
                 }
             }
             // Someone who was removed still hears that they were, but nobody looks for them.
@@ -1261,19 +1597,30 @@ impl Node {
                 if self.now - at < 30 * 86_400_000
                     && let Some(c) = p.room.members().device(d)
                 {
-                    add(d, c.person, c, false, false);
+                    add(d, c.person, c, false, false, public);
+                }
+            }
+            // Nor does someone know who was let in and isn't in the room after all, because someone else said no. If whoever
+            // let them in is out as well, they only keep a link that is there.
+            for (c, sure) in p.room.members().let_in_in_vain(self.now - 30 * 86_400_000) {
+                if sure || self.net.link(&c.id()).is_some() {
+                    add(&c.id(), c.person, c, false, false, public);
                 }
             }
             // Someone who was let in while the room decided otherwise has to wait after all. A link that is there stays
             // until they had time to hear that. They get no new one: anyone who was removed can make up someone who waits.
             for (who, w) in &list.waiting {
                 for (d, c) in w.member.devices.iter().filter(|(d, _)| self.net.link(d).is_some()) {
-                    add(d, *who, c, false, false);
+                    add(d, *who, c, false, false, public);
                 }
             }
         }
+        // They still have to hear that this person has left a room.
+        for (c, public) in self.byes.values().flat_map(|b| b.cards.iter().map(|c| (c, b.public))) {
+            add(&c.id(), c.person, c, !self.is_blocked(&c.person), false, public);
+        }
         for c in self.doors.met.values().chain(&self.bot_cards()) {
-            add(&c.id(), c.person, c, !self.is_blocked(&c.person), true);
+            add(&c.id(), c.person, c, !self.is_blocked(&c.person), true, true);
         }
         all.remove(&self.me.device);
         // A link says more than that someone was removed. Whoever still has a chat with this person would hear there that
@@ -1291,6 +1638,7 @@ impl Node {
             address: k.card.address,
             dial: k.dial,
             close: k.close,
+            public: k.public,
             seen: k.seen,
             ties: self.ties(d, &k.card),
         });
@@ -1342,6 +1690,10 @@ impl Node {
             let _ = self.act(&id, Act::Device(Box::new(card)));
         }
         self.is_back_in(&id)?;
+        self.no_bye(&id)?;
+        if from == self.me.id {
+            self.note_strangers(&id)?;
+        }
         self.attach(d);
         if direct {
             self.keep_dm(&from)?;
@@ -1371,12 +1723,50 @@ impl Node {
         }
     }
 
+    /// How many steps the clock takes at a time. Each one wakes the processor, so while there is no call and nothing new to
+    /// show, it takes a few at once.
+    fn steps(&self) -> u32 {
+        let busy = self.calls.room().is_some() || self.leaves.is_some() || self.dirty != Dirty::default();
+        let busy = busy || self.still_counting().is_some() || !self.reading.is_empty();
+        if busy { 1 } else { CALM - (self.ticks % u64::from(CALM)) as u32 }
+    }
+
+    /// Whether this is the one step in each second that looks at what takes longer.
+    pub fn is_second(&self) -> bool {
+        self.ticks.is_multiple_of(20)
+    }
+
+    /// Gives this device new keys in a room where it has had its own for long. One room at a time, and never during a call.
+    /// Only a bot can be in one forever.
+    fn renew_keys(&mut self) {
+        let lately = self.renewed.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+        if lately || self.calls.any() && self.account.bot.is_none() {
+            return;
+        }
+        let cx = cx!(self);
+        for p in self.places.values_mut() {
+            match p.room.renew_if_due(cx) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.renewed = Some(Instant::now());
+                    return;
+                }
+                Err(e) => tracing::warn!("a room keeps its old keys for now: {e}"),
+            }
+        }
+    }
+
     fn tick(&mut self) -> Res {
-        self.ticks += 1;
+        self.ticks += u64::from(self.steps());
         self.leaves_tick();
         self.saves_tick();
         self.calls_tick()?;
-        if !self.ticks.is_multiple_of(4) {
+        self.read_on()?;
+        self.count_on()?;
+        if self.spots.due {
+            self.spots_tick()?;
+        }
+        if !self.ticks.is_multiple_of(CALM.into()) {
             return Ok(());
         }
         self.say_unsent();
@@ -1387,12 +1777,19 @@ impl Node {
         if self.ticks.is_multiple_of(40) {
             self.say_who_is_about();
         }
+        // At once after the start, because that is when it counts.
+        if self.ticks.is_multiple_of(40) || [4, 12, 24].contains(&self.ticks) {
+            self.spots_tick()?;
+        }
         let cx = cx!(self);
         for p in self.places.values_mut() {
             // One that couldn't store something doesn't try again and again.
             if p.rests.is_none_or(|t| t <= Instant::now()) {
                 p.room.tick(cx)?;
             }
+        }
+        if self.ticks.is_multiple_of(200) {
+            self.renew_keys();
         }
         if self.open.as_ref().is_some_and(|(_, until)| *until < Instant::now()) {
             self.open = None;
@@ -1402,7 +1799,10 @@ impl Node {
         }
         self.ask_about_unknown();
         self.ladder_tick();
-        if self.ticks.is_multiple_of(20) {
+        if self.old_still && self.ticks.is_multiple_of(200) {
+            self.forget_still();
+        }
+        if self.is_second() {
             self.check_shows()?;
             self.check_network();
             self.waiting_soon()?;
@@ -1410,6 +1810,7 @@ impl Node {
             self.people_tick()?;
             self.hold_tick()?;
             self.bots_tick()?;
+            self.marks_tick();
             self.doors_tick();
             self.look_at_host();
             self.share_upload();
@@ -1459,6 +1860,7 @@ impl Node {
 
     /// Messages from the future show up once their time comes.
     fn check_shows(&mut self) -> Res {
+        self.tell_caught_up()?;
         if self.next_show.is_none_or(|t| t <= self.now) {
             if self.store.next_show(self.shown)?.is_some_and(|t| t <= self.now) {
                 self.dirty.chats.extend(self.places.keys());
@@ -1559,10 +1961,15 @@ impl Node {
                 Err(e) => warn!("a chat can't be shown: {e}"),
             }
         }
-        if d.files
-            && let Ok(v) = self.file_uses()
-        {
-            self.tell(Event::Files(v));
+        if d.files {
+            // With very many files the list takes a while, so when one after the other comes, it isn't made for each.
+            let began = Instant::now();
+            if self.files.listed.is_some_and(|next| began < next) {
+                self.dirty.files = true;
+            } else if let Ok(v) = self.file_uses() {
+                self.files.listed = Some(began + began.elapsed() * 20);
+                self.tell(Event::Files(v));
+            }
         }
     }
 
@@ -1613,6 +2020,7 @@ mod tests {
         put(&[GOING]);
         clear_old(&dir);
         assert_eq!(left(), ["warble.db", "warble.db-shm", "warble.db-wal"]);
+        put(&["warble.db-wal-kept", "warble.db-wal-kept 2"]);
         std::fs::rename(dir.join("warble.db"), dir.join(GOING)).unwrap();
         clear_old(&dir);
         assert!(left().is_empty());

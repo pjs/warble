@@ -7,15 +7,15 @@ use warble_sync::plain::{letters, plain};
 use warble_ui::{Ask, Cx, El, IntoKid, Key, Kid, On};
 
 use super::art::{Look, face_with, ic, room_face};
-use super::chat::file_icon;
 use super::dialogs::thumb;
 use super::parts::{btn, ib};
-use super::people::bot_tag;
+use super::people::{bot_tag, new_tag};
 use super::tags::{Element, button, div, input, span};
 use crate::app::{Act, App, Os, Theme, act, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Find, Search};
 use crate::model::{Att, Id, ME, Msg};
+use crate::text::apart;
 use crate::{dlg, format, t, when};
 
 const KINDS: [Find; 4] = [Find::All, Find::Messages, Find::Files, Find::Links];
@@ -34,8 +34,8 @@ struct Hit {
     key: String,
     face: El<App>,
     title: Vec<Kid<App>>,
-    /// The bot it is, for the label.
-    bot: Option<Id>,
+    /// The person or bot it is, for the labels.
+    who: Option<Id>,
     /// The chat that Enter looks in.
     into: Option<Id>,
     /// What it says, where, and when, for messages, files and links.
@@ -43,7 +43,6 @@ struct Hit {
     on: Act,
 }
 
-#[expect(clippy::large_enum_variant, reason = "nearly all of them are hits")]
 enum Row {
     Head(String),
     Hit(Hit),
@@ -115,7 +114,7 @@ fn time(a: &App, at: i64) -> String {
 }
 
 fn found(a: &App, s: &Search) -> Vec<Row> {
-    let want = plain(&words(&s.text));
+    let want = words(&plain(&s.text));
     let all = s.kind == Find::All;
     let one = s.one.as_ref();
     let lead = |n: &str| !want.is_empty() && plain(n).starts_with(&want);
@@ -143,7 +142,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             key: id.to_string(),
             face: chat_face(a, id, 22.0),
             title: vec![called(a, id).into_kid()],
-            bot: a.with(id).filter(|u| a.is_bot(u)),
+            who: a.with(id),
             into: (!go).then(|| id.clone()),
             text: None,
             on: act(move |a, _| match a.with(&i) {
@@ -193,7 +192,9 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             t!("{name} in {room}", name = name, room = called(a, id))
         }
     };
-    let long = want.chars().count() > usize::from(one.is_none());
+    // One letter is in nearly every message, but in Chinese and Japanese it can be a whole word, and so can an emoji.
+    let word = |c: char| matches!(c as u32, 0x2190..=0x2BFF | 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0x1F000..);
+    let long = want.chars().count() > usize::from(one.is_none()) || want.chars().any(word);
     let hits: Vec<Hit> = if long || (want.is_empty() && s.kind == Find::Messages) {
         said.iter()
             .filter(|(_, m)| !m.text.is_empty() && has(&m.text, &want))
@@ -202,7 +203,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
                 key: format!("{id} {}", m.id),
                 face: super::art::face_in(a, &m.who, id, 28.0),
                 title: vec![a.name_in(&m.who, id).into_kid()],
-                bot: None,
+                who: None,
                 into: None,
                 text: Some((mark(&format::plain(&m.text), &want), place(id, m), time(a, m.at))),
                 on: jump(id, m),
@@ -214,23 +215,26 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
     let mut files = Vec::new();
     let mut links = Vec::new();
     for (id, m) in &said {
-        for f in &m.files {
+        for (n, f) in m.files.iter().enumerate() {
             let (Att::File(f) | Att::Picture(f) | Att::Clip(f)) = f else { continue };
             if f.name.is_empty() || !has(&f.name, &want) || files.len() >= 50 {
                 continue;
             }
-            let show = match f.picture {
-                Some(_) => thumb(f),
-                None => span("kth").kid(ic(file_icon(&f.name), 16.0)),
-            };
+            let at = (Id::clone(id), m.id.clone(), n);
+            let show = thumb(f).on(On::Soon, move |a: &mut App, c| {
+                // Its message may be on the screen too, so it doesn't go away from there.
+                if c.value > 0.0 {
+                    a.close_by(at.clone(), true);
+                }
+            });
             files.push(Hit {
                 key: format!("f{id} {} {}", m.id, f.name),
                 face: show,
                 title: mark(&f.name, &want),
-                bot: None,
+                who: None,
                 into: None,
                 text: Some((
-                    vec![format!("{}, {}", from(id, m), when::size(f.size)).into_kid()],
+                    vec![format!("{}, {}", apart(&from(id, m)), when::size(f.size)).into_kid()],
                     String::new(),
                     time(a, m.at),
                 )),
@@ -252,9 +256,9 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
             key: format!("l{id} {}", m.id),
             face: show,
             title: mark(&title, &want),
-            bot: None,
+            who: None,
             into: None,
-            text: Some((vec![format!("{}, {site}", from(id, m)).into_kid()], String::new(), time(a, m.at))),
+            text: Some((vec![format!("{}, {site}", apart(&from(id, m))).into_kid()], String::new(), time(a, m.at))),
             on: jump(id, m),
         });
     }
@@ -303,7 +307,7 @@ fn found(a: &App, s: &Search) -> Vec<Row> {
         let mut h = chat(o, true);
         h.face = icon("message-square");
         h.title = vec![t!("Open {name}", name = called(a, o)).into_kid()];
-        h.bot = None;
+        h.who = None;
         out.insert(0, Row::Hit(h));
     }
     out
@@ -343,7 +347,7 @@ fn actions(a: &App, want: &str) -> Vec<Hit> {
             key: n.clone(),
             face: icon(i),
             title: vec![n.into_kid()],
-            bot: None,
+            who: None,
             into: None,
             text: None,
             on,
@@ -532,7 +536,8 @@ pub fn search(a: &App, s: &Search) -> El<App> {
                         span("f1 row")
                             .css("gap:7px;min-width:0")
                             .kid(span("el").kids(h.title))
-                            .kid(h.bot.and_then(|u| bot_tag(a, &u, false))),
+                            .kid(h.who.as_ref().and_then(|u| new_tag(a, u)))
+                            .kid(h.who.as_ref().and_then(|u| bot_tag(a, u, false))),
                     )
                     .kid(span("ken").kid(on.then(|| cap(ic("corner-down-left", 13.0))))),
             }
@@ -596,9 +601,7 @@ mod tests {
     fn what_was_found_is_marked() {
         let marked = |text: &str, want: &str| {
             mark(text, want).into_iter().find_map(|k| match k {
-                Kid::El(e) => {
-                    e.kids.into_iter().find_map(|k| if let Kid::Text(t) = k { Some(t.to_string()) } else { None })
-                }
+                Kid::El(e) => e.kids.iter().find_map(|k| if let Kid::Text(t) = k { Some(t.to_string()) } else { None }),
                 _ => None,
             })
         };
@@ -611,5 +614,22 @@ mod tests {
         assert_eq!(marked("Off to I\u{307}stanbul", "istan").as_deref(), Some("I\u{307}stan"));
         assert_eq!(marked("Köln", "bonn"), None);
         assert_eq!(marked("Köln", ""), None);
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn one_letter_can_be_a_word() {
+        let mut a = crate::demo::screen("main", (1440.0, 900.0), false).unwrap().app;
+        let id = a.cur.clone();
+        let m = a.chat_mut(&id).msgs.iter_mut().rfind(|m| !m.text.is_empty() && m.notice.is_none()).unwrap();
+        m.text = "我喜欢猫 and don’t 😀".into();
+        let key = format!("{id} {}", m.id);
+        let finds = |text: &str| {
+            let s = Search { text: text.into(), ..Search::default() };
+            found(&a, &s).iter().any(|r| matches!(r, Row::Hit(h) if h.key == key))
+        };
+        for (text, there) in [("猫", true), ("😀", true), ("don't", true), ("狗", false), ("n", false)] {
+            assert_eq!(finds(text), there, "{text}");
+        }
     }
 }

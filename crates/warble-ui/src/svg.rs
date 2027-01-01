@@ -4,7 +4,6 @@
 //! Draws small vector pictures: icons in one colour, and pictures with colours of their own.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use resvg::{tiny_skia, usvg};
@@ -19,7 +18,7 @@ pub struct Raster {
 /// Pictures that have been read before.
 #[derive(Default)]
 pub struct Svgs {
-    trees: HashMap<Arc<str>, Option<Rc<usvg::Tree>>>,
+    trees: HashMap<Arc<str>, Option<Arc<usvg::Tree>>>,
 }
 
 impl Svgs {
@@ -28,12 +27,12 @@ impl Svgs {
         self.tree(src).map(|t| (t.size().width(), t.size().height()))
     }
 
-    fn tree(&mut self, src: &Arc<str>) -> Option<Rc<usvg::Tree>> {
+    fn tree(&mut self, src: &Arc<str>) -> Option<Arc<usvg::Tree>> {
         self.trees
             .entry(src.clone())
             .or_insert_with(|| {
                 match usvg::Tree::from_str(src, &usvg::Options::default(), &usvg::Resolvers::default()) {
-                    Ok(t) => Some(Rc::new(t)),
+                    Ok(t) => Some(Arc::new(t)),
                     Err(e) => {
                         log::warn!("a picture could not be read: {e}");
                         None

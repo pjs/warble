@@ -4,7 +4,7 @@
 //! First launch: a name, a mic check you can skip, two choices, done.
 
 use warble_core::is_blank;
-use warble_ui::{Cx, El, IntoKid, On};
+use warble_ui::{Cx, El, IntoKid, Kid, On};
 
 use super::art::{face, ic, mark};
 use super::dialogs::{backup_file, enter, full, portrait, portraits, word_entry};
@@ -13,6 +13,7 @@ use super::tags::{Element, button, div, h1, input, label, p as para, span};
 use crate::app::{App, Os};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Scan};
+use crate::model::{Secret, SecretWords};
 use crate::t;
 
 /// Where in the setup you are.
@@ -45,13 +46,13 @@ pub enum Step {
 #[derive(Clone, Default)]
 pub struct Filled {
     pub name: String,
-    pub words: Vec<String>,
-    pub bot: String,
+    pub words: SecretWords,
+    pub bot: Secret,
     /// Looks for your other device, or waits for you to approve the bot there.
     pub asking: bool,
     /// It found the one that the bot's code is from, so now you have to approve it there.
     pub found: bool,
-    pub digits: String,
+    pub digits: Secret,
     pub backup: Option<(std::path::PathBuf, u64, String)>,
     /// Why it did not work.
     pub wrong: Option<String>,
@@ -72,7 +73,29 @@ fn go(step: Step) -> impl Fn(&mut App, &mut Cx) {
 fn screen(key: &'static str, wide: bool, kids: Vec<El<App>>) -> El<App> {
     // The page with the most on it starts higher up, so that its buttons are in sight in a small window, too.
     let tall = key == "backup";
-    div("setup").kid(div("st stp").key(key).cls_if(tall, "tall").css_if(wide, "width:560px").kids(kids))
+    // A screen reader says what the step is about when it comes up.
+    let text = |i: usize| {
+        let mut out = String::new();
+        plain(kids.get(i)?, &mut out);
+        Some(out)
+    };
+    let (name, about) = (text(0).unwrap_or_default(), text(1).unwrap_or_default());
+    let page = div("st stp").attr("id", STEP).role("group").label(name).attr("aria-description", about);
+    div("setup").kid(page.attr("tabindex", "-1").key(key).cls_if(tall, "tall").css_if(wide, "width:560px").kids(kids))
+}
+
+/// The page of a step, to put the keyboard there.
+pub const STEP: &str = "step";
+
+/// The words in an element.
+fn plain(e: &El<App>, out: &mut String) {
+    for k in &e.kids {
+        match k {
+            Kid::Text(t) => out.push_str(t),
+            Kid::El(e) => plain(e, out),
+            Kid::None => {}
+        }
+    }
 }
 
 fn title(text: String) -> El<App> {
@@ -141,7 +164,7 @@ pub fn setup(a: &App) -> El<App> {
                     },
                 )),
         ),
-        Step::Start => div("setup").kid(
+        Step::Start => div("setup").attr("data-first", "").kid(
             welcome()
                 .kid(title(t!("Talk with your friends")))
                 .kid(
@@ -299,7 +322,7 @@ pub fn setup(a: &App) -> El<App> {
             let off = !full(&f.words) || f.backup.is_none() || a.opening;
             let open = |a: &mut App| {
                 let Some((path, ..)) = a.filled.backup.clone() else { return };
-                let words = a.filled.words.join(" ");
+                let words = Secret::new(a.filled.words.join(" "));
                 a.send(Cmd::Restore { path, secret: words });
             };
             screen(
@@ -335,7 +358,7 @@ pub fn setup(a: &App) -> El<App> {
         Step::Words | Step::Code => {
             let link = a.step == Step::Words;
             let on = move |a: &mut App| {
-                let words = a.filled.words.join(" ");
+                let words = Secret::new(a.filled.words.join(" "));
                 if link {
                     a.link_here(words)
                 } else {
@@ -344,7 +367,7 @@ pub fn setup(a: &App) -> El<App> {
             };
             let camera = link.then(|| {
                 btn_i("s g", "camera", t!("Scan the QR code instead"))
-                    .css("margin-top:8px")
+                    .css("margin:8px 0 0 -10px")
                     .click(|a, c| a.ask(c, Dlg::Scan(Scan::Device)))
             });
             screen(
@@ -392,7 +415,7 @@ pub fn setup(a: &App) -> El<App> {
                     t!("Warble is asking for these six digits there. Only type them on a device that’s yours."),
                     24.0,
                 ),
-                div("big6").kid(f.digits.clone()),
+                div("big6").kid(f.digits.as_str()),
                 div("row")
                     .css("margin-top:30px;gap:8px")
                     .kid(back(Step::Words))
@@ -417,17 +440,19 @@ pub fn setup(a: &App) -> El<App> {
                     run(a, c);
                 }
             };
-            let field = input("in mono", f.bot.clone(), "XXXX-XXXX-XXXX")
+            let field = input("in mono", f.bot.as_str(), "XXXX-XXXX-XXXX")
                 .attr("id", "first")
                 .label(t!("Code"))
+                .attr("data-secret", "")
                 .css("height:40px;font-size:15px")
                 .disabled(f.asking)
                 .on(On::Input, |a, c| {
                     let letters: Vec<char> =
                         c.text.to_uppercase().chars().filter(char::is_ascii_alphanumeric).take(12).collect();
                     a.filled.wrong = None;
-                    a.filled.bot =
-                        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-");
+                    a.filled.bot = Secret::new(
+                        letters.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"),
+                    );
                 });
             let foot = if f.asking {
                 let what = if f.found {

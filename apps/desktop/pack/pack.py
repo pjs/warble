@@ -34,6 +34,10 @@ if DEV and "WARBLE_COMMIT" not in os.environ:
     commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if commit.returncode == 0:
         os.environ["WARBLE_COMMIT"] = commit.stdout.strip()
+if "SOURCE_DATE_EPOCH" not in os.environ:
+    # Some libraries and packages have a time in them. It is the one of the last change to the code.
+    at = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True)
+    os.environ["SOURCE_DATE_EPOCH"] = at.stdout.strip() or "0"
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.
@@ -62,11 +66,25 @@ def again(times, *command):
 def cargo(target, *what, static=False):
     """Builds something and says where it is. Without a target, that is where every other build is too."""
     env = dict(os.environ)
+    to = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).absolute()
+    flags = env.get("RUSTFLAGS", "").split()
     if static:
         # So that it needs nothing that has to be installed first.
-        env["RUSTFLAGS"] = "-C target-feature=+crt-static"
-    run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
-    return Path(env.get("CARGO_TARGET_DIR", ROOT / "target"), target or "", "release")
+        flags += ["-C", "target-feature=+crt-static"]
+    # The same code makes the same program in any folder and at any time, so anyone can compare theirs with a download.
+    home = Path(env.get("CARGO_HOME", Path.home() / ".cargo")).absolute()
+    flags += [f"--remap-path-prefix={old}={new}" for old, new in [(ROOT, "/warble"), (to, "/target"), (home, "/cargo")]]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    with tempfile.TemporaryDirectory() as aside:
+        if os.name == "posix":
+            # Opus is in C and writes the names of its files into the program. OpenSSL does that with every option that it
+            # is built with, so this one is only for what CMake builds.
+            also = Path(aside, "also")
+            also.write_text(f'#!/bin/sh\nexec "$@" "-ffile-prefix-map={home}=/cargo"\n')
+            also.chmod(0o755)
+            env["CMAKE_C_COMPILER_LAUNCHER"] = str(also)
+        run("cargo", "build", "--release", "--locked", *(["--target", target] if target else []), *what, cwd=ROOT, env=env)
+    return Path(to, target or "", "release")
 
 
 def starts(program):
@@ -116,6 +134,7 @@ def windows(work, out):
     starts(folder / "warble.com")
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
+    run(sys.executable, HERE / "exe.py", *sorted(folder.glob("*.exe")), folder / "warble.com")
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
     # 22000 is the first Windows 11. The installer says so on an older one. Warble is made for 25H2 and later, but
     # nothing in it needs that, so it doesn't stop on 24H2.
@@ -168,8 +187,12 @@ def macos(work, out):
     starts(disk / f"{TITLE}.app/Contents/MacOS/Warble")
     (disk / "Applications").symlink_to("/Applications")
     # It fills a disk that it can't let go of while macOS still looks through the new files on it.
-    again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
-          out / f"{FILE}-macos-arm64.dmg")
+    # Left to itself, it counts only what the files take on this disk, and a file whose empty parts aren't stored takes less
+    # here than in there. What stays free in there costs nothing, as it is packed.
+    size = sum(f.stat().st_size for f in disk.rglob("*") if f.is_file() and not f.is_symlink())
+    print(f"{size >> 20} MB go in, and {shutil.disk_usage(work).free >> 20} MB are free here", flush=True)
+    again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-size", f"{(size >> 20) * 5 // 4 + 50}m",
+          "-format", "ULMO", "-ov", out / f"{FILE}-macos-arm64.dmg")
 
 
 def desktop_file(command):
@@ -191,9 +214,21 @@ def icons(to):
     shutil.copytree(ICONS / ("dev/hicolor" if DEV else "hicolor"), to, dirs_exist_ok=True)
 
 
+# The libraries that Warble opens without, and the packages that have them on Ubuntu and Debian.
+LATE = {
+    "libasound.so.2": "libasound2t64 | libasound2",
+    "libdbus-1.so.3": "libdbus-1-3",
+    "libpipewire-0.3.so.0": "libpipewire-0.3-0t64 | libpipewire-0.3-0",
+    "libudev.so.1": "libudev1",
+}
+
+
 def linux(work, out):
     target = "x86_64-unknown-linux-gnu"
     program = cargo(None, "-p", "warble", "--bin", "warble") / "warble"
+    needs = run("objdump", "-p", program, capture_output=True, text=True).stdout
+    if early := [lib for lib in LATE if lib in needs]:
+        raise SystemExit(f"Warble wouldn't start without {', '.join(early)}. See crates/warble-late.")
 
     folder = work / "Warble.AppDir"
     (folder / "usr/bin").mkdir(parents=True)
@@ -206,7 +241,7 @@ def linux(work, out):
     shutil.copy(largest, folder / ".DirIcon")
     (folder / f"{ID}.desktop").write_text(desktop_file("warble"))
     start = folder / "AppRun"
-    start.write_text('#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/warble" "$@"\n')
+    shutil.copy(Path(__file__).with_name("AppRun"), start)
     start.chmod(0o755)
     vpk("linux", folder, out, "linux-x64", "--mainExe", "warble", "--icon", largest)
     # An update replaces the file and leaves its name as it is, so the name has no version.
@@ -225,7 +260,7 @@ def deb(folder, out, program, docs):
     entry = folder / f"usr/share/applications/{ID}.desktop"
     entry.parent.mkdir(parents=True)
     entry.write_text(desktop_file("warble"))
-    # What the program is linked to. The others are only looked for once it runs.
+    # What the program is linked to. The others are only looked for once it runs, and LATE has the packages of some.
     (work := folder / "debian").mkdir()
     (work / "control").write_text("Source: warble\n")
     found = run("dpkg-shlibdeps", "-O", "--ignore-missing-info", "usr/bin/warble", cwd=folder, capture_output=True, text=True)
@@ -238,7 +273,7 @@ Version: {VERSION}
 Architecture: amd64
 Maintainer: The Warble Contributors <1572227+pjs@users.noreply.github.com>
 Installed-Size: {size}
-Depends: {linked}, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libgl1
+Depends: {linked}, {", ".join(LATE.values())}, libxkbcommon0, libxkbcommon-x11-0, libvulkan1 | libgl1
 Recommends: mesa-vulkan-drivers, fonts-noto-color-emoji, xdg-desktop-portal, xdg-utils, gnome-keyring | kwalletmanager
 Section: net
 Priority: optional
@@ -261,7 +296,8 @@ def headless(work, out):
     shutil.copy(program, work / name)
     starts(work / name / "warble-headless")
     out.mkdir(parents=True, exist_ok=True)
-    run("tar", "--owner=0", "--group=0", "--sort=name", "-czf", out / f"{name}.tar.gz", "-C", work, name)
+    same = ["--owner=0", "--group=0", "--mode=u=rwX,go=rX", "--sort=name", "--mtime", "@" + os.environ["SOURCE_DATE_EPOCH"]]
+    run("tar", *same, "-czf", out / f"{name}.tar.gz", "-C", work, name)
 
 
 def main():

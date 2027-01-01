@@ -34,7 +34,7 @@ pub fn frame(a: &App) -> El<App> {
         .cls_if(a.dark(), "dark")
         .cls_if(a.net == Net::Off, "netoff")
         .cls_if(p.contrast, "hc")
-        .cls_if(p.calm, "calm")
+        .cls_if(a.calm(), "calm")
         .cls_if(a.rail && open, "rail")
         .cls_if(a.narrow && open, "nar")
 }
@@ -87,7 +87,22 @@ fn toasts(a: &App) -> El<App> {
             })
         });
         let shut = t.until.is_none().then(|| parts::ib("x", t!("Dismiss")).click(move |a, _| a.untoast(id)));
-        div("toast").key(id.to_string()).kid(icon).kid(words).kid(button).kid(shut)
+        let (hold, leave) = (move |a: &mut App| a.held = Some(id), |a: &mut App| a.held = None);
+        div("toast")
+            .attr("data-over", "")
+            .key(id.to_string())
+            .on(On::Enter, move |a, _| hold(a))
+            .on(On::Leave, move |a, _| leave(a))
+            .on(On::Focus, move |a, _| hold(a))
+            .on(On::Blur, move |a, _| leave(a))
+            .kid(icon)
+            .kid(words)
+            .kid(button)
+            .kid(shut)
     });
-    div("toasts").role("status").css_if(a.ringing.is_some(), "top:148px").kids(list)
+    div("toasts")
+        .role("status")
+        .css(format!("left:{}px", a.notices_from.unwrap_or_else(|| a.covered())))
+        .css_if(a.ringing.is_some(), "top:148px")
+        .kids(list)
 }

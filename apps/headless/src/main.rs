@@ -100,9 +100,12 @@ fn start() -> i32 {
         bots: s.bots.clone(),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
         crowd: warble_core::CROWD,
+        spare: warble_core::SPARE,
         port: s.port,
         beside: false,
         program: s.bot.as_ref().map(|b| s.bots.join(b)),
+        first: None,
+        build: String::new(),
     };
     let (core, events) = match Core::start(config) {
         Ok(c) => c,
@@ -110,6 +113,11 @@ fn start() -> i32 {
             say(&format!("Warble can't open its data in {}: {e}", s.data.display()));
             if matches!(e, Fail::Old | Fail::Broken) {
                 say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
+            } else if matches!(e, Fail::Newer) {
+                say("Nothing was changed there. Get the newest version of Warble to open it.");
+            }
+            if matches!(e, Fail::Newer) {
+                say("Nothing was changed there. Use the newest version of Warble.");
             }
             return 1;
         }
@@ -172,8 +180,10 @@ async fn watch(core: &Core, mut events: tokio::sync::mpsc::UnboundedReceiver<Eve
     let stop = asked_to_stop();
     tokio::pin!(stop);
     let mut wants = false;
+    let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         tokio::select! {
+            _ = minute.tick() => warble_core::free::give_back(),
             () = &mut stop => {
                 say("Stopping");
                 return;

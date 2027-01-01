@@ -4,9 +4,10 @@
 //! Everything that is different on every system: the tray, notifications, shortcuts that work in games, the lock in
 //! front of the identity, and files.
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub mod ask;
 mod camera;
+pub mod early;
 #[cfg(windows)]
 pub mod end;
 mod files;
@@ -26,8 +27,12 @@ mod notes;
 pub mod one;
 #[cfg(target_os = "macos")]
 mod opened;
+#[cfg(any(windows, test))]
+pub mod rescue;
 pub mod secret;
 mod tray;
+#[cfg(windows)]
+mod trial;
 pub mod update;
 
 use std::collections::HashMap;
@@ -76,6 +81,29 @@ pub const SMALL_ICON: &[u8] = if DEV {
 /// Whether the windows are Wayland's. There, a window can't ask to stay above others, but its own menu may offer it.
 pub fn is_wayland() -> bool {
     cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
+}
+
+/// Whether the system is set to show no animations. On Linux, [`News::Calm`] says so.
+#[cfg(target_os = "windows")]
+pub fn is_calm() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    // A number that is zero for no, which is how Windows writes a yes or no here.
+    let mut moves: i32 = 1;
+    let to = std::ptr::from_mut(&mut moves).cast();
+    // SAFETY: it writes one number of this size there.
+    let asked = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(to), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    asked.is_ok() && moves == 0
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_calm() -> bool {
+    let all = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    // SAFETY: every Mac since 10.12 has this, and it is a plain yes or no.
+    unsafe { objc2::msg_send![&all, accessibilityDisplayShouldReduceMotion] }
 }
 
 /// Why there is no picture from a camera.
@@ -128,12 +156,15 @@ pub enum News {
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
     Talk(Option<bool>),
-    /// The system shows Warble's notifications, or not. Only a Mac says so.
-    #[cfg(target_os = "macos")]
+    /// The system shows Warble's notifications, or not. Windows doesn't say so.
+    #[cfg(not(windows))]
     Notes(bool),
     /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
     #[cfg(target_os = "macos")]
     Nearby(bool),
+    /// The desktop is set to less motion, or not.
+    #[cfg(target_os = "linux")]
+    Calm(bool),
     /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
     #[cfg(target_os = "linux")]
     Dark(bool),
@@ -155,6 +186,7 @@ pub struct System {
     tray: Option<tray::Tray>,
     keys: keys::Keys,
     update: update::Updater,
+    looks: Option<bool>,
     notes: notes::Notes,
     /// What the notifications about messages say, by chat.
     noted: HashMap<String, Note>,
@@ -180,6 +212,7 @@ impl System {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
             update: update::Updater::start(wake.clone(), dir),
+            looks: None,
             notes: notes::Notes::start(wake.clone()),
             noted: HashMap::new(),
             login: None,
@@ -194,7 +227,6 @@ impl System {
     /// Follows the preferences.
     pub fn settle(&mut self, p: &Prefs) {
         self.keys.set(p);
-        self.update.set(p.updates);
         if self.login != Some(p.login) && self.login.is_some() {
             login::set(p.login);
         }
@@ -359,6 +391,14 @@ impl System {
 
     // ---- updates ----
 
+    /// Whether Warble looks for updates by itself.
+    pub fn look_for_updates(&mut self, on: bool) {
+        if self.looks != Some(on) {
+            self.looks = Some(on);
+            self.update.set(on);
+        }
+    }
+
     pub fn check_updates(&mut self) {
         self.update.check();
     }
@@ -431,6 +471,30 @@ pub fn name() -> String {
     }
 }
 
+/// The same for the signed lists of releases, which say what a version needs.
+pub fn system() -> warble_update::System {
+    #[cfg(target_os = "windows")]
+    let (name, version) = ("windows", windows_version::OsVersion::current().build.to_string());
+    #[cfg(target_os = "macos")]
+    let (name, version) = {
+        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        ("macos", format!("{}.{}", v.majorVersion, v.minorVersion))
+    };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let (name, version) = {
+        // SAFETY: it is there in every glibc, takes nothing, and changes nothing.
+        unsafe extern "C" {
+            safe fn gnu_get_libc_version() -> *const std::ffi::c_char;
+        }
+        // SAFETY: the text belongs to the library and stays.
+        let v = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) };
+        ("glibc", v.to_string_lossy().into_owned())
+    };
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+    let (name, version) = ("", String::new());
+    warble_update::System { name, version }
+}
+
 /// What this computer is called on a list of devices.
 pub fn machine() -> warble_core::Machine {
     // On a Mac the network's name for it is made from the one in the settings, without spaces and with an end.
@@ -471,7 +535,7 @@ pub fn free_space(dir: &Path) -> u64 {
     fs4::available_space(dir).unwrap_or(0)
 }
 
-/// Whether so little is free that not even the database can be opened.
+/// Whether so little is free that not even the database can be opened. A file system without a size can't tell.
 pub fn is_full(dir: &Path) -> bool {
-    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20)
+    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20) && fs4::total_space(dir).is_ok_and(|n| n > 0)
 }

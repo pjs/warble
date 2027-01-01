@@ -8,16 +8,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use warble_core::api::{self, Attach, Have, Opens, Pick, Put, Tell};
-use warble_core::{Cmd as Do, bots};
+use warble_core::{Cmd as Do, Reader, bots};
 use warble_media::{Opener, STILL, What};
 use warble_sync::log::{FileKind, FileRef, Given};
 use warble_sync::members::Role as CoreRole;
-use warble_ui::{Ask, Cx};
-use zeroize::Zeroizing;
+use warble_ui::Ask;
 
 use super::ids::hex;
-use super::pictures::{Key, Pictures, Plain, Size};
-use super::{Join, Live, forget_pasted, pasted_file};
+use super::pictures::{Key, Pictures, Plain, Sealed, Size, shown};
+use super::{Join, Live, Wake, forget_pasted, pasted_file};
 use crate::app::{App, Choose, act};
 use crate::cmd::{BotSet, Cmd, Picked, RoomSet};
 use crate::dialog::Dlg;
@@ -70,6 +69,16 @@ fn place(path: &Path) -> Pending {
     Pending { name: name_of(path), path: path.to_owned(), opening: true, ..Pending::default() }
 }
 
+/// How long the window waits to hear which of the things that someone adds are files.
+const SOON: Duration = Duration::from_millis(100);
+
+/// Keeps the files, and says whether there were folders.
+fn sort_out(mut all: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
+    let folders = all.iter().any(|f| f.is_dir());
+    all.retain(|f| f.is_file());
+    (all, folders)
+}
+
 fn in_box(a: &App, chat: &Id, file: &Path) -> bool {
     a.chat(chat).is_some_and(|c| c.files.iter().any(|f| f.path == file))
 }
@@ -103,10 +112,6 @@ fn lighten(o: &Opener, kinds: &mut [FileKind]) {
     }
 }
 
-fn hide(s: String) -> Zeroizing<String> {
-    Zeroizing::new(s)
-}
-
 fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -138,7 +143,7 @@ impl Live {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub fn act(&mut self, a: &mut App, c: &mut Cx, x: Cmd) {
+    pub fn act(&mut self, a: &mut App, x: Cmd) {
         let ids = self.ids.clone();
         let h = |i: &Id| ids.hash(i);
         match x {
@@ -191,7 +196,7 @@ impl Live {
                 self.system.find_lock();
                 self.send(Do::Words);
             }
-            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(|p| Opens::Passphrase(hide(p))))),
+            Cmd::SeedSaved(pass) => self.send(Do::WordsSaved(pass.map(Opens::Passphrase))),
             // The system keeps a key of its own for it, and only gives it out to you.
             Cmd::SeedLocked => self.system.make_lock(|l, a, key| {
                 if let Some(key) = key {
@@ -203,7 +208,7 @@ impl Live {
             }),
             Cmd::Unlock(what) => {
                 if self.safe == api::Safe::Passphrase {
-                    self.send(Do::Unlock(Opens::Passphrase(hide(what))));
+                    self.send(Do::Unlock(Opens::Passphrase(what)));
                 } else if self.safe == api::Safe::System {
                     self.system.ask_who(&what);
                 } else {
@@ -213,11 +218,11 @@ impl Live {
             }
             Cmd::Recover(w) => {
                 self.said.file = false;
-                self.send(Do::Recover(hide(w)));
+                self.send(Do::Recover(w));
             }
-            Cmd::LinkHere(w) => self.send(Do::LinkHere(w)),
+            Cmd::LinkHere(w) => self.send(Do::LinkHere(w.to_string())),
             Cmd::LinkOther => {
-                a.link_words.clear();
+                a.link_words = Default::default();
                 self.send(Do::LinkOther);
             }
             Cmd::LinkDigits(d) => self.send(Do::LinkDigits(d)),
@@ -227,17 +232,17 @@ impl Live {
             Cmd::NewAddress => self.send(Do::NewAddress),
             Cmd::NewIdentity(w) => {
                 self.renewing = true;
-                self.send(Do::NewIdentity(hide(w)));
+                self.send(Do::NewIdentity(w));
             }
             Cmd::Export { path, history, pass } => {
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 let t = a.toast(t!("Making the backup"));
                 (t.icon, t.until) = (Some("hard-drive"), None);
-                self.send(Do::Export { path, history, pass: pass.map(hide) });
+                self.send(Do::Export { path, history, pass });
             }
             Cmd::Restore { path, secret } => {
                 (self.said.file, a.opening) = (true, true);
-                self.send(Do::Restore { path, secret: hide(secret) });
+                self.send(Do::Restore { path, secret });
             }
             Cmd::Weigh => self.send(Do::Weigh),
 
@@ -254,17 +259,22 @@ impl Live {
             Cmd::HoldInvite(l) => self.send(Do::HoldInvite(l)),
             Cmd::Join { link, name, face } => {
                 let other = name != a.name(crate::model::ME);
-                let info = self.join.take().filter(|j| j.link == link).and_then(|j| j.info);
                 let there = other.then(|| name.clone());
                 let nick = (other || !matches!(face, Picked::Same) && a.my_face.picked() != face)
                     .then(|| (if other { name } else { String::new() }, face));
-                self.join = Some(Join { link: link.clone(), nick, info });
+                if let Some((_, i)) = self.opened.take().filter(|(l, _)| *l == link) {
+                    self.joins.insert(i.room, Join { name: i.name, nick });
+                }
                 self.send(Do::Join { link, name: there });
             }
-            Cmd::StopJoining => {
-                self.join = None;
-                a.waiting = None;
-                self.send(Do::StopJoining);
+            Cmd::LookIn(link) => {
+                self.opened = None;
+                self.send(Do::LookIn(link));
+            }
+            Cmd::StopJoining(room) => {
+                let Some(room) = h(&room) else { return };
+                self.joins.remove(&room);
+                self.send(Do::StopJoining(room));
             }
             Cmd::LeaveRoom { room, delete } => {
                 self.going.extend(h(&room).filter(|_| delete).map(|r| (r, Instant::now())));
@@ -311,7 +321,7 @@ impl Live {
                 self.on(h(&room).zip(h(&who)), |(room, who)| Do::SetRole { room, who, role });
             }
             Cmd::HandOver { room, who, words } => {
-                self.on(h(&room).zip(h(&who)), |(room, who)| Do::HandOver { room, who, words: hide(words) });
+                self.on(h(&room).zip(h(&who)), |(room, who)| Do::HandOver { room, who, words });
             }
             Cmd::TakeOver { room, yes } => self.on(h(&room), |room| Do::TakeOver { room, yes }),
             Cmd::Invite { room, history } => {
@@ -350,6 +360,7 @@ impl Live {
                     png: if let Pick::Data(b) = p { b } else { vec![] },
                 });
             }
+            Cmd::RestoreEmoji { room, name } => self.on(h(&room), |room| Do::RestoreEmoji { room, name }),
             Cmd::DeleteEmoji { room, name } => self.on(h(&room), |room| Do::DeleteEmoji { room, name }),
             Cmd::TestRelay(url) => self.send(Do::TestRelay(url)),
 
@@ -364,6 +375,8 @@ impl Live {
             Cmd::Block { who, yes } => self.on(h(&who), |who| Do::Block { who, yes }),
             Cmd::SafetyNumber(u) => self.on(h(&u), Do::SafetyNumber),
             Cmd::Verified { who, yes } => self.on(h(&who), |who| Do::Verified { who, yes }),
+            Cmd::SameName(u) => self.on(h(&u), Do::SameName),
+            Cmd::StreamVolume { who, percent } => self.on(h(&who), |who| Do::StreamVolume { who, percent }),
             Cmd::Volume { who, percent } => self.on(h(&who), |who| Do::Volume { who, percent }),
             Cmd::Hush { who, yes } => self.on(h(&who), |who| Do::Hush { who, yes }),
             Cmd::QuietBot { who, yes } => self.on(h(&who), |who| Do::QuietBot { who, yes }),
@@ -425,13 +438,21 @@ impl Live {
                 }
             }
             Cmd::CopyPicture { chat, msg, at } => {
-                let of = a.chat(&chat).and_then(|c| c.msg(&msg)).and_then(|m| match m.files.get(at)? {
-                    crate::model::Att::Picture(f) => f.picture.clone(),
-                    _ => None,
+                let Some((_, f, _)) = self.file_ref(&chat, &msg, at) else { return };
+                // The one in the chat is only as large as it is shown there.
+                let (dir, wake) = (self.core.dir().to_owned(), self.wake.clone());
+                self.pictures.run(move |o| {
+                    let all = Reader::open(&dir, &f).ok().and_then(|r| o.look(&Sealed(r), (3840, 2160), true).ok());
+                    wake.wake(Wake::Do(Box::new(move |_, a| match all.and_then(shown) {
+                        Some(p) => {
+                            a.asks.push(Ask::CopyPicture(p));
+                            a.toast(t!("Copied")).icon = Some("check");
+                        }
+                        None => {
+                            a.fault(t!("That picture can’t be opened"));
+                        }
+                    })));
                 });
-                if let Some(p) = of {
-                    c.ask(Ask::CopyPicture(p));
-                }
             }
             Cmd::Play { chat, msg, at, on } => self.play_clip(a, &chat, &msg, at, on),
             Cmd::ClearSpace { by, what } => {
@@ -509,7 +530,10 @@ impl Live {
             Cmd::BotCode { name, rooms } => {
                 self.send(Do::Bots(bots::Do::Code { name, rooms: ids.hashes(&rooms) }));
             }
-            Cmd::AllowBot(yes) => self.send(Do::Bots(bots::Do::Allow(yes))),
+            Cmd::AllowBot(yes) => {
+                self.allowed = yes;
+                self.send(Do::Bots(bots::Do::Allow(yes)));
+            }
             Cmd::Bot { id, what } => {
                 let Some(id) = self.bots.get(&id).cloned() else { return };
                 self.send(Do::Bots(match what {
@@ -527,7 +551,7 @@ impl Live {
                 os::open_folder(&one.unwrap_or(dir));
             }
             // The code it takes is what signs this person out, so that nothing is lost before there is one.
-            Cmd::RunBot(code) => self.send(Do::RunBot(code)),
+            Cmd::RunBot(code) => self.send(Do::RunBot(code.to_string())),
             Cmd::StopBeingBot => self.send(Do::Bots(bots::Do::Quit)),
         }
     }
@@ -570,16 +594,12 @@ impl Live {
         }
         let Some(h) = self.ids.hash(chat) else { return };
         self.said.drafts.insert(chat.clone(), (String::new(), None));
-        let posts = self.said.posts.entry(chat.clone()).or_default();
-        posts.push((text.clone(), was));
-        if posts.len() > 20 {
-            posts.remove(0);
-        }
+        let post = self.posts.add(was);
         let known: Vec<Option<FileKind>> = files.iter().map(|f| self.probed.remove(f)).collect();
         if known.iter().all(|k| k.as_ref().is_some_and(|k| still_of(k).is_empty())) {
             let kinds = files.into_iter().zip(known.into_iter().flatten());
             let files = kinds.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect();
-            return self.send(Do::Say { chat: h, text, re, files });
+            return self.send(Do::Say { chat: h, text, re, files, post });
         }
         let (opener, core) = (self.pictures.opener.clone(), self.core.clone());
         self.away(
@@ -592,7 +612,7 @@ impl Live {
                 let all = files.into_iter().zip(kinds);
                 all.map(|(path, kind)| Attach { name: name_of(&path), path, kind }).collect::<Vec<_>>()
             },
-            move |_, _, files| core.send(Do::Say { chat: h, text, re, files }),
+            move |_, _, files| core.send(Do::Say { chat: h, text, re, files, post }),
         );
     }
 
@@ -611,16 +631,39 @@ impl Live {
 
     /// Puts files into the message box. They have their places there at once, so that nothing stays behind when someone
     /// sends right away, and show their small pictures as soon as those are there.
-    pub fn add_files(&mut self, a: &mut App, mut files: Vec<PathBuf>) {
-        if files.iter().any(|f| f.is_dir()) {
+    pub fn add_files(&mut self, a: &mut App, files: Vec<PathBuf>) {
+        let (tell, told) = std::sync::mpsc::channel();
+        let look = files.clone();
+        std::thread::spawn(move || tell.send(sort_out(look)));
+        // A network drive may take many seconds to say what is a file, and the window doesn't wait for that.
+        if let Ok((files, folders)) = told.recv_timeout(SOON) {
+            return self.take_files(a, files, folders);
+        }
+        let (to, all) = (a.cur.clone(), files.clone());
+        self.take_files(a, files, false);
+        self.away(
+            move || told.recv().unwrap_or_default(),
+            move |_, a, (good, folders)| {
+                if folders {
+                    a.toast(t!("Folders can’t be sent, only files"));
+                }
+                if a.chat(&to).is_some() {
+                    a.chat_mut(&to).files.retain(|f| !all.contains(&f.path) || good.contains(&f.path));
+                }
+            },
+        );
+    }
+
+    fn take_files(&mut self, a: &mut App, mut files: Vec<PathBuf>, folders: bool) {
+        if folders {
             a.toast(t!("Folders can’t be sent, only files"));
         }
-        files.retain(|f| f.is_file());
         if files.len() > FILES {
             a.toast(t!("Only the first {n} files were added", n = FILES));
             files.truncate(FILES);
         }
         a.asks.push(Ask::Focus("composer".into(), false));
+        a.half_there(&files);
         let to = a.cur.clone();
         a.attach(&to, files.iter().map(|f| place(f)).collect());
         self.open_files(a, files, &to);
@@ -901,14 +944,28 @@ impl Live {
         let n = self.asked;
         self.away(
             move || os::choose(want),
-            move |l, a, c| {
+            move |l, a, (c, window)| {
                 if n == l.asked
                     && let Some(then) = l.picking.take()
                 {
+                    if !window {
+                        no_window(a, c.first());
+                    }
                     then(l, a, c);
                 }
             },
         );
+    }
+}
+
+/// This system has no window for choosing files. What is saved goes to `to`.
+fn no_window(a: &mut App, to: Option<&PathBuf>) {
+    if let Some(folder) = to.and_then(|p| p.parent()) {
+        let note = a.toast(t!("Saving to {folder}", folder = os::nice(folder)));
+        note.more = t!("This system has no window for choosing another place.");
+    } else {
+        let note = a.toast(t!("This system has no window for choosing files"));
+        (note.more, note.bad) = (t!("Install zenity, then try again."), true);
     }
 }
 
@@ -920,7 +977,7 @@ fn picked_backup(a: &mut App, c: Chosen) {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or_else(String::new, |d| when::short(d.as_millis() as i64));
+        .map_or_else(String::new, |d| when::date(d.as_millis() as i64, when::now()));
     let Some(locked) = warble_core::asks_for_passphrase(&path) else {
         a.fault(t!("That file is no Warble backup"));
         return;
@@ -930,6 +987,6 @@ fn picked_backup(a: &mut App, c: Chosen) {
         a.filled.wrong = None;
         return;
     }
-    let d = Dlg::Import { path, size: m.len(), saved, locked, pass: String::new(), bad: false };
+    let d = Dlg::Import { path, size: m.len(), saved, locked, pass: crate::model::Secret::default(), bad: false };
     a.wishes.push(crate::app::act(move |a, c| a.ask(c, d.clone())));
 }

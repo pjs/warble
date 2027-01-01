@@ -3,13 +3,10 @@
 
 //! The relay that a reachable member's Warble runs for its room, and how the others know it is really that one.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, RwLock};
 
-use iroh::TransportAddr;
-use iroh::address_lookup::AddrFilter;
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, RelayConfig, Server, ServerConfig, TlsConfig,
 };
@@ -66,16 +63,7 @@ impl Pins {
         }
     }
 
-    /// Lets through only relays that say nothing about where anyone is. The address of one that a member runs is that
-    /// member's own, and has no place in a record that others than the members can read.
-    pub fn nobodys(&self) -> AddrFilter {
-        let pins = self.clone();
-        AddrFilter::new(move |all| {
-            let is_ok = |a: &&TransportAddr| matches!(a, TransportAddr::Relay(u) if pins.is_nobodys(u));
-            Cow::Owned(all.iter().filter(is_ok).cloned().collect())
-        })
-    }
-
+    /// Whether a relay says nothing about where anyone is. The address of one that a member runs is that member's own.
     pub fn is_nobodys(&self, relay: &iroh::RelayUrl) -> bool {
         let Some(h) = host(relay.as_str()) else { return false };
         let is_ip = h.parse::<std::net::IpAddr>().is_ok();
@@ -308,17 +296,13 @@ mod tests {
     }
 
     #[test]
-    fn a_public_record_names_no_relay_of_a_member() {
+    fn a_relay_of_a_member_is_somebodys() {
         let pins = Pins::default();
         pins.add(&RelaySpec { url: "https://home.example.net:7843".into(), cert: Some([1; 32]) });
-        let relay = |u: &str| TransportAddr::Relay(address(u).unwrap());
-        let all = vec![
-            relay("https://relay.example.org"),
-            relay("https://192.0.2.1:7843"),
-            relay("https://[2001:db8::1]:7843"),
-            relay("https://home.example.net:7843"),
-            TransportAddr::Ip(([192, 0, 2, 1], 7843).into()),
-        ];
-        assert_eq!(*pins.nobodys().apply(&all), all[..1]);
+        let is_nobodys = |u: &str| pins.is_nobodys(&address(u).unwrap());
+        assert!(is_nobodys("https://relay.example.org"));
+        for u in ["https://192.0.2.1:7843", "https://[2001:db8::1]:7843", "https://home.example.net:7843"] {
+            assert!(!is_nobodys(u), "{u}");
+        }
     }
 }

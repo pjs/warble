@@ -129,6 +129,23 @@ pub struct Painter<'a> {
     pub holes: Vec<Hole>,
 }
 
+/// Moves the edges to whole pixels of the screen.
+fn snap(r: Rect, k: f32) -> [f32; 4] {
+    let (x, y) = ((r.x * k).round(), (r.y * k).round());
+    [x, y, (r.right() * k).round() - x, (r.bottom() * k).round() - y]
+}
+
+/// The same, but what is as wide as it is high stays so. At 125 %, one side could be a pixel longer otherwise.
+fn snap_even(r: Rect, k: f32) -> [f32; 4] {
+    let at = snap(r, k);
+    if (r.w - r.h).abs() > 0.01 {
+        return at;
+    }
+    // A hair more, so that sizes which differ by less than anyone sees come out the same.
+    let side = (r.w * k + 0.01).round();
+    [at[0], at[1], side, side]
+}
+
 impl Painter<'_> {
     /// Something is drawn here, which may be over a hole.
     pub fn over_holes(&mut self, r: Rect) {
@@ -142,9 +159,12 @@ impl Painter<'_> {
     }
 
     fn snap(&self, r: Rect) -> [f32; 4] {
-        let k = self.scene.scale;
-        let (x, y) = ((r.x * k).round(), (r.y * k).round());
-        [x, y, (r.right() * k).round() - x, (r.bottom() * k).round() - y]
+        snap(r, self.scene.scale)
+    }
+
+    /// The same for something with round corners, where a circle stays one.
+    fn snap_round(&self, r: Rect, radii: [f32; 4]) -> [f32; 4] {
+        if radii.iter().all(|q| *q >= r.w / 2.0 - 0.01) { snap_even(r, self.scene.scale) } else { self.snap(r) }
     }
 
     fn base(&self, rect: [f32; 4], radii: [f32; 4], kind: u32) -> Shape {
@@ -155,7 +175,7 @@ impl Painter<'_> {
         Shape {
             rect,
             radii: radii.map(|r| (r * k).min(half)),
-            clip: self.snap(c.rect),
+            clip: self.snap_round(c.rect, c.radii),
             clip_radii: c.radii.map(|r| r * k),
             fade: [c.edge.0 * k, c.edge.1 * k, c.fade.top * k, c.fade.bottom * k],
             turn,
@@ -174,7 +194,7 @@ impl Painter<'_> {
         if color.is_clear() || r.is_empty() || self.off(&r, 0.0) {
             return;
         }
-        let mut s = self.base(self.snap(r), radii, kind::FILL);
+        let mut s = self.base(self.snap_round(r, radii), radii, kind::FILL);
         s.color = color.array();
         s.color2 = s.color;
         self.scene.push(s, Source::Atlas);
@@ -205,7 +225,7 @@ impl Painter<'_> {
             let (from, to) = (at(&pair[0]), at(&pair[1]));
             let first = i == 0;
             let last = i + 2 == g.stops.len();
-            let mut s = self.base(self.snap(r), radii, kind::FILL);
+            let mut s = self.base(self.snap_round(r, radii), radii, kind::FILL);
             s.color = pair[0].0.array();
             s.color2 = pair[1].0.array();
             s.extra = [dx, dy, from, to.max(from + 1e-4)];
@@ -219,7 +239,8 @@ impl Painter<'_> {
             return;
         }
         let k = self.scene.scale;
-        let mut p = self.base(self.snap(r), radii, if s.inset { kind::INNER_SHADOW } else { kind::SHADOW });
+        let mut p =
+            self.base(self.snap_round(r, radii), radii, if s.inset { kind::INNER_SHADOW } else { kind::SHADOW });
         // A hairline stays at least one whole pixel wide.
         let hair = |v: f32| if v != 0.0 && v.abs() * k < 1.0 { v.signum() } else { v * k };
         let spread = if s.blur == 0.0 { hair(s.spread) } else { s.spread * k };
@@ -242,7 +263,7 @@ impl Painter<'_> {
             {
                 continue;
             }
-            let mut s = self.base(self.snap(r), radii, kind::RING);
+            let mut s = self.base(self.snap_round(r, radii), radii, kind::RING);
             s.extra = widths.map(|w| if w > 0.0 { (w * k).round().max(1.0) } else { 0.0 });
             // Which sides have this colour.
             s.uv = std::array::from_fn(|j| f32::from(u8::from(colors[j] == colors[i] && widths[j] > 0.0)));
@@ -255,7 +276,7 @@ impl Painter<'_> {
         if color.is_clear() || r.is_empty() || self.off(&r, 1.0) {
             return;
         }
-        let rect = self.snap(r);
+        let rect = snap_even(r, self.scene.scale);
         let size = (rect[2] as u32, rect[3] as u32);
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -288,7 +309,7 @@ impl Painter<'_> {
         if r.is_empty() || self.off(&r, 0.0) {
             return;
         }
-        let rect = self.snap(r);
+        let rect = self.snap_round(r, radii);
         let mut s = self.base(rect, radii, kind::PICTURE);
         s.color = [1.0; 4];
         s.uv = match of {
@@ -339,5 +360,21 @@ mod tests {
         assert_eq!([k("1f1e1b"), k("73716a")], [0.0; 2]);
         assert!(k("a8a59b") > 0.0 && k("a8a59b") < k("c0bdb3") && k("c0bdb3") < k("f3f1ea"));
         assert!(k("ffffff") <= 1.0);
+    }
+
+    #[test]
+    fn circles_stay_round_at_every_scale() {
+        for k in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+            for step in 0..64 {
+                let r = Rect::new(step as f32 * 0.37, step as f32 * 1.21, 18.0, 18.0);
+                let [x, y, w, h] = snap_even(r, k);
+                assert_eq!((w, h), ((18.0 * k + 0.01).round(), (18.0 * k + 0.01).round()), "{r:?} at {k}");
+                assert_eq!([x, y], [(r.x * k).round(), (r.y * k).round()]);
+            }
+        }
+        // Everything else ends where the next thing begins.
+        let (a, b) = (Rect::new(0.3, 0.0, 18.4, 7.0), Rect::new(18.7, 0.0, 9.0, 7.0));
+        let (a, b) = (snap_even(a, 1.25), snap_even(b, 1.25));
+        assert_eq!(a[0] + a[2], b[0]);
     }
 }

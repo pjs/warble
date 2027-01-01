@@ -8,16 +8,20 @@
 
 mod account;
 pub mod api;
+mod away;
 pub mod bots;
+mod bye;
 mod calls;
 mod chat;
 mod doors;
 mod files;
+pub mod free;
 mod hidden;
 mod hold;
 mod ladder;
 pub mod links;
 pub mod look;
+pub mod marks;
 pub mod media;
 mod names;
 mod node;
@@ -27,6 +31,8 @@ mod parts;
 mod people;
 pub mod program;
 mod rooms;
+mod spare;
+mod spots;
 mod spread;
 mod tags;
 mod wire;
@@ -47,6 +53,11 @@ pub mod junk {
         }
     }
 
+    /// A file that is about to be sent.
+    pub fn file(b: &[u8]) {
+        crate::hidden::junk(b);
+    }
+
     pub fn text(s: &str) {
         for text in [s, &format!("warble://room/{s}"), &format!("warble://dm/{s}")] {
             let _ = crate::links::RoomLink::read(text);
@@ -61,12 +72,13 @@ use std::sync::{Arc, Mutex};
 
 pub use account::Machine;
 pub use api::{Cmd, Event};
-pub use chat::is_blank;
-pub use files::{PASTED, Reader, open_file, open_file_to};
+pub use chat::{bare, is_blank};
+pub use files::{PASTED, Reader, SPARE, open_file, open_file_to};
 pub use hold::asks_for_passphrase;
 pub use people::{by_name, plain};
 use tokio::sync::mpsc;
 use warble_sync::room::RoomError;
+pub use warble_sync::store::{LAYOUT, OLDEST};
 use warble_sync::store::{Store, StoreError};
 
 /// Why something didn't happen.
@@ -78,6 +90,8 @@ pub enum Fail {
     Version,
     /// The data is from one of the first test versions. Nothing was changed about it.
     Old,
+    /// The data is from a newer version. Nothing was changed about it.
+    Newer,
     /// A file that was to be sent, and why it can't be read.
     Unread(String, String),
     /// Several files that were to be sent aren't there any more.
@@ -97,6 +111,7 @@ impl std::fmt::Display for Fail {
             Self::Locked => f.write_str("the identity lock is closed"),
             Self::Version => f.write_str("they use a version of Warble that doesn't fit this one"),
             Self::Old => f.write_str("it is from an older test version of Warble, and this one can't open it"),
+            Self::Newer => f.write_str("it is from a newer version of Warble, and this one can't open it"),
             Self::Unread(name, why) => write!(f, "{name:?} can't be read: {why}"),
             Self::Gone(names) => write!(f, "{names:?} aren't there any more"),
             Self::Key => f.write_str("the key does not open the database"),
@@ -135,6 +150,7 @@ impl From<StoreError> for Fail {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::Old => Self::Old,
+            StoreError::Newer => Self::Newer,
             StoreError::WrongKey => Self::Key,
             StoreError::Broken => Self::Broken,
             e => Self::Said(e.to_string()),
@@ -190,12 +206,19 @@ pub struct Config {
     pub outside: bool,
     /// With more people than this in a call, one member sends everything to everyone. See [`CROWD`].
     pub crowd: usize,
+    /// How many bytes of the disk files leave alone. See [`SPARE`].
+    pub spare: u64,
     /// The port to use, or 0 for the same as the last time.
     pub port: u16,
     /// A bot that runs beside its owner, in the same app.
     pub beside: bool,
     /// The folder of the program behind a bot.
     pub program: Option<PathBuf>,
+    /// The room or person whose chat shows first. [`Event::Loaded`] comes as soon as that one was told.
+    pub first: Option<warble_crypto::Hash>,
+    /// Names this very build. What it has found to be signed well isn't checked again at the next start, but another build
+    /// checks all of it once more. Without a name, nothing is remembered.
+    pub build: String,
 }
 
 /// Up to this many people, everyone in a call sends to everyone else.
@@ -209,14 +232,25 @@ pub struct Core {
     papers: papers::Shared,
     dir: Arc<PathBuf>,
     thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    still: Arc<Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>,
+    over: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Core {
     /// Opens the database and starts. Fails if the key doesn't fit.
     pub fn start(c: Config) -> Res<(Self, mpsc::UnboundedReceiver<Event>)> {
+        // The first random number takes about 50 ms, because the library then checks where it gets them from. By the time
+        // that one is needed, that is over.
+        let _ = std::thread::Builder::new().name("random".into()).spawn(|| _ = warble_crypto::random::<1>());
         std::fs::create_dir_all(files::folder(&c.dir))?;
+        files::clear_halves(&c.dir);
+        hold::sweep(&c.dir);
         node::clear_old(&c.dir);
-        let store = Store::open(&c.dir.join("warble.db"), &c.key)?;
+        let file = c.dir.join("warble.db");
+        if Store::mend(&file, &c.key, account::NAME)? {
+            tracing::warn!("the database was copied while it was in use, so it goes on from a little earlier");
+        }
+        let store = Store::open(&file, &c.key)?;
         store.check()?;
         let noted = c.dir.join(node::BROKEN);
         if noted.exists() {
@@ -233,23 +267,33 @@ impl Core {
         let hub = media.clone();
         let papers = papers::Shared::default();
         let shelf = papers.clone();
+        let (give, still) = std::sync::mpsc::channel();
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ends = over.clone();
         let thread = std::thread::Builder::new().name("warble-core".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
             match rt {
                 Ok(rt) => {
-                    rt.block_on(node::run(c, store, todo, out, hub, shelf));
+                    rt.block_on(node::run(c, store, todo, out, hub, shelf, &give));
                     // Whatever still waits for something in the background isn't waited for.
                     rt.shutdown_timeout(std::time::Duration::from_secs(1));
                 }
                 Err(e) => tracing::error!("the core couldn't start: {e}"),
             }
+            ends.store(true, std::sync::atomic::Ordering::Release);
         })?;
         let thread = Arc::new(Mutex::new(Some(thread)));
-        Ok((Self { cmds, media, papers, dir, thread }, events))
+        let still = Arc::new(Mutex::new(still));
+        Ok((Self { cmds, media, papers, dir, thread, still, over }, events))
     }
 
     pub fn send(&self, c: Cmd) {
         let _ = self.cmds.send(c);
+    }
+
+    /// What [`Cmd::Still`] left here as the last thing before this start, once it was read. It works once.
+    pub fn still(&self) -> Option<Vec<u8>> {
+        self.still.lock().ok()?.try_recv().ok()
     }
 
     /// What friends get from here when their Warble is older. See [`papers`].
@@ -265,6 +309,11 @@ impl Core {
         if let Some(t) = thread {
             let _ = t.join();
         }
+    }
+
+    /// Whether it has stopped, and everything is saved.
+    pub fn is_over(&self) -> bool {
+        self.over.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Voice and streams, which don't go through the core's own thread.

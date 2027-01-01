@@ -88,6 +88,7 @@ pub const ALL: &[&str] = &[
     "manyfiles",
     "opening",
     "drop",
+    "nobrowser",
     "roomwait",
     "late",
     "catchup",
@@ -157,6 +158,7 @@ pub const ALL: &[&str] = &[
     "out",
     "askedback",
     "toonew",
+    "newer",
     "sprofile",
     "sdevices",
     "srecovery",
@@ -173,9 +175,13 @@ pub const ALL: &[&str] = &[
     "helper",
     "slook",
     "snotif",
+    "nonotes",
+    "sametwice",
+    "halffile",
     "sgeneral",
     "stale",
     "updcome",
+    "updfresh",
     "updfull",
     "updshut",
     "updbroke",
@@ -183,6 +189,7 @@ pub const ALL: &[&str] = &[
     "schats",
     "sconn",
     "lanblocked",
+    "keyfile",
     "sabout",
     "recovery",
     "recheck",
@@ -206,6 +213,7 @@ pub const ALL: &[&str] = &[
     "backhome",
     "quit",
     "quitfile",
+    "quitwait",
     "watchers",
     "botask",
     "botyou",
@@ -466,7 +474,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "update" => a.update.ready = Some("0.1.1".into()),
         "updmenu" => {
-            a.update.ready = Some("0.1.1".into());
+            (a.update.ready, a.update.keeps) = (Some("0.1.1".into()), Some(true));
             then = Some(Click("[id=update]"));
         }
         "updrail" => {
@@ -600,6 +608,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
         }
         "drop" => a.files_over = true,
+        "halffile" => a.half_there(&["Map pack.zip.crdownload".into()]),
+        "nobrowser" => a.no_browser("https://www.openstreetmap.org/#map=13/50.9".into()),
         "roomwait" => {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 0, 1)]);
@@ -655,6 +665,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 Notice::Owner { who: ME.into() },
                 Notice::Overruled { who: ids(&["heidi", "victor"]), by: who("dave"), role: false },
                 Notice::TwoWays { who: who("walter") },
+                Notice::Newer { who: who("walter") },
             ];
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);
@@ -767,12 +778,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             show(a, d);
         }
         "joinas" | "joinlate" | "joinbig" | "turnedoff" => {
-            let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), ..Door::default() };
+            let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), id: "thu".into() };
             let looks = ["joinlate", "joinbig"].contains(&name);
             let step = if name == "turnedoff" { 2 } else { u8::from(looks) };
-            a.waiting = looks.then(|| Waiting {
+            a.waiting.extend(looks.then(|| Waiting {
+                id: "thu".into(),
                 room: "Thursday squad".into(),
-                id: "squad".into(),
                 art: Art::Letter,
                 names: Vec::new(),
                 admin: false,
@@ -780,14 +791,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 strange: false,
                 late: if name == "joinbig" { f64::INFINITY } else { 0.0 },
                 got: (name == "joinbig").then_some(40),
-            });
+            }));
             show(a, Dlg::JoinAs { door, name: "Carol".into(), face: a.my_face.clone(), step });
         }
         "waitadm" | "waitmem" | "waitlong" => {
             let names = if name == "waitadm" { vec!["Bob".to_owned()] } else { Vec::new() };
-            a.waiting = Some(Waiting {
+            a.waiting.push(Waiting {
+                id: "thu".into(),
                 room: "Thursday squad".into(),
-                id: "squad".into(),
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
@@ -796,7 +807,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 late: f64::INFINITY,
                 got: None,
             });
-            a.ask_waiting(c);
+            a.ask_waiting(c, &"thu".into());
         }
         "invite" => show(a, Dlg::Invite { room: owls, history: false, all: false, fresh: false }),
         "inviteip" => {
@@ -897,7 +908,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             if let Some(r) = a.room_mut("build") {
                 r.out = Some("judy".into());
             }
-            a.waiting = Some(Waiting {
+            a.waiting.push(Waiting {
                 room: "Sunday Builders".into(),
                 id: "build".into(),
                 art: Art::Letter,
@@ -914,6 +925,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             place(a, "build", "", &[]);
             a.chat_mut("build").moved = true;
         }
+        "newer" => {
+            open(a, "build");
+            a.chat_mut("build").newer = Some("bob".into());
+        }
         "sprofile" => settings(a, "profile"),
         "sdevices" => settings(a, "devices"),
         "srecovery" => settings(a, "recovery"),
@@ -927,7 +942,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.update.stale = true;
             a.update.seen = Some(("Bob".into(), "0.1.1".into()));
         }
-        "updcome" | "updfull" | "updshut" | "updbroke" => {
+        "updcome" | "updfull" | "updshut" | "updbroke" | "updunfit" => {
             settings(a, "general");
             a.update.newer = Some("0.1.1".into());
             a.update.coming = name == "updcome";
@@ -935,8 +950,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 "updfull" => Some(Stop::Full),
                 "updshut" => Some(Stop::Shut),
                 "updbroke" => Some(Stop::Other),
+                "updunfit" => Some(Stop::Unfit),
                 _ => None,
             };
+        }
+        "updfresh" => {
+            settings(a, "general");
+            (a.update.ready, a.update.keeps) = (Some("0.1.1".into()), Some(false));
         }
         "updagain" => {
             settings(a, "general");
@@ -955,6 +975,17 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "sshare" => settings(a, "share"),
         "skeys" => settings(a, "keys"),
         "snotif" => settings(a, "notify"),
+        "nonotes" => {
+            (a.os, a.notes_blocked) = (Os::Linux, true);
+            settings(a, "notify");
+        }
+        "sametwice" => {
+            a.devices[1].name = a.devices[0].name.clone();
+            for (d, at) in a.devices.iter_mut().zip([at(41, 18, 20), at(3, 20, 5)]) {
+                d.seen += &format!(". Added {}", crate::when::moment(at, NOW));
+            }
+            settings(a, "devices");
+        }
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
         "lanblocked" => {
@@ -962,6 +993,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             settings(a, "connection");
         }
         "sabout" => settings(a, "about"),
+        "keyfile" => {
+            (a.os, a.key_in_file) = (Os::Linux, true);
+            settings(a, "recovery");
+        }
         "linuxkeys" => {
             a.os = Os::Linux;
             a.talk_commands = true;
@@ -978,13 +1013,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "showdigits" => {
             setup(a, Step::Digits);
-            a.filled.digits = "407 912".into();
+            a.filled.digits = "407 912".to_owned().into();
         }
         "lock" => {
             settings(a, "devices");
             let then = act(|a, _| a.shut());
             let why = "Warble wants to link a new device.".into();
-            show(a, Dlg::Lock { why, pass: String::new(), bad: false, then, back: None });
+            show(a, Dlg::Lock { why, pass: String::new().into(), bad: false, then, back: None });
         }
         "helper" => {
             a.prefs.push = true;
@@ -1000,14 +1035,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                     _ => 2,
                 };
                 if name == "recheck" {
-                    words[0].clone_from(&a.seed[3]);
+                    words[0] = a.seed[3].clone().into();
                 }
             }
             show(a, d);
         }
         "reset" => {
             settings(a, "recovery");
-            show(a, Dlg::Reset { words: vec![String::new(); 24] });
+            show(a, Dlg::Reset { words: vec![String::new(); 24].into() });
         }
         "export" => {
             settings(a, "recovery");
@@ -1016,7 +1051,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "import" => {
             settings(a, "recovery");
             let (path, size, saved) = backup();
-            show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new(), bad: false });
+            show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new().into(), bad: false });
         }
         "first" => setup(a, Step::Start),
         "shut" => {
@@ -1033,6 +1068,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "name" => {
             setup(a, Step::Name);
             a.filled.name = "Carol".into();
+        }
+        "wasreset" => {
+            setup(a, Step::Start);
+            let t = a.toast("This PC was signed out");
+            (t.icon, t.until) = (Some("log-out"), None);
+            t.more = "You reset your identity. Use the recovery code you got then.".into();
         }
         "mic" => setup(a, Step::Mic),
         "stay" => setup(a, Step::Reach),
@@ -1054,6 +1095,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.code_saved = true;
         }
         "quit" => show(a, Dlg::Quit),
+        "quitwait" => {
+            let c = a.cur.clone();
+            a.chat_mut(&c).waiting = 2;
+            show(a, Dlg::Quit);
+        }
         "quitfile" => {
             a.giving = true;
             show(a, Dlg::Quit);
@@ -1158,7 +1204,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                     away: true,
                     language: 0,
                     rooms: ids(&["owls", "build"]),
-                    code: "K7QM-4TXR-9WBN".into(),
+                    code: "K7QM-4TXR-9WBN".to_owned().into(),
                     host: "Tower".into(),
                     host_about: "Linux, on your home network".into(),
                 },

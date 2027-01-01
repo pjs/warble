@@ -3,16 +3,18 @@
 
 //! The elements of one screen, each with the style the sheet gives it.
 
-use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::css::{Atom, Comb, Compound, Cond, Decl, Pseudo, PseudoEl, Selector, Sheet, Vars, atom, resolve};
+use crate::css::{
+    Atom, Comb, Compound, Cond, Decl, Pseudo, PseudoEl, Selector, Sheet, Vars, atom, bit, classes, resolve,
+};
 use crate::edit::Edit;
 use crate::el::{Body, El, Handler, Kid, On};
 use crate::geom::Rect;
 use crate::layout::Para;
+use crate::quick::{Map, Quick};
 use crate::style::{Animation, Display, Ease, MOVING, Move, Prop, Style, Timing};
 
 pub const NONE: u32 = u32::MAX;
@@ -28,6 +30,8 @@ pub mod flag {
     pub const INERT: u16 = 128;
     /// A field with nothing in it.
     pub const HINT: u16 = 256;
+    /// Inside something that doesn't show at all.
+    pub const GONE: u16 = 512;
 }
 
 pub struct Node<S> {
@@ -40,8 +44,13 @@ pub struct Node<S> {
     pub flow: Vec<u32>,
     pub tag: &'static str,
     pub tag_atom: Atom,
-    pub classes: Vec<Atom>,
-    pub attrs: Vec<(&'static str, Atom, String)>,
+    pub classes: Rc<[Atom]>,
+    /// A bit for every class and for the tag, and those of everything it is in. See [`bit`].
+    own: u64,
+    above: u64,
+    /// Stands for all that rules which only look at an element and what it is in can see.
+    line: u64,
+    pub attrs: Vec<(&'static str, String)>,
     pub css: Vec<Rc<Vec<Decl>>>,
     pub size: Option<(f32, f32)>,
     pub anchor: Option<crate::el::Anchor>,
@@ -49,11 +58,17 @@ pub struct Node<S> {
     pub on: Vec<(On, Handler<S>)>,
     pub flags: u16,
     pub stick: bool,
+    /// See [`El::far`].
+    pub far: bool,
     pub open: bool,
     pub text: Option<Arc<str>>,
     pub style: Rc<Style>,
     pub uid: u64,
+    /// See [`Style::shape`].
+    pub shape: (u64, bool),
     pub rect: Rect,
+    /// Where it would be if nothing was scrolled.
+    pub home: Rect,
     /// The size inside the padding, for rules that depend on it.
     pub inner: (f32, f32),
     pub reach: (f32, f32),
@@ -64,7 +79,7 @@ pub struct Node<S> {
 
 impl<S> Node<S> {
     pub fn attr(&self, name: &str) -> Option<&str> {
-        self.attrs.iter().find(|(n, _, _)| *n == name).map(|(_, _, v)| v.as_str())
+        self.attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
     }
 
     pub fn has(&self, f: u16) -> bool {
@@ -117,49 +132,86 @@ pub struct Keep {
     pub near: Option<bool>,
     /// Whether its handler knows it as out of sight over the top.
     pub above: Option<bool>,
+    /// Whether its handler knows it as close to what is in sight.
+    pub close: bool,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
     pub seen: u32,
+    /// Where it is in the list.
+    at: u32,
+}
+
+/// A style, with a number of its own, and its [`Style::shape`].
+type Look = (u64, Rc<Style>, (u64, bool));
+
+thread_local! {
+    /// The style of everything that is inside something that doesn't show, and of what has none yet.
+    static GONE: Rc<Style> = Rc::new(Style { display: Display::None, ..Style::default() });
 }
 
 pub struct Tree<S> {
     pub nodes: Vec<Node<S>>,
-    pub keep: HashMap<u64, Keep>,
+    pub keep: Map<u64, Keep>,
     pub sheet: Rc<Sheet>,
     /// The number of nodes that came from the screen itself.
     real: usize,
-    cache: HashMap<(u64, u64), (u64, Rc<Style>)>,
+    cache: Map<(u64, u64), Look>,
+    /// The rules that match an element, by its [`Node::line`], and what of it they are for.
+    lines: Map<(u64, usize), Rc<[u32]>>,
     next: u64,
     pass: u32,
     /// Something is moving, so another frame is due.
     pub moving: bool,
+    /// When something starts to move that waits for its time. Until then, no picture is due for it.
+    pub starts: f64,
     /// Something small moves on and on, like a wheel that turns while something loads.
     pub turning: bool,
     /// Something is moving that changes where things go, or how something else looks.
     shifting: bool,
     /// What goes on moving forever, with the style of what it is in.
-    turners: Vec<(usize, u64, Rc<Style>)>,
+    pub turners: Vec<(usize, u64, Rc<Style>)>,
+    /// Whether the last round of styling left something in need of another layout.
+    pub reshaped: bool,
+}
+
+/// What of an element needs its style anew.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Redo {
+    #[default]
+    Nothing,
+    Itself,
+    /// With everything in it.
+    All,
 }
 
 impl<S> Tree<S> {
     pub fn new(sheet: Rc<Sheet>) -> Self {
         Self {
             nodes: Vec::new(),
-            keep: HashMap::new(),
+            keep: Map::default(),
             sheet,
             real: 0,
-            cache: HashMap::new(),
+            cache: Map::default(),
+            lines: Map::default(),
             next: 1,
             pass: 0,
             moving: false,
+            starts: f64::INFINITY,
             turning: false,
             shifting: false,
             turners: Vec::new(),
+            reshaped: false,
         }
     }
 
     pub fn index(&self, id: u64) -> Option<usize> {
+        if let Some(at) = self.keep.get(&id)
+            && at.seen == self.pass
+            && self.nodes.get(at.at as usize).is_some_and(|n| n.id == id)
+        {
+            return Some(at.at as usize);
+        }
         self.nodes.iter().position(|n| n.id == id)
     }
 
@@ -174,10 +226,14 @@ impl<S> Tree<S> {
         if self.cache.len() > 20_000 {
             self.cache.clear();
         }
+        if self.lines.len() > 20_000 {
+            self.lines.clear();
+        }
     }
 
     fn add(&mut self, el: El<S>, parent: u32, parent_id: u64, index: usize, down: u16) -> u32 {
-        let mut h = DefaultHasher::new();
+        let el = el.open_up();
+        let mut h = Quick::default();
         parent_id.hash(&mut h);
         el.tag.hash(&mut h);
         match &el.key {
@@ -191,7 +247,7 @@ impl<S> Tree<S> {
         }
         let at = self.nodes.len() as u32;
         let keep = self.keep.entry(id).or_insert_with(|| Keep { at_end: true, ..Keep::default() });
-        keep.seen = self.pass;
+        (keep.seen, keep.at) = (self.pass, at);
         let mut flags = down;
         if el.disabled {
             flags |= flag::DISABLED;
@@ -205,17 +261,16 @@ impl<S> Tree<S> {
                 Some(e) => e.sync(&f.value, f.secret),
                 None => keep.edit = Some(Edit::new(&f.value)),
             }
-            let text = keep.edit.as_ref().map(|e| {
-                let mut t = e.text.clone();
-                t.insert_str(e.range().end.min(t.len()), &e.pending);
-                t
-            });
+            let text = keep.edit.as_ref().map(Edit::shown);
             if text.as_deref().unwrap_or_default().is_empty() {
                 flags |= flag::HINT;
             }
             edit_text = text;
         }
         let inner = keep.inner;
+        let (tag_atom, (classes, bits)) = (atom(el.tag), classes(&el.class));
+        let above =
+            if parent == NONE { 0 } else { self.nodes[parent as usize].own | self.nodes[parent as usize].above };
         self.nodes.push(Node {
             id,
             parent,
@@ -224,9 +279,12 @@ impl<S> Tree<S> {
             kids: Vec::with_capacity(el.kids.len()),
             flow: Vec::new(),
             tag: el.tag,
-            tag_atom: atom(el.tag),
-            classes: el.class.split_whitespace().map(atom).collect(),
-            attrs: el.attrs.into_iter().map(|(k, v)| (k, atom(k), v)).collect(),
+            tag_atom,
+            classes,
+            own: bits | bit(tag_atom),
+            above,
+            line: 0,
+            attrs: el.attrs,
             css: el.css,
             size: el.size,
             anchor: el.anchor,
@@ -234,11 +292,14 @@ impl<S> Tree<S> {
             on: el.on,
             flags,
             stick: el.stick,
+            far: el.far,
             open: el.open,
             text: None,
-            style: Rc::default(),
+            style: GONE.with(Rc::clone),
             uid: 0,
+            shape: (0, false),
             rect: Rect::default(),
+            home: Rect::default(),
             inner,
             reach: (0.0, 0.0),
             paras: Vec::new(),
@@ -284,7 +345,10 @@ impl<S> Tree<S> {
             flow: Vec::new(),
             tag: "",
             tag_atom: 0,
-            classes: Vec::new(),
+            classes: Rc::default(),
+            own: 0,
+            above: 0,
+            line: 0,
             attrs: Vec::new(),
             css: Vec::new(),
             size: None,
@@ -293,11 +357,14 @@ impl<S> Tree<S> {
             on: Vec::new(),
             flags,
             stick: false,
+            far: false,
             open: false,
             text,
-            style: Rc::default(),
+            style: GONE.with(Rc::clone),
             uid: 0,
+            shape: (0, false),
             rect: Rect::default(),
+            home: Rect::default(),
             inner: (0.0, 0.0),
             reach: (0.0, 0.0),
             paras: Vec::new(),
@@ -311,7 +378,7 @@ impl<S> Tree<S> {
         n.text.is_none()
             && c.tag.is_none_or(|t| t == n.tag_atom)
             && c.classes.iter().all(|k| n.classes.contains(k))
-            && c.attrs.iter().all(|(k, v)| n.attrs.iter().any(|(_, a, x)| a == k && v.as_ref().is_none_or(|v| v == x)))
+            && c.attrs.iter().all(|(k, v)| n.attrs.iter().any(|(a, x)| a == k && v.as_ref().is_none_or(|v| v == x)))
             && c.pseudos.iter().all(|p| self.pseudo(i, p))
     }
 
@@ -425,29 +492,75 @@ impl<S> Tree<S> {
         }
     }
 
-    fn gather(&self, i: usize, pseudo: Option<PseudoEl>, starting: bool, view: (f32, f32), out: &mut Vec<(u32, u32)>) {
-        out.clear();
+    /// Works out an element's [`Node::line`].
+    fn line(&self, i: usize) -> u64 {
+        const SEEN: u16 = flag::HOVER
+            | flag::ACTIVE
+            | flag::FOCUS
+            | flag::RING
+            | flag::FOCUS_IN
+            | flag::RING_IN
+            | flag::DISABLED
+            | flag::HINT;
         let n = &self.nodes[i];
-        let lists = n
-            .classes
-            .iter()
-            .filter_map(|c| self.sheet.by_class.get(c))
-            .chain(self.sheet.by_tag.get(&n.tag_atom))
-            .chain(std::iter::once(&self.sheet.rest));
-        for list in lists {
-            for r in list {
-                let rule = &self.sheet.rules[*r as usize];
-                if rule.sel.pseudo_el != pseudo || !self.matches(i, &rule.sel) {
-                    continue;
-                }
-                let ok = match rule.cond.as_deref() {
-                    None => true,
-                    Some(Cond::Starting) => starting,
-                    Some(c) => self.holds(i, c, view),
-                };
-                if ok {
-                    out.push((rule.sel.weight, rule.order));
-                }
+        let mut h = Quick::default();
+        if n.parent != NONE {
+            self.nodes[n.parent as usize].line.hash(&mut h);
+        }
+        (n.tag_atom, n.flags & SEEN, &n.classes).hash(&mut h);
+        for (k, v) in n.attrs.iter().filter(|(k, _)| self.sheet.asks.iter().any(|a| a == k)) {
+            (k, v).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn gather(
+        &mut self,
+        i: usize,
+        pseudo: Option<PseudoEl>,
+        starting: bool,
+        view: (f32, f32),
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        out.clear();
+        let part = pseudo.map_or(0, |p| p as usize + 1);
+        let key = (self.nodes[i].line, part);
+        let known = self.lines.get(&key).cloned().unwrap_or_else(|| {
+            let n = &self.nodes[i];
+            let all = self.sheet.plain[part].of(&n.classes, n.tag_atom);
+            let all = all.filter(|m| m.own & !n.own == 0 && m.above & !n.above == 0).map(|m| m.rule);
+            let all: Rc<[u32]> = all.filter(|r| self.matches(i, &self.sheet.rules[*r as usize].sel)).collect();
+            self.lines.insert(key, all.clone());
+            all
+        });
+        for r in &*known {
+            let rule = &self.sheet.rules[*r as usize];
+            let ok = match rule.cond.as_deref() {
+                None => true,
+                Some(Cond::Starting) => starting,
+                Some(c) => self.holds(i, c, view),
+            };
+            if ok {
+                out.push((rule.sel.weight, rule.order));
+            }
+        }
+        let n = &self.nodes[i];
+        let list = &self.sheet.lists[part];
+        for m in list.of(&n.classes, n.tag_atom) {
+            if m.own & !n.own != 0 || m.above & !n.above != 0 {
+                continue;
+            }
+            let rule = &self.sheet.rules[m.rule as usize];
+            if !self.matches(i, &rule.sel) {
+                continue;
+            }
+            let ok = match rule.cond.as_deref() {
+                None => true,
+                Some(Cond::Starting) => starting,
+                Some(c) => self.holds(i, c, view),
+            };
+            if ok {
+                out.push((rule.sel.weight, rule.order));
             }
         }
         out.sort_unstable();
@@ -461,8 +574,8 @@ impl<S> Tree<S> {
         css: &[Rc<Vec<Decl>>],
         size: Option<(f32, f32)>,
         tag: &str,
-    ) -> (u64, Rc<Style>) {
-        let mut h = DefaultHasher::new();
+    ) -> Look {
+        let mut h = Quick::default();
         rules.hash(&mut h);
         tag.hash(&mut h);
         size.map(|(w, h)| (w.to_bits(), h.to_bits())).hash(&mut h);
@@ -525,41 +638,95 @@ impl<S> Tree<S> {
             }
         }
         self.next += 1;
-        let made = (self.next, Rc::new(s));
+        let shape = s.shape();
+        let made = (self.next, Rc::new(s), shape);
         self.cache.insert(key, made.clone());
         made
     }
 
-    /// Gives every element its style. Returns nothing, but notes whether something is moving.
-    pub fn style(&mut self, now: f64, view: (f32, f32)) {
-        self.nodes.truncate(self.real);
+    /// Gives every element its style. If only the pointer went elsewhere or time went by since the last time, `changed` is
+    /// what it went away from or came to, and only that and what moves is looked at. Notes whether something is moving,
+    /// and whether anything needs another place.
+    pub fn style(&mut self, now: f64, view: (f32, f32), changed: Option<&[usize]>) {
+        // What was put in before or after something stays at the end of the list when it goes, until there is too much.
+        let changed = changed.filter(|_| !self.sheet.far && self.nodes.len() < self.real * 3);
         (self.moving, self.turning) = (false, false);
+        if changed.is_none() || self.starts <= now {
+            self.starts = f64::INFINITY;
+        }
         self.shifting = false;
-        self.turners.clear();
+        let was = std::mem::take(&mut self.turners);
+        self.reshaped = changed.is_none();
+        let mut redo = vec![Redo::Nothing; self.real];
+        if let Some(changed) = changed {
+            if changed.is_empty() && was.is_empty() {
+                return;
+            }
+            for (i, ..) in &was {
+                let owner = if *i < self.real { *i } else { self.nodes[*i].parent as usize };
+                redo[owner] = Redo::Itself;
+            }
+            for i in changed.iter().filter(|i| **i < self.real) {
+                redo[*i] = Redo::All;
+            }
+        } else {
+            self.nodes.truncate(self.real);
+            redo[0..self.real].fill(Redo::All);
+        }
         let base: Rc<Style> = Rc::default();
+        let gone = GONE.with(Rc::clone);
         let mut rules = Vec::new();
         for i in 0..self.real {
             let parent = self.nodes[i].parent;
+            if parent != NONE && redo[parent as usize] == Redo::All {
+                redo[i] = Redo::All;
+            }
+            if redo[i] == Redo::Nothing {
+                continue;
+            }
+            let before = (self.nodes[i].uid, self.nodes[i].shape);
+            // Nothing asks how something looks that is inside what doesn't show. When it does show, it starts afresh.
+            if parent != NONE
+                && let up = &self.nodes[parent as usize]
+                && (up.has(flag::GONE) || up.style.display == Display::None)
+            {
+                let n = &mut self.nodes[i];
+                n.flags |= flag::GONE;
+                (n.uid, n.style, n.shape) = (0, gone.clone(), (0, false));
+                n.flow.clear();
+                if n.text.is_none()
+                    && let Some(k) = self.keep.get_mut(&n.id)
+                    && k.target.is_some()
+                {
+                    (k.target, k.shown, k.animation) = (None, None, None);
+                    k.runs.clear();
+                }
+                self.reshaped |= before.1 != (0, false);
+                continue;
+            }
+            self.nodes[i].flags &= !flag::GONE;
             let up = if parent == NONE {
                 (0, base.clone())
             } else {
                 (self.nodes[parent as usize].uid, self.nodes[parent as usize].style.clone())
             };
             if self.nodes[i].text.is_some() {
-                let (uid, style) = self.compute((up.0, &up.1), &[], &[], None, "");
-                self.nodes[i].uid = uid;
-                self.nodes[i].style = style;
+                let look = self.compute((up.0, &up.1), &[], &[], None, "");
+                let n = &mut self.nodes[i];
+                (n.uid, n.style, n.shape) = look;
+                self.reshaped |= n.shape != before.1;
                 continue;
             }
+            self.nodes[i].line = self.line(i);
             let css = self.nodes[i].css.clone();
             let (size, tag, id) = (self.nodes[i].size, self.nodes[i].tag, self.nodes[i].id);
             self.gather(i, None, false, view, &mut rules);
-            let (uid, target) = self.compute((up.0, &up.1), &rules, &css, size, tag);
+            let (uid, target, shape) = self.compute((up.0, &up.1), &rules, &css, size, tag);
             let fresh = self.keep.get(&id).is_none_or(|k| k.target.is_none());
             let mut start = None;
             if fresh && !target.transitions.is_empty() {
                 self.gather(i, None, true, view, &mut rules);
-                let (_, s) = self.compute((up.0, &up.1), &rules, &css, size, tag);
+                let (_, s, _) = self.compute((up.0, &up.1), &rules, &css, size, tag);
                 start = Some(s).filter(|s| !Rc::ptr_eq(s, &target));
             }
             let shown = self.moved(id, &target, start, now, (up.0, &up.1));
@@ -573,9 +740,15 @@ impl<S> Tree<S> {
                 }
                 _ => uid,
             };
+            self.nodes[i].shape = shown.as_ref().map_or(shape, |s| s.shape());
             self.nodes[i].style = shown.unwrap_or(target);
-            let mut flow = std::mem::take(&mut self.nodes[i].flow);
-            flow.clear();
+            // What is passed on may be something else now.
+            if self.nodes[i].uid != before.0 {
+                redo[i] = Redo::All;
+            }
+            self.reshaped |= self.nodes[i].shape != before.1;
+            let old = std::mem::take(&mut self.nodes[i].flow);
+            let mut flow = Vec::with_capacity(self.nodes[i].kids.len());
             for which in [PseudoEl::Before, PseudoEl::After] {
                 if which == PseudoEl::After {
                     flow.extend_from_slice(&self.nodes[i].kids);
@@ -585,25 +758,45 @@ impl<S> Tree<S> {
                     continue;
                 }
                 let me = (self.nodes[i].uid, self.nodes[i].style.clone());
-                let (uid, target) = self.compute((me.0, &me.1), &rules, &[], None, "span");
+                let (uid, target, shape) = self.compute((me.0, &me.1), &rules, &[], None, "span");
                 let Some(content) = target.content.clone() else { continue };
                 let pid = id ^ if which == PseudoEl::Before { 0x5555_0000 } else { 0xAAAA_0000 };
                 let pass = self.pass;
                 self.keep.entry(pid).or_default().seen = pass;
                 let shown = self.moved(pid, &target, None, now, (me.0, &me.1));
-                let at = self.nodes.len() as u32;
+                let shape = shown.as_ref().map_or(shape, |s| s.shape());
+                // One that is there already stays, unless it says something else now.
+                let same = |k: &&u32| {
+                    let n = &self.nodes[**k as usize];
+                    let says = n.flow.first().and_then(|t| self.nodes[*t as usize].text.as_deref());
+                    n.id == pid && says.unwrap_or_default() == &*content
+                };
+                let there = if changed.is_some() { old.iter().find(same).copied() } else { None };
+                let at = there.unwrap_or(self.nodes.len() as u32);
                 if shown.is_some() {
                     self.turners.push((at as usize, me.0, me.1.clone()));
                 }
+                if there.is_some() {
+                    self.reshaped |= self.nodes[at as usize].shape != shape;
+                    let n = &mut self.nodes[at as usize];
+                    (n.uid, n.shape, n.style) = (uid, shape, shown.unwrap_or(target));
+                    if let Some(t) = n.flow.first().copied() {
+                        let (uid, style) = (n.uid, n.style.clone());
+                        let look = self.compute((uid, &style), &[], &[], None, "");
+                        let t = &mut self.nodes[t as usize];
+                        (t.uid, t.style, t.shape) = look;
+                    }
+                    flow.push(at);
+                    continue;
+                }
                 let mut n = Self::plain(pid, i as u32, None, 0);
                 n.uid = uid;
+                n.shape = shape;
                 n.style = shown.unwrap_or(target);
                 n.tag = "span";
                 if !content.is_empty() {
                     let mut t = Self::plain(pid ^ 2, at, Some(content), 0);
-                    let (uid, style) = self.compute((n.uid, &n.style.clone()), &[], &[], None, "");
-                    t.uid = uid;
-                    t.style = style;
+                    (t.uid, t.style, t.shape) = self.compute((n.uid, &n.style.clone()), &[], &[], None, "");
                     n.flow.push(at + 1);
                     self.nodes.push(n);
                     self.nodes.push(t);
@@ -612,6 +805,7 @@ impl<S> Tree<S> {
                 }
                 flow.push(at);
             }
+            self.reshaped |= flow != old;
             self.nodes[i].flow = flow;
         }
     }
@@ -679,7 +873,11 @@ impl<S> Tree<S> {
         for r in &keep.runs {
             let t = ((ms(r.start) - r.time.delay) / r.time.ms).clamp(0.0, 1.0);
             s.between(&r.from, &r.to, r.prop, r.time.ease.at(t));
-            self.moving = true;
+            if ms(r.start) < r.time.delay {
+                self.starts = self.starts.min(r.start + f64::from(r.time.delay) / 1000.0);
+            } else {
+                self.moving = true;
+            }
         }
         if let Some((a, began)) = keep.animation.clone()
             && let Some(frames) = self.sheet.frames.get(&*a.name).cloned()
@@ -688,8 +886,13 @@ impl<S> Tree<S> {
             let turn = (gone / a.time.ms.max(1.0)).max(0.0);
             let over = !a.forever && turn >= 1.0;
             let waiting = gone < 0.0;
+            if waiting {
+                self.starts = self.starts.min(began + f64::from(a.time.delay) / 1000.0);
+            }
             if !over && !(waiting && !a.fill) {
-                if a.forever {
+                if waiting {
+                    // Nothing changes until then.
+                } else if a.forever {
                     self.turning = true;
                 } else {
                     self.moving = true;

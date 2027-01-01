@@ -3,7 +3,7 @@
 
 //! Text the way people type it into a search: small letters, and without their accents.
 
-use unicode_normalization::char::decompose_canonical;
+use unicode_normalization::char::decompose_compatible;
 
 /// "Köln, STRASSE" becomes "koln, strasse", and so does "Köln, Straße".
 pub fn plain(text: &str) -> String {
@@ -17,13 +17,22 @@ pub fn letters(text: &str) -> impl Iterator<Item = (usize, char)> {
 
 fn one(c: char) -> Vec<char> {
     if c.is_ascii() {
-        return vec![c.to_ascii_lowercase()];
+        // Marks for bold, italic and code can stand in the middle of a word.
+        return if matches!(c, '*' | '~' | '`') { vec![] } else { vec![c.to_ascii_lowercase()] };
     }
     let mut out = vec![];
     for c in c.to_lowercase() {
-        decompose_canonical(c, |c| match c {
+        // Letters that only look different, such as full-width ones, are the same.
+        decompose_compatible(c, |c| match c {
             // Accents. Marks of other scripts change what a word says, so they stay.
             '\u{300}'..='\u{36f}' => {}
+            // Vowels in Hebrew and Arabic, and the line that makes a word longer. Most people leave them out.
+            '\u{591}'..='\u{5bd}' | '\u{5bf}' | '\u{5c1}'..='\u{5c2}' | '\u{5c4}'..='\u{5c5}' | '\u{5c7}' => {}
+            '\u{610}'..='\u{61a}' | '\u{640}' | '\u{64b}'..='\u{652}' | '\u{670}' => {}
+            // What nobody sees.
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{fe00}'..='\u{fe0f}' => {}
+            '‘' | '’' | '‚' | 'ʼ' => out.push('\''),
+            '“' | '”' | '„' => out.push('"'),
             'ß' => out.extend(['s', 's']),
             'æ' => out.extend(['a', 'e']),
             'œ' => out.extend(['o', 'e']),
@@ -48,6 +57,19 @@ mod tests {
         assert_eq!(plain("İstanbul, Łódź, Ærø, Đà Nẵng"), "istanbul, lodz, aero, da nang");
         assert_eq!(plain("ガ"), plain("カ\u{3099}"));
         assert_ne!(plain("ガ"), plain("カ"));
+        for (a, b) in [
+            ("don’t", "don't"),
+            ("„so“", "\"so\""),
+            ("ＡＢＣ１", "abc1"),
+            ("ﬁnd", "find"),
+            ("مُحَمَّد", "محمد"),
+            ("שָׁלוֹם", "שלום"),
+            ("co\u{ad}op", "coop"),
+            ("a\u{200b}b", "ab"),
+            ("hello **wor**ld", "hello world"),
+        ] {
+            assert_eq!(plain(a), b);
+        }
         assert_eq!(letters("aß").collect::<Vec<_>>(), [(0, 'a'), (1, 's'), (1, 's')]);
     }
 }

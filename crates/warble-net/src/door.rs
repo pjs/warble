@@ -13,7 +13,6 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{
     BindOpts, Builder, ConnectError, ConnectingError, Connection, ConnectionError, QuicTransportConfig, RecvStream,
@@ -53,6 +52,9 @@ const SLACK: Duration = Duration::from_secs(10);
 
 /// What a connection closes with when one side doesn't understand the other.
 pub(crate) const STRANGE: u32 = 3;
+
+/// What it closes with when everything was said. This has to stay the same in all versions.
+const DONE: &[u8] = b"done";
 
 /// What leads to a door.
 #[derive(Clone, Copy)]
@@ -95,6 +97,19 @@ impl Drop for Own {
 }
 
 impl Talk {
+    pub(crate) fn connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
+    /// Begins to speak to someone who was called.
+    pub(crate) async fn begin(conn: Connection, door: [u8; 32]) -> Result<Self> {
+        if !is_quantum_safe(&conn) {
+            return Err(Error::Stranger);
+        }
+        let (send, recv) = conn.open_bi().await.map_err(failed)?;
+        Ok(Self { door, side: Side::Caller, exporter: exporter(&conn)?, conn, send, recv, said: 0, _own: None })
+    }
+
     /// Lets someone speak who has come to a door.
     pub(crate) async fn answer(conn: Connection, door: [u8; 32]) -> Result<Self> {
         if !is_quantum_safe(&conn) {
@@ -105,11 +120,11 @@ impl Talk {
     }
 
     pub async fn say(&mut self, b: &[u8]) -> Result<()> {
-        self.said += b.len();
         #[cfg(feature = "pretend")]
-        if crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
+        if self.said > 0 && crate::pretend::is_strange() && matches!(self.side, Side::Caller) {
             return write_frame(&mut self.send, &[&[0xff][..], b].concat()).await;
         }
+        self.said += b.len();
         write_frame(&mut self.send, b).await
     }
 
@@ -137,7 +152,17 @@ impl Talk {
     pub async fn end(mut self) {
         let _ = self.send.finish();
         let _ = timeout(SLACK + Duration::from_secs((self.said / SLOWEST) as u64), self.send.stopped()).await;
-        self.conn.close(0u32.into(), b"done");
+        self.conn.close(0u32.into(), DONE);
+    }
+
+    /// Ends it like [`Talk::end`], once the other side has ended it, too. They only do that after hearing everything that was
+    /// said, so this gives whether they did.
+    pub async fn is_heard(mut self) -> bool {
+        let _ = self.send.finish();
+        let long = SLACK + Duration::from_secs((self.said / SLOWEST) as u64);
+        let end = timeout(long, self.conn.closed()).await;
+        // One that only goes away gives no reason.
+        matches!(end, Ok(ConnectionError::ApplicationClosed(c)) if c.error_code == 0u32.into() && c.reason == DONE)
     }
 
     /// Completes once the other side is gone.
@@ -153,7 +178,8 @@ pub(crate) struct Ways {
     pub pins: Pins,
     /// None if nothing is looked for outside.
     pub dht: Option<names::Way>,
-    pub dns: bool,
+    /// Whether the public relays are among them.
+    pub public: bool,
 }
 
 /// Doors that aren't shown outside are found only from this very program, which is all that tests need.
@@ -187,8 +213,7 @@ pub(crate) fn bind(b: Builder, port: u16) -> Result<Builder> {
     b.bind_addr_with_opts(six, BindOpts::default().set_is_required(false)).map_err(failed)
 }
 
-/// The endpoint, and what lets it into the DHT with the names it uses there. n0's directory names it only if it is
-/// `shown`, which nobody who knocks needs.
+/// The endpoint, and what lets it into the DHT with the names it uses there. Only a door is `shown`, and stays for long.
 async fn endpoint(
     key: [u8; 32],
     w: &Ways,
@@ -208,11 +233,9 @@ async fn endpoint(
         .transport_config(transport())
         .ca_tls_config(w.pins.trust())
         .relay_mode(RelayMode::Custom(map));
-    if w.dns {
-        b = b.address_lookup(DnsAddressLookup::n0_dns());
-        if shown {
-            b = b.address_lookup(PkarrPublisher::n0_dns().addr_filter(w.pins.nobodys()));
-        }
+    #[cfg(feature = "pretend")]
+    if let Some(at) = crate::pretend::name_server() {
+        b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(at));
     }
     let quiet =
         (shown && !direct).then(|| Quiet::new(w.relays.iter().filter_map(|r| r.url.host_str().map(str::to_owned))));
@@ -247,9 +270,11 @@ pub struct Door {
     _near: Option<lan::Shown>,
 }
 
-/// Where the DHT sees a port that is still free, for a device that says where it is.
+/// Where the DHT sees a port that is still free, for a device that says where it is. Nothing is asked if the router keeps
+/// the port, because then it is known anyway.
 async fn ask(w: &Ways, direct: bool) -> Option<(u16, SocketAddrV4)> {
-    meet::ask(&w.dht.as_ref().filter(|_| direct)?.now()?).await
+    let dht = w.dht.as_ref().filter(|_| direct)?.now()?;
+    if meet::keeps_port(&dht).await { None } else { meet::ask(&dht).await }
 }
 
 /// Lets someone speak who came to a door, or who answered when it called.
@@ -274,12 +299,12 @@ impl Door {
     ) -> Result<Self> {
         let names = Names::door(secret, word, direct);
         // A record in the DHT goes out from the IP address of this device, and whoever has the link can work out which
-        // nodes will hold it. So a door that shows none is found through n0's directory instead, which holds only relays
-        // that are nobody's.
+        // nodes will hold it. So a door that shows none leaves none there. It is at one of the public relays, and whoever
+        // knocks tries all of them.
         let mut w = w.clone();
-        let hides = !direct && w.dns;
+        let hides = !direct && w.public;
         if hides {
-            w.relays.retain(|r| w.pins.is_nobodys(&r.url));
+            w.relays.retain(|r| crate::relay::is_public(&r.url) || w.pins.is_nobodys(&r.url));
         }
         let asked = ask(&w, direct).await;
         let (endpoint, dht) = endpoint(secret, &w, direct, true, names.clone(), asked.map(|a| a.0)).await?;
@@ -303,7 +328,8 @@ impl Door {
             near(|n| n.insert(key, crate::Here::of(&endpoint.addr())));
         }
         if w.dht.is_some() && !hides {
-            tasks.push(tokio::spawn(names.publish(move || vec![key])));
+            let soon = soon.clone();
+            tasks.push(tokio::spawn(names.publish(move || vec![key], move || soon.is_new())));
         }
         let near = if direct && w.dht.is_some() { lan::show(&key, port) } else { None };
         let ep = endpoint.clone();
@@ -323,7 +349,12 @@ impl Door {
 
     /// Someone has just been given the link, so they may come at any moment.
     pub fn expect(&self) {
-        self.soon.expect();
+        self.soon.expect(Duration::ZERO);
+    }
+
+    /// The same for a link that was made this long ago. The program may have been started again since.
+    pub fn expect_since(&self, ago: Duration) {
+        self.soon.expect(ago);
     }
 
     /// Where it can be found right now.
@@ -346,12 +377,7 @@ impl Door {
 /// Knocks at a door that has no address but its key, before anyone is signed in on this device.
 pub async fn knock_early(door: &Lead, outside: bool, wait: Duration) -> Result<Talk> {
     let relays = if outside { crate::relay::public().into_values().collect() } else { vec![] };
-    let w = Ways {
-        relays,
-        pins: Pins::default(),
-        dht: outside.then(names::Way::default),
-        dns: outside && !crate::only_dht(),
-    };
+    let w = Ways { relays, pins: Pins::default(), dht: outside.then(names::Way::default), public: outside };
     knock(door, &crate::Here::default(), &w, true, false, wait).await
 }
 
@@ -360,7 +386,7 @@ pub(crate) enum To {
     /// Through this relay and nothing else, so that they don't learn an IP address.
     Relay(RelayUrl),
     /// Wherever they were, and wherever they can be found, also with an old address key of this device.
-    Anywhere { at: crate::Here, names: Names, dns: bool },
+    Anywhere { at: crate::Here, names: Names },
 }
 
 /// Calls a device under another key than this one's own, and lets `f` go on with the connection until it ends.
@@ -375,18 +401,19 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
     let mut b = Endpoint::builder(presets::Empty)
         .crypto_provider(crate::provider())
         .secret_key(SecretKey::from_bytes(&key))
-        .transport_config(crate::net::transport())
+        .transport_config(crate::net::transport(Default::default()))
         .ca_tls_config(pins.trust());
+    #[cfg(feature = "pretend")]
+    if let Some(at) = crate::pretend::name_server() {
+        b = b.dns_resolver(iroh::dns::DnsResolver::with_nameserver(at));
+    }
     let at = match to {
         To::Relay(r) => {
             b = b.clear_ip_transports().relay_mode(RelayMode::Custom(RelayMap::from_iter([r.clone()])));
             vec![TransportAddr::Relay(r)]
         }
-        To::Anywhere { at, names, dns } => {
+        To::Anywhere { at, names } => {
             b = b.relay_mode(RelayMode::Custom(RelayMap::empty())).address_lookup(names);
-            if dns {
-                b = b.address_lookup(DnsAddressLookup::n0_dns());
-            }
             at.transports(true)
         }
     };
@@ -405,6 +432,35 @@ pub(crate) async fn call<F: Future<Output = Result<()>>>(
     };
     close(&ep).await;
     r
+}
+
+/// Calls a door while `known` tries it where it is known to be. It can take a while until it is known at which relay a door
+/// is, above all when that was opened only just now. But there are few relays that everyone uses, and it is at one of them.
+pub(crate) async fn or_anywhere(
+    ep: &Endpoint,
+    id: PublicKey,
+    w: &Ways,
+    known: impl Future<Output = Result<Connection>>,
+) -> Result<Connection> {
+    let anywhere = async {
+        let all: Vec<_> = w.relays.iter().map(|r| TransportAddr::Relay(r.url.clone())).collect();
+        if all.is_empty() {
+            return Err(Error::Closed);
+        }
+        tokio::time::sleep(ANYWHERE).await;
+        ep.connect(EndpointAddr::from_parts(id, all), DOOR).await.map_err(why)
+    };
+    tokio::pin!(known, anywhere);
+    tokio::select! {
+        r = &mut known => match r {
+            Err(e) if !matches!(e, Error::Version) => anywhere.await.map_err(|_| e),
+            r => r,
+        },
+        r = &mut anywhere => match r {
+            Err(e) if !matches!(e, Error::Version) => known.await,
+            r => r,
+        },
+    }
 }
 
 /// Knocks at a door, with a key that is used only this once. Every way is tried at the same time, and the first one that
@@ -432,7 +488,7 @@ pub(crate) async fn knock(
         if let Some(d) = dht {
             let _ = timeout(DHT, d).await;
         }
-        let come = async {
+        let looked_up = async {
             loop {
                 match ep.connect(addr.clone(), DOOR).await {
                     // The door may still call.
@@ -444,9 +500,9 @@ pub(crate) async fn knock(
             }
         };
         tokio::select! {
-            r = come => r,
+            r = or_anywhere(&ep, id, w, looked_up) => r,
             c = meet::called_by(&ep, id), if meets => Ok(c),
-            () = meet::leave_notes(&names, &key, lead, &ep, asked.map(|a| a.1)), if meets => Err(Error::Closed),
+            () = meet::leave_notes(&names, &key, lead, &ep, asked.map(|a| a.1), &at.direct), if meets => Err(Error::Closed),
         }
     };
     begin(door, &ep, w, direct, far, wait).await
@@ -475,6 +531,9 @@ fn why(e: ConnectError) -> Error {
 
 /// How long to wait before a door is tried once more.
 const ONCE_MORE: Duration = Duration::from_secs(1);
+
+/// How long looking up a door may take before every relay is asked for it.
+const ANYWHERE: Duration = Duration::from_millis(500);
 
 /// Where a door is, as the link has it. Without the outside, this program may know better.
 fn known(door: &[u8; 32], at: &crate::Here, w: &Ways) -> crate::Here {
@@ -555,12 +614,7 @@ async fn begin(
                 Err(e) => timeout(NEARBY, near).await.map_err(|_| e)??,
             },
         };
-        if !is_quantum_safe(&conn) {
-            return Err(Error::Stranger);
-        }
-        let (send, recv) = conn.open_bi().await.map_err(failed)?;
-        let exporter = exporter(&conn)?;
-        Ok(Talk { door, side: Side::Caller, exporter, conn, send, recv, said: 0, _own: None })
+        Talk::begin(conn, door).await
     });
     match r.await {
         Ok(Ok(t)) => Ok(Talk { _own: Some(own), ..t }),
@@ -580,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_door_has_one_port() {
-        let w = Ways { relays: vec![], pins: Pins::default(), dht: None, dns: false };
+        let w = Ways { relays: vec![], pins: Pins::default(), dht: None, public: false };
         for _ in 0..10 {
             let names = Names::door(random(), random(), false);
             let (ep, _) = endpoint(random(), &w, true, false, names, None).await.unwrap();
@@ -601,7 +655,7 @@ mod tests {
             relays: vec![Arc::new(RelayConfig::new(url.clone(), None))],
             pins: Pins::default(),
             dht: None,
-            dns: false,
+            public: false,
         };
         w.pins.add(&spec);
         let (visitor, door): ([u8; 32], [u8; 32]) = (random(), random());

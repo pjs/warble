@@ -23,7 +23,7 @@ use crate::api::{Attach, Pick};
 use crate::files::{FileId, plain_name};
 use crate::node::{Dirty, Node};
 use crate::people::clean;
-use crate::wire::{Signal, Want};
+use crate::wire::{Aside, Want};
 use crate::{Fail, Res};
 
 pub mod cli;
@@ -101,7 +101,7 @@ fn text(e: Fail) -> String {
     match e {
         Fail::Locked => "Warble is locked".into(),
         Fail::Version => "They use another version of Warble".into(),
-        e @ (Fail::Old | Fail::Key | Fail::Broken | Fail::Unread(..) | Fail::Gone(_)) => e.to_string(),
+        e @ (Fail::Old | Fail::Newer | Fail::Key | Fail::Broken | Fail::Unread(..) | Fail::Gone(_)) => e.to_string(),
         Fail::Said(s) => s,
     }
 }
@@ -120,7 +120,7 @@ fn file(f: &FileRef) -> m::File {
         FileKind::Picture { .. } => "picture",
         FileKind::Clip { .. } => "video",
         FileKind::Sound { .. } => "sound",
-        FileKind::Other => "other",
+        FileKind::Other | FileKind::Later { .. } => "other",
     };
     m::File { id: HEXLOWER.encode(&f.id), name: plain_name(&f.name), size: f.size as i64, kind: kind.into() }
 }
@@ -513,7 +513,7 @@ impl Node {
             Action::Suggest(a) => {
                 let Some((to, room, [command, param, text])) = self.talks.typing.remove(&a.id) else { return Ok(()) };
                 let options = a.options.iter().take(20).map(|o| clean(o, 80)).collect();
-                self.signal(&room, &Signal::Suggest { to, command, param, text, options }, true);
+                self.aside(&room, &to, Aside::Suggest { command, param, text, options });
             }
             Action::JoinVoice(a) => {
                 let chat = hash(&a.room)?;
@@ -615,12 +615,12 @@ impl Node {
             text = format!("{}…", text.chars().take(600).collect::<String>());
         }
         if files.is_empty() {
-            let h = self.send_message(&room, text, re, vec![])?;
+            let h = self.send_message(&room, text, re, vec![], None)?;
             self.done(n, |d| d.id = Some(h.hex()));
             return Ok(());
         }
         self.try_files(files, move |me, list| {
-            let r = list.and_then(|l| me.send_message(&room, text, re, l));
+            let r = list.and_then(|l| me.send_message(&room, text, re, l, None));
             me.done(n, |d| match r {
                 Ok(h) => d.id = Some(h.hex()),
                 Err(e) => d.error = Some(self::text(e)),
@@ -782,7 +782,7 @@ impl Node {
         let with = p.with(&self.me.id);
         Some(m::Room {
             id: self.chat_of(id).hex(),
-            name: with.map_or_else(|| list.settings.name.clone(), |w| person(&w).name),
+            name: with.map_or_else(|| crate::people::room_name(list), |w| person(&w).name),
             direct: with.is_some(),
             people: list.members.keys().map(person).collect(),
             voice: voice.collect(),
@@ -976,7 +976,8 @@ impl Node {
     }
 
     /// Someone types in a field that the bot has suggestions for.
-    pub fn on_typing(&mut self, room: &Hash, who: &Hash, bot: &Hash, command: String, param: String, text: String) {
+    pub fn on_typing(&mut self, room: &Hash, from: &Hash, bot: &Hash, command: String, param: String, text: String) {
+        let Some(who) = self.known.get(from).map(|k| k.person) else { return };
         if *bot != self.me.id || !self.bots.program.as_ref().is_some_and(Program::is_ready) {
             return;
         }
@@ -984,12 +985,12 @@ impl Node {
         t.typed += 1;
         let id = t.typed;
         // Only what someone types last matters.
-        t.typing.retain(|_, (w, ..)| w != who);
-        t.typing.insert(id, (*who, *room, [command.clone(), param.clone(), text.clone()]));
+        t.typing.retain(|_, (d, ..)| d != from);
+        t.typing.insert(id, (*from, *room, [command.clone(), param.clone(), text.clone()]));
         let e = m::TypingEvent {
             id,
             room: self.chat_of(room).hex(),
-            by: self.program_person(room, who),
+            by: self.program_person(room, &who),
             command,
             param,
             text: text.chars().take(200).collect(),

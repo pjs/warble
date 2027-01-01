@@ -50,6 +50,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sending"
+path = "targets/sending.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "voice"
 path = "targets/voice.rs"
 test = false

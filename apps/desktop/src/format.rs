@@ -7,32 +7,10 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+pub use warble_core::marks::{Block, EVERYONE, Piece, blocks, first_link, named, pieces};
+
 use crate::model::{Att, Msg};
 use crate::t;
-
-/// A stretch of a line.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Piece {
-    Plain,
-    Code,
-    Bold,
-    Strike,
-    Italic,
-    Link,
-    Name,
-    Emoji,
-}
-
-impl Piece {
-    /// How many letters on each side are marks and not text.
-    pub fn marks(self) -> usize {
-        match self {
-            Self::Bold | Self::Strike => 2,
-            Self::Code | Self::Italic | Self::Emoji => 1,
-            _ => 0,
-        }
-    }
-}
 
 /// What the buttons above the message box put around a text.
 pub const BOLD: (&str, &str) = ("**", "**");
@@ -49,7 +27,18 @@ pub fn is_empty(text: &str) -> bool {
         || [BOLD, ITALIC, STRIKE, QUOTE, CODE].iter().any(|(a, b)| t == format!("{a}{b}").trim())
         || blocks(t).iter().all(|b| match b {
             Block::Lines(l) | Block::Quote(l) | Block::Code(l) => warble_core::is_blank(l),
+            Block::QuotedCode(l) => l.iter().all(|l| warble_core::is_blank(l)),
         })
+}
+
+/// A part of a text with the whole of the words at its ends. A star in the middle of a word is only a star.
+pub fn whole_words(text: &str, r: Range<usize>) -> Range<usize> {
+    let word = |c: &char| warble_core::marks::in_word(*c);
+    let (head, part, tail) = (&text[..r.start], &text[r.clone()], &text[r.end..]);
+    let before =
+        if part.starts_with(|c| word(&c)) { head.chars().rev().take_while(word).collect() } else { String::new() };
+    let after = if part.ends_with(|c| word(&c)) { tail.chars().take_while(word).collect() } else { String::new() };
+    r.start - before.len()..r.end + after.len()
 }
 
 /// Puts marks around a part of a text, or takes them away if they are there. Without a second one, the first marks a whole
@@ -91,93 +80,6 @@ pub fn mark(text: &str, r: Range<usize>, a: &str, b: &str) -> (String, Range<usi
     (format!("{head}{part}{tail}"), head.len()..head.len() + part.len())
 }
 
-/// The length of a stretch between two marks, marks included.
-fn between(s: &str, mark: &str) -> Option<usize> {
-    let rest = s.strip_prefix(mark)?;
-    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let mut end = line.find(mark).filter(|e| *e > 0)?;
-    let letter = &mark[..1];
-    if mark.len() == 2 {
-        // Of three marks in a row, the first belongs to something inside, as in `***both***`.
-        let run = line[end..].bytes().take_while(|b| *b == letter.as_bytes()[0]).count();
-        end += usize::from(run == 3);
-    }
-    // A sum such as `2 * 3 * 4` has no marks in it.
-    let loose = mark != "`" && (line.starts_with(char::is_whitespace) || line[..end].ends_with(char::is_whitespace));
-    (!loose).then_some(end + 2 * mark.len())
-}
-
-fn link(s: &str) -> Option<usize> {
-    let head = ["https://", "http://", "warble://"].into_iter().find(|h| s.starts_with(h))?;
-    let mut end =
-        s.find(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"')).unwrap_or(s.len());
-    // What ends a sentence isn't part of the link.
-    while let Some(c) = s[..end].chars().next_back() {
-        let open = c == ')' && s[..end].matches('(').count() >= s[..end].matches(')').count();
-        if !matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '\'' | '”' | '’' | '*' | '~' | '`') || open {
-            break;
-        }
-        end -= c.len_utf8();
-    }
-    (end > head.len()).then_some(end)
-}
-
-/// The first link in a text.
-pub fn first_link(text: &str) -> Option<&str> {
-    let at = ["https://", "http://", "warble://"].iter().filter_map(|h| text.find(h)).min()?;
-    link(&text[at..]).map(|n| &text[at..at + n])
-}
-
-fn emoji(s: &str) -> Option<usize> {
-    let rest = s.strip_prefix(':')?;
-    let n = rest.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))?;
-    (n > 0 && rest[n..].starts_with(':')).then_some(n + 2)
-}
-
-/// Splits text into plain and marked stretches. `names` are the ones that can be mentioned.
-pub fn pieces(text: &str, names: &[String]) -> Vec<(Range<usize>, Piece)> {
-    let mut out = Vec::new();
-    let (mut at, mut plain) = (0, 0);
-    while at < text.len() {
-        let s = &text[at..];
-        let c = s.as_bytes()[0];
-        let start = at == 0 || !text[..at].chars().next_back().is_some_and(char::is_alphanumeric);
-        let found = match c {
-            b'`' => between(s, "`").map(|n| (n, Piece::Code)),
-            b'*' => between(s, "**")
-                .map(|n| (n, Piece::Bold))
-                .or_else(|| if s.starts_with("**") { None } else { between(s, "*").map(|n| (n, Piece::Italic)) }),
-            b'~' => between(s, "~~").map(|n| (n, Piece::Strike)),
-            b'h' | b'w' if start => link(s).map(|n| (n, Piece::Link)),
-            b'@' if start => names
-                .iter()
-                .filter(|n| {
-                    let rest = s[1..].strip_prefix(n.as_str());
-                    !n.is_empty() && rest.is_some_and(|r| !r.starts_with(char::is_alphanumeric))
-                })
-                .map(String::len)
-                .max()
-                .map(|n| (n + 1, Piece::Name)),
-            b':' => emoji(s).map(|n| (n, Piece::Emoji)),
-            _ => None,
-        };
-        if let Some((n, piece)) = found {
-            if plain < at {
-                out.push((plain..at, Piece::Plain));
-            }
-            out.push((at..at + n, piece));
-            at += n;
-            plain = at;
-        } else {
-            at += s.chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    if plain < text.len() {
-        out.push((plain..text.len(), Piece::Plain));
-    }
-    out
-}
-
 /// Where the words are that a dictionary may know. Links, code, names, commands and abbreviations are left out.
 pub fn words(text: &str, names: &[String]) -> Vec<Range<usize>> {
     // The name of a command, and what follows a mark for code that isn't closed yet, is no prose either.
@@ -212,62 +114,6 @@ fn is_prose(text: &str, at: usize, word: &str, names: &[String]) -> bool {
         && !word.chars().skip(1).any(char::is_uppercase)
         && !text[..at].ends_with(['@', '#', '/', '\\', '_', ':'])
         && !names.iter().any(|n| n == &small || n == base)
-}
-
-/// A message cut into its lines and code blocks.
-#[derive(Debug, Eq, PartialEq)]
-pub enum Block<'a> {
-    Lines(&'a str),
-    Quote(&'a str),
-    Code(&'a str),
-}
-
-pub fn blocks(text: &str) -> Vec<Block<'_>> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(a) = rest.find("```") {
-        let Some(b) = rest[a + 3..].find("```") else { break };
-        lines(&rest[..a], &mut out);
-        let code = &rest[a + 3..a + 3 + b];
-        // The language of the code may stand on the first line, before any of the code.
-        let code = match code.split_once('\n') {
-            Some((first, more)) if !more.is_empty() && first.chars().all(is_language) => more,
-            _ => code,
-        };
-        out.push(Block::Code(code.strip_suffix('\n').unwrap_or(code)));
-        rest = &rest[a + b + 6..];
-    }
-    lines(rest, &mut out);
-    out
-}
-
-fn is_language(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '.' | '_')
-}
-
-fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
-    let text = text.strip_prefix('\n').unwrap_or(text);
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    if text.is_empty() {
-        return;
-    }
-    // Lines that aren't quotes stay together, so a long message is one paragraph for the layout.
-    let mut from = 0;
-    let mut at = 0;
-    for line in text.split_inclusive('\n') {
-        if let Some(q) = line.strip_prefix("> ") {
-            if from < at {
-                let l = &text[from..at];
-                out.push(Block::Lines(l.strip_suffix('\n').unwrap_or(l)));
-            }
-            out.push(Block::Quote(q.strip_suffix('\n').unwrap_or(q)));
-            from = at + line.len();
-        }
-        at += line.len();
-    }
-    if from < text.len() {
-        out.push(Block::Lines(&text[from..]));
-    }
 }
 
 /// With more lines than this, only the first of a message show at first, and how many those are.
@@ -353,17 +199,30 @@ fn flat(text: &str, code: bool) -> String {
             out.push(' ');
         }
         match b {
-            Block::Code(c) if code => out.push_str(&c.split_whitespace().collect::<Vec<_>>().join(" ")),
-            Block::Code(_) => out.push_str("code"),
-            Block::Lines(l) | Block::Quote(l) => {
-                for (r, p) in pieces(l, &[]) {
-                    let m = if p == Piece::Emoji { 0 } else { p.marks() };
-                    out.push_str(&l[r.start + m..r.end - m].replace('\n', " "));
-                }
-            }
+            Block::Code(c) if code => out.push_str(&words_of(c)),
+            Block::QuotedCode(l) if code => out.push_str(&words_of(&l.join(" "))),
+            Block::Code(_) | Block::QuotedCode(_) => out.push_str("code"),
+            Block::Lines(l) | Block::Quote(l) => unmark(l, &mut out),
         }
     }
     out
+}
+
+fn words_of(code: &str) -> String {
+    code.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Adds the text of some lines without the marks in it, also those within others.
+fn unmark(text: &str, out: &mut String) {
+    for (r, p) in pieces(text, &[]) {
+        let (a, b) = if p == Piece::Emoji { (0, 0) } else { p.marks() };
+        let part = &text[r.start + a..r.end - b];
+        if p.holds_more() {
+            unmark(part, out);
+        } else {
+            out.push_str(&part.replace('\n', " "));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -387,10 +246,6 @@ mod tests {
         // The code ends before the cut.
         let code = format!("```\nlet a = 1;\n```\n{}", many(100, "one line"));
         assert!(start(&code, 90).unwrap().ends_with("one line"));
-    }
-
-    fn cut(text: &str) -> Vec<(&str, Piece)> {
-        pieces(text, &["Carol".into(), "Carol Ann".into()]).into_iter().map(|(r, p)| (&text[r], p)).collect()
     }
 
     #[test]
@@ -420,40 +275,13 @@ mod tests {
         twice("a", 1..1, "~~", "~~", "a~~~~");
         twice("let x", 0..5, "```\n", "\n```", "```\nlet x\n```");
         twice("one\ntwo", 5..6, "> ", "", "one\n> two");
+        assert_eq!(whole_words("say twofold words", 7..11), 4..11);
+        assert_eq!(whole_words("say (two) words", 4..9), 4..9);
+        assert_eq!(whole_words("重要的", 0..6), 0..6);
         // The marks can be picked, too.
         assert_eq!(mark("a **b** c", 2..7, "**", "**"), ("a b c".into(), 2..3));
         assert_eq!(mark("**b**", 0..5, "*", "*"), ("***b***".into(), 1..6));
         assert_eq!(mark("> two", 0..1, "> ", ""), ("two".into(), 0..0));
-    }
-
-    #[test]
-    fn finds_marks() {
-        use Piece::*;
-        assert_eq!(cut("a **b** c"), [("a ", Plain), ("**b**", Bold), (" c", Plain)]);
-        assert_eq!(
-            cut("*x* ~~y~~ `z`"),
-            [("*x*", Italic), (" ", Plain), ("~~y~~", Strike), (" ", Plain), ("`z`", Code)]
-        );
-        assert_eq!(cut("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~"), [("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~", Plain)]);
-        assert_eq!(cut("` a `"), [("` a `", Code)]);
-        assert_eq!(cut("**a"), [("**a", Plain)]);
-        assert_eq!(cut("**a\nb** *****"), [("**a\nb** *****", Plain)]);
-        // Marks inside of marks.
-        assert_eq!(cut("***both***"), [("***both***", Bold)]);
-        assert_eq!(cut("**a *b* c** d"), [("**a *b* c**", Bold), (" d", Plain)]);
-        assert_eq!(cut("**a *b***"), [("**a *b***", Bold)]);
-        assert_eq!(cut("~~a **b** ~ c~~"), [("~~a **b** ~ c~~", Strike)]);
-        assert_eq!(cut(":owl: at 10:30:15"), [(":owl:", Emoji), (" at 10", Plain), (":30:", Emoji), ("15", Plain)]);
-    }
-
-    #[test]
-    fn finds_names_and_links() {
-        use Piece::*;
-        assert_eq!(cut("@Carol Ann hi"), [("@Carol Ann", Name), (" hi", Plain)]);
-        assert_eq!(cut("@Caroline, me@Carol"), [("@Caroline, me@Carol", Plain)]);
-        assert_eq!(cut("see https://a.b/c(d)."), [("see ", Plain), ("https://a.b/c(d)", Link), (".", Plain)]);
-        assert_eq!(cut("(https://a.b/c)"), [("(", Plain), ("https://a.b/c", Link), (")", Plain)]);
-        assert_eq!(cut("https://"), [("https://", Plain)]);
     }
 
     #[test]
@@ -469,15 +297,16 @@ mod tests {
     }
 
     #[test]
-    fn cuts_blocks() {
-        use Block::*;
-        assert_eq!(blocks("a\nb\n```\nx  y\n```\nc"), [Lines("a\nb"), Code("x  y"), Lines("c")]);
-        assert_eq!(blocks("```c++\nint x;\n```"), [Code("int x;")]);
-        assert_eq!(blocks("```int x;\nint y;```"), [Code("int x;\nint y;")]);
-        assert_eq!(blocks("```\nword\n```"), [Code("word")]);
-        assert_eq!(blocks("```one```"), [Code("one")]);
-        assert_eq!(blocks("> q\nr\n> s"), [Quote("q"), Lines("r"), Quote("s")]);
-        assert_eq!(blocks("```never closed"), [Lines("```never closed")]);
-        assert_eq!(plain("**two** jumps\n```\ncode\n```"), "two jumps code");
+    fn previews_have_no_marks() {
+        for (text, want) in [
+            ("**bold *both* bold**", "bold both bold"),
+            ("***all***", "all"),
+            ("**`code` ~~no~~**", "code no"),
+            (r"\*no* 2*3*4", "*no* 2*3*4"),
+            ("**two** jumps\n```\ncode\n```", "two jumps code"),
+            ("> ```\n> x\n> ```", "code"),
+        ] {
+            assert_eq!(plain(text), want);
+        }
     }
 }

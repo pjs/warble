@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 #[cfg(any(windows, test))]
 use std::time::Instant;
@@ -44,6 +44,9 @@ pub enum Heard {
 }
 
 pub(crate) struct Shared {
+    /// Whoever finds out that something went down or up holds this until it is told. Otherwise a key that goes down could be
+    /// heard after all keys were let go, and then the microphone stays open.
+    turn: Mutex<()>,
     watch: Mutex<Watch>,
     recording: AtomicBool,
     /// A lone modifier counts when it goes up with nothing else pressed meanwhile.
@@ -59,6 +62,7 @@ pub(crate) struct Shared {
 impl Shared {
     fn new(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
         Self {
+            turn: Mutex::default(),
             watch: Mutex::default(),
             recording: AtomicBool::new(false),
             alone: Mutex::default(),
@@ -67,6 +71,10 @@ impl Shared {
             heard: Mutex::default(),
             tell: Box::new(tell),
         }
+    }
+
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn tell(&self, h: Heard) {
@@ -89,12 +97,14 @@ impl Shared {
             self.record(name, down);
             return;
         }
+        let _turn = self.turn();
         let l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).key(name, down);
         self.all(l);
     }
 
     /// The system knows the shortcuts and says which one it was.
     pub fn shortcut(&self, i: usize, down: bool) {
+        let _turn = self.turn();
         let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
         if down {
             given.insert(i)
@@ -147,6 +157,18 @@ impl Shared {
 
     /// Nobody will say any more when what is down now goes up, so it does at once.
     pub fn let_go(&self) {
+        let _turn = self.turn();
+        self.all_up();
+    }
+
+    /// From now on these are the shortcuts.
+    fn set(&self, want: Vec<Combo>) {
+        let _turn = self.turn();
+        self.all_up();
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).set(want);
+    }
+
+    fn all_up(&self) {
         let mut l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).let_go();
         let given = std::mem::take(&mut *self.given.lock().unwrap_or_else(PoisonError::into_inner));
         l.extend(given.into_iter().map(|i| (i, false)));
@@ -242,8 +264,7 @@ impl Keys {
             return;
         }
         if p.want != self.plan.want || p.on != self.plan.on || p.record != self.plan.record {
-            self.shared.let_go();
-            self.shared.watch.lock().unwrap_or_else(PoisonError::into_inner).set(p.want.clone());
+            self.shared.set(p.want.clone());
         }
         self.shared.recording.store(p.record, Ordering::Relaxed);
         self.sys.plan(&self.shared, &p);
@@ -605,5 +626,28 @@ mod tests {
         s.let_go();
         assert_eq!(*heard.lock().unwrap(), [Heard::Key(0, false), Heard::Key(1, false)]);
         assert!(s.down().is_empty() && s.is_idle());
+    }
+
+    /// Voice ends, or the settings change, at the moment when someone begins to talk.
+    #[test]
+    fn nothing_goes_down_after_all_went_up() {
+        for by_system in [false, true] {
+            let heard = Arc::new(Mutex::new(vec![]));
+            let to = heard.clone();
+            let s = Arc::new(Shared::new(move |h| {
+                if matches!(h, Heard::Key(_, true)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                to.lock().unwrap().push(h);
+            }));
+            s.set(vec![Combo::read("F8")]);
+            let keyboard = s.clone();
+            let press = move || if by_system { keyboard.shortcut(0, true) } else { keyboard.key("F8", true) };
+            let t = std::thread::spawn(press);
+            std::thread::sleep(Duration::from_millis(20));
+            s.let_go();
+            t.join().unwrap();
+            assert_eq!(*heard.lock().unwrap(), [Heard::Key(0, true), Heard::Key(0, false)]);
+        }
     }
 }

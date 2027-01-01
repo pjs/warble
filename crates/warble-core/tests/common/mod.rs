@@ -33,6 +33,8 @@ pub struct Pc {
     pub rooms: BTreeMap<Hash, RoomView>,
     pub chats: BTreeMap<Hash, ChatView>,
     pub requests: Vec<RequestView>,
+    /// How many new messages a chat showed at most.
+    pub most_new: BTreeMap<Hash, u32>,
     /// Everything else, newest last.
     pub rest: Vec<Event>,
 }
@@ -76,9 +78,12 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
         crowd: warble_core::CROWD,
+        spare: warble_core::SPARE,
         port: 0,
         beside: false,
         program: None,
+        first: None,
+        build: "test".into(),
     }
 }
 
@@ -91,7 +96,7 @@ impl Pc {
         Self::with(name, config(dir, name))
     }
 
-    fn with(name: &str, c: Config) -> Self {
+    pub fn with(name: &str, c: Config) -> Self {
         let dir = c.dir.clone();
         let (core, events) = Core::start(c).expect("it starts");
         Self {
@@ -106,6 +111,7 @@ impl Pc {
             rooms: BTreeMap::new(),
             chats: BTreeMap::new(),
             requests: vec![],
+            most_new: BTreeMap::new(),
             rest: vec![],
         }
     }
@@ -130,7 +136,7 @@ impl Pc {
         Self::with(name, Config { outside: true, port, ..config(dir, name) })
     }
 
-    fn set_up(mut self) -> Self {
+    pub fn set_up(mut self) -> Self {
         self.until("nobody is here", |p| p.fresh);
         self.send(Cmd::Finish { name: self.name.clone(), face: Pick::Letter });
         self.until("there is someone", |p| p.me.as_ref().is_some_and(|m| m.name == p.name));
@@ -176,6 +182,8 @@ impl Pc {
                 self.rooms.remove(&r);
             }
             Event::Chat(c) => {
+                let most = self.most_new.entry(c.id).or_default();
+                *most = c.unread.max(*most);
                 self.chats.insert(c.id, *c);
             }
             Event::Requests(r) => self.requests = r,
@@ -252,7 +260,7 @@ impl Pc {
         eprintln!("---- {}", self.name);
         for e in &self.rest {
             match e {
-                Event::Joining(j) => eprintln!("joining: {j:?}"),
+                Event::Joining(_, j) => eprintln!("joining: {j:?}"),
                 Event::Bots(Tell::Log(l)) => eprintln!("log: {l}"),
                 _ => {}
             }
@@ -300,7 +308,7 @@ impl Pc {
     pub fn join(&mut self, link: &str) -> Hash {
         self.send(Cmd::Join { link: link.into(), name: None });
         let id = self.hear("they are in", |e| match e {
-            Event::Joining(Joining::In(id)) => Some(*id),
+            Event::Joining(_, Joining::In(id)) => Some(*id),
             _ => None,
         });
         self.until("the room has keys", |p| p.rooms.get(&id).is_some_and(|r| r.ready));
@@ -308,7 +316,7 @@ impl Pc {
     }
 
     pub fn say(&self, chat: Hash, text: &str) {
-        self.send(Cmd::Say { chat, text: text.into(), re: None, files: vec![] });
+        self.send(Cmd::Say { chat, text: text.into(), re: None, files: vec![], post: 0 });
     }
 
     pub fn msg(&self, chat: Hash, text: &str) -> Option<&MsgView> {

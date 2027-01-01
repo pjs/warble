@@ -32,7 +32,7 @@ fn is_old(dir: &Path) -> bool {
 }
 
 /// A test, or a computer without a keyring, keeps it in a file that only this user can read.
-fn is_in_file(dir: &Path) -> bool {
+pub fn is_in_file(dir: &Path) -> bool {
     std::env::var_os("WARBLE_DIR").is_some() || dir.join(FILE).exists()
 }
 
@@ -53,7 +53,10 @@ pub fn key(dir: &Path) -> Result<Key, Fail> {
     let entry = keyring::Entry::new(super::APP_ID, "database").map_err(|e| Fail::Shut(e.to_string()));
     let entry = match entry {
         Ok(e) => e,
-        Err(_) if cfg!(target_os = "linux") && !old => return from_file(dir, old),
+        Err(_) if cfg!(target_os = "linux") && !old => {
+            log::warn!("there is no keyring, so the key goes into a file: {:?}", keyring::Entry::store_status());
+            return from_file(dir, old);
+        }
         Err(e) => return Err(e),
     };
     match entry.get_secret() {
@@ -92,17 +95,22 @@ pub fn new_key(dir: &Path) -> warble_core::NewKey {
         let mut renewed = RENEWED.lock().expect("nobody panics here");
         let k = Zeroizing::new(warble_crypto::random());
         let r = if is_in_file(&dir) { replace_file(&dir, &k) } else { replace(&k) };
-        if let Err(e) = r {
+        if let Err(e) = &r {
             log::warn!("a new key can't be stored: {e}");
         }
         *renewed = true;
-        // Whatever the store said, the next start gets this one.
         let there = if is_in_file(&dir) { from_file(&dir, true).ok() } else { stored() };
         if there.as_ref().is_none_or(|t| **t != *k) {
             log::warn!("the new key isn't what is stored now");
         }
-        there.map(|k| *k)
+        next_key(k, r.is_ok(), there).map(|k| *k)
     })
+}
+
+/// The key that the next start gets: whatever is there, no matter what the store said about the new one. If that can't be
+/// read right now, it is the new one, unless that wasn't stored.
+fn next_key(new: Key, is_stored: bool, there: Option<Key>) -> Option<Key> {
+    there.or_else(|| is_stored.then_some(new))
 }
 
 #[cfg(target_os = "macos")]
@@ -496,6 +504,17 @@ mod tests {
         s.build.set(1);
         assert!(renew(&s, &[8; 32]).is_err());
         assert!(s.has(&[9; 32]) && !s.has(&[8; 32]));
+    }
+
+    #[test]
+    fn a_new_key_that_cant_be_read_back() {
+        let (old, new) = (|| Zeroizing::new([1; 32]), || Zeroizing::new([2; 32]));
+        assert_eq!(next_key(new(), true, Some(new())), Some(new()));
+        assert_eq!(next_key(new(), true, None), Some(new()));
+        assert_eq!(next_key(new(), false, None), None);
+        for is_stored in [true, false] {
+            assert_eq!(next_key(new(), is_stored, Some(old())), Some(old()));
+        }
     }
 
     #[test]

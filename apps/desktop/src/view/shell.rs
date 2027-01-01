@@ -7,7 +7,7 @@ use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
 use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, left_buttons, pressed, who, window_buttons, with_key};
-use super::people::{bot_tag, note, open_person, reached, room_items};
+use super::people::{bot_tag, new_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
@@ -92,7 +92,7 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
         .kid(off.as_ref().map(|(i, _)| ic(i, 14.0)))
         .kid(off.map(|(_, l)| hidden(l)))
-        .kid(p.fresh.then(|| span("chip w").kid(t!("New"))))
+        .kid(new_tag(a, u))
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
@@ -114,6 +114,7 @@ fn watcher(a: &App, u: &Id, room: &Id) -> El<App> {
         .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
         .kid(face_with(a, u, Look { size: 20.0, room, ..Look::default() }))
         .kid(span("el").css("flex:0 1 auto").kid(a.name_in(u, room)))
+        .kid(new_tag(a, u))
         .kid(ic("eye", 14.0))
         .kid(span("xs t3").css("flex:none").kid(t!("watching")));
     div("rw keep").key(format!("watches {u}")).css("position:relative").kid(row)
@@ -313,6 +314,7 @@ fn dm_row(a: &App, u: &Id) -> El<App> {
         .kid(span("nm").css("flex:0 1 auto").kid(p.name.clone()))
         .kid((!p.asked).then(|| hidden(if p.on { t!("Online") } else { t!("Offline") })))
         .kid((unread > 0 || at > 0).then(|| hidden(t!("New messages"))))
+        .kid(new_tag(a, u))
         .kid(bot_tag(a, u, true))
         .kid(call_off(a, u).map(|(i, l)| span("t2").tip(l).css("display:grid").kid(ic(i, 14.0))))
         .kid(talk.then(|| speaking(a)))
@@ -348,7 +350,12 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                         .kid(span(if answered { "okt" } else { "t3" }).kid(wave(a, "card", 22.0)))
                         .kid(
                             span("f1")
-                                .kid(span("el b6").css("display:block").kid(p.name.clone()))
+                                .kid(
+                                    span("row")
+                                        .css("gap:6px")
+                                        .kid(span("el b6").kid(p.name.clone()))
+                                        .kid(new_tag(a, &c.with)),
+                                )
                                 .kid(span("sub").css_if(lost, "color:var(--warnt)").kid(sub)),
                         ),
                 )
@@ -473,15 +480,19 @@ pub fn share_items(a: &App) -> Vec<Item> {
     } else {
         Item::new(t!("Show your stream")).icon("eye").on(|a, _| a.show_self())
     };
-    vec![
+    let mut l = vec![
         Item::head(format!("{}\n{}", t!("Sharing {title}", title = s.stream.title), watchers(a))),
         Item::new(t!("Quality")).icon("sliders-horizontal").value(s.stream.quality.clone()).sub(quality),
-        Item::new(sound.0).icon(sound.1).on(|a, _| a.set_share(|s| s.sound = !s.sound)),
         mirror,
         Item::new(t!("Share something else")).icon("monitor").on(|a, c| a.open_share(c)),
         Item::sep(),
         Item::new(t!("Stop sharing")).icon("monitor-x").danger().on(|a, _| a.stop_share()),
-    ]
+    ];
+    // Some systems give out no sound, so there is none to turn on.
+    if !a.no_stream_sound {
+        l.insert(2, Item::new(sound.0).icon(sound.1).on(|a, _| a.set_share(|s| s.sound = !s.sound)));
+    }
+    l
 }
 
 fn device_items(a: &App, mic: bool) -> Vec<Item> {
@@ -737,14 +748,15 @@ fn rail(a: &App) -> Vec<El<App>> {
                 .kid(mine.then(|| rail_people(a, id)).flatten()),
         );
     }
-    if let Some(w) = a.waits_for() {
-        let name = w.room.clone();
+    for w in a.waits_in_line() {
+        let (id, name) = (w.id.clone(), w.room.clone());
         list = list.kid(
             button("ri")
+                .key(format!("wait {id}"))
                 .label(t!("Waiting to join {name}", name = name))
                 .tip(t!("Waiting to join {name}", name = name))
                 .kid(span("").css("opacity:.55").kid(super::art::room_art(&name, &w.art, 26.0)))
-                .click(|a, c| a.ask_waiting(c)),
+                .click(move |a, c| a.ask_waiting(c, &id)),
         );
     }
     list = list.kid(div("rsep"));
@@ -790,7 +802,8 @@ fn rail(a: &App) -> Vec<El<App>> {
 /// full width and is uncovered, so nothing in it wraps or squeezes on the way.
 fn side(a: &App) -> El<App> {
     let label = if a.view == View::App { t!("Rooms and messages") } else { t!("Settings") };
-    nav("side").cls_if(a.rail, "railc").label(label).kid(if a.rail {
+    // A file goes to the chat that is open, so one that is let go on another room here doesn't go anywhere.
+    nav("side").cls_if(a.rail, "railc").label(label).attr("data-no-files", "").kid(if a.rail {
         div("sidec").key("rail").cls_if(a.slid, "fresh").kids(rail(a))
     } else {
         div("sidec").key("open").cls_if(a.slid, "fresh").kids(rooms(a))
@@ -816,14 +829,19 @@ fn rooms(a: &App) -> Vec<El<App>> {
             let mut list = div("sb-list sc")
                 .kid(heading(t!("Rooms"), t!("New room"), |a, c| a.ask(c, Dlg::new_room())))
                 .kids(a.rooms.iter().map(|(id, _)| room(a, id)))
-                .kid((a.rooms.is_empty() && a.waiting.is_none()).then(|| hint(t!("Rooms you make or join show here"))));
-            if let Some(w) = a.waits_for() {
+                .kid(
+                    (a.rooms.is_empty() && a.waiting.is_empty()).then(|| hint(t!("Rooms you make or join show here"))),
+                );
+            for w in a.waits_in_line() {
+                let id = w.id.clone();
                 list = list.kid(
                     button("nr mut")
+                        .key(format!("wait {id}"))
+                        .label(t!("Waiting to join {name}", name = w.room))
                         .kid(super::art::room_art(&w.room, &w.art, 20.0))
                         .kid(span("nm").kid(w.room.clone()))
                         .kid(span("rt row").kid(span("spin").css("width:13px;height:13px")))
-                        .click(|a, c| a.ask_waiting(c)),
+                        .click(move |a, c| a.ask_waiting(c, &id)),
                 );
             }
             list = list.kid(heading(t!("Direct messages"), t!("New message"), |a, c| a.ask(c, Dlg::new_dm())));
@@ -945,7 +963,10 @@ fn head(a: &App) -> Vec<El<App>> {
         let many = a.requests.len() > 1;
         if let Some(u) = a.request.as_ref().filter(|u| many && a.requests.contains(u)) {
             return vec![
-                button("title t3").kid(t!("Message requests")).click(|a, _| a.go(&"req".into())),
+                button("title t3")
+                    .css("flex:none;white-space:nowrap")
+                    .kid(t!("Message requests"))
+                    .click(|a, _| a.go(&"req".into())),
                 span("t3 crs").kid("/"),
                 span("b6 el").css("padding-left:8px").kid(a.name(u)),
             ];
@@ -1007,6 +1028,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
             .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
+            .kid(new_tag(a, u))
             .kid(bot_tag(a, u, false))
             .kid(ic("chevron-down", 14.0))
             .click(move |a, c| open_person(a, c, &who, None, Open::default())),
@@ -1178,9 +1200,11 @@ fn update_row(a: &App, rail: bool) -> Option<El<App>> {
 
 pub fn update_card(a: &App) -> El<App> {
     let next = a.update.ready.clone().unwrap_or_else(|| VERSION.into());
-    let text = if a.voice.is_some() || a.call.is_some() {
+    let text = if a.update.keeps == Some(false) {
+        super::settings::starts_fresh()
+    } else if a.voice.is_some() || a.call.is_some() {
         t!("You’ll drop out of voice for a few seconds, then rejoin automatically.")
-    } else if crate::os::DEV {
+    } else if a.update.keeps.is_none() {
         t!("Takes a few seconds. A test version can’t always open what an older one saved.")
     } else {
         t!("Takes a few seconds. Your rooms stay as they are.")

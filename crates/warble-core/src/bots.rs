@@ -25,11 +25,11 @@ use warble_sync::store::{Op, Store};
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Command, Event, Linking};
 use crate::doors::Found;
-use crate::node::{Node, OUT, clock, cx};
+use crate::node::{Node, OUT, clock};
 use crate::own::Mine;
 use crate::people::clean;
 use crate::program::{Program, Toml, read_toml};
-use crate::wire::{Signal, Wire};
+use crate::wire::{Aside, Signal, Wire};
 use crate::{Config, Core, Fail, Res};
 
 /// Lines of a bot's log that are kept for its owner.
@@ -101,6 +101,10 @@ pub enum Tell {
     Asks {
         machine: String,
     },
+    /// That machine has all it needs to run the bot of this name.
+    Came(String),
+    /// That machine went away before it had that, so there is no bot.
+    Left,
     /// This machine waits for the owner to say yes.
     Waiting,
     /// It was turned on for the first time, and that worked.
@@ -190,7 +194,6 @@ pub struct Bots {
     answer: Option<oneshot::Sender<bool>>,
     pub program: Option<Program>,
     shown: Vec<MyBot>,
-    renewed: Option<i64>,
     /// When to tell the rooms again which commands this bot knows, the last one first.
     tell: Vec<Instant>,
 }
@@ -208,6 +211,12 @@ impl Bots {
 
 /// How long a bot waits until it tells everyone again what it can do, for those who heard it from nobody.
 const TELL: Duration = Duration::from_secs(600);
+
+/// What a bot is to be called, if anyone would see something of it.
+fn bot_name(s: &str) -> Res<String> {
+    let name = clean(s, 32);
+    if name.is_empty() { Err("a bot needs a name".into()) } else { Ok(name) }
+}
 
 fn record_name(p: &Hash) -> String {
     format!("bot/{}", p.hex())
@@ -266,6 +275,11 @@ impl Node {
         self.keeps.all("bot/").filter_map(|(_, b)| warble_crypto::unpack_open(b).ok()).collect()
     }
 
+    /// The bots on other machines, and since when they belong to this person.
+    pub fn new_bots(&self) -> impl Iterator<Item = (Hash, i64)> {
+        self.records().into_iter().filter(|r| r.folder.is_none()).map(|r| (r.device.what.id(), r.card.what.made))
+    }
+
     fn record(&self, id: &str) -> Option<Record> {
         self.records().into_iter().find(|r| r.id(&self.me.device) == id)
     }
@@ -317,7 +331,8 @@ impl Node {
         match d {
             Do::List => self.look_for_bots(),
             Do::New { name, language } => {
-                let folder = crate::program::new_bot(&self.bots_dir, &clean(&name, 32), &language)?;
+                let called = bot_name(&name)?;
+                let folder = crate::program::new_bot(&self.bots_dir, &called, &language)?;
                 self.look_for_bots();
                 self.tell(Event::Bots(Tell::Made { name, folder }));
             }
@@ -331,7 +346,7 @@ impl Node {
             }
             Do::Rooms { id, rooms } => self.set_bot_rooms(&id, &rooms)?,
             Do::Name { id, name } => {
-                let name = clean(&name, 32);
+                let name = bot_name(&name)?;
                 let mut r = self.made_bot(&id)?;
                 r.name.clone_from(&name);
                 self.keep(&record_name(&r.person.id()), Some(&r))?;
@@ -345,7 +360,7 @@ impl Node {
                     self.to_bot(&r, Far::Restart);
                 }
             }
-            Do::Code { name, rooms } => self.bot_code(clean(&name, 32), rooms)?,
+            Do::Code { name, rooms } => self.bot_code(bot_name(&name)?, rooms)?,
             Do::Allow(yes) => {
                 if let Some(a) = self.bots.answer.take() {
                     let _ = a.send(yes);
@@ -356,8 +371,13 @@ impl Node {
                 self.look_for_bots();
             }
             Do::Typing { chat, bot, command, param, text } => {
+                // What isn't sent yet is nobody else's business, so only the bot hears of it.
                 if let Some(room) = self.chat_room(&chat) {
-                    self.signal(&room, &Signal::Typing { bot, command, param, text }, false);
+                    let its = self.known.iter().filter(|(d, k)| k.person == bot && self.relevant(&room, d));
+                    for d in its.map(|(d, _)| *d).collect::<Vec<_>>() {
+                        let (command, param, text) = (command.clone(), param.clone(), text.clone());
+                        self.aside(&room, &d, Aside::Typing { command, param, text });
+                    }
                 }
             }
             Do::Quit => {
@@ -548,9 +568,12 @@ impl Node {
             bots: self.bots_dir.clone(),
             outside: self.outside,
             crowd: self.crowd,
+            spare: self.spare,
             port: 0,
             beside: true,
             program: folder,
+            first: None,
+            build: self.build.clone(),
         };
         let (core, mut events) = Core::start(c)?;
         self.bots.beside.insert(r.device.what.id());
@@ -659,7 +682,7 @@ impl Node {
             self.add_bot(&r, room)?;
         }
         for room in was.iter().filter(|x| !rooms.contains(x)) {
-            let last = self.places[room].room.last_of(&[bot]);
+            let last = self.places[room].room.last_of(&self.me, &[bot]);
             self.act(room, Act::Remove { who: vec![bot], last, since: None })?;
         }
         Ok(())
@@ -690,6 +713,14 @@ impl Node {
         }
         self.dirty.peers = true;
         Ok(())
+    }
+
+    /// Takes back a bot that no machine came to run.
+    pub fn drop_bot(&mut self, bot: &Hash) -> Res {
+        let id = self.records().into_iter().find(|r| r.person.id() == *bot).map(|r| r.id(&self.me.device));
+        let r = id.map_or(Ok(()), |id| self.remove_bot(&id));
+        self.show_bots();
+        r
     }
 
     /// Signs a bot that another machine is to run, and adds it to its rooms.
@@ -954,38 +985,11 @@ impl Node {
                 }
                 self.say_commands();
             }
-            self.renew_keys()?;
             return self.program_tick();
         }
         if self.bots.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
             self.look_for_bots();
             self.show_bots();
-        }
-        Ok(())
-    }
-
-    /// A bot on a machine of its own is always there, so it renews the keys of its rooms once a week.
-    fn renew_keys(&mut self) -> Res {
-        const WEEK: i64 = 7 * 86_400_000;
-        if self.bots.hosted {
-            return Ok(());
-        }
-        let last = match self.bots.renewed {
-            Some(t) => t,
-            None => self.store.get("renewed")?.unwrap_or(0),
-        };
-        self.bots.renewed = Some(last);
-        if last == 0 {
-            self.bots.renewed = Some(clock());
-            return Ok(self.store.set("renewed", &clock())?);
-        }
-        if clock() - last > WEEK {
-            self.bots.renewed = Some(clock());
-            self.store.set("renewed", &clock())?;
-            let cx = cx!(self);
-            for p in self.places.values_mut() {
-                p.room.renew(cx).unwrap_or_else(|e| tracing::warn!("a room keeps its old keys for now: {e}"));
-            }
         }
         Ok(())
     }
@@ -1172,6 +1176,14 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01 00:00:00");
         assert_eq!(utc(1_709_209_805_123), "2024-02-29 12:30:05");
         assert_eq!(utc(1_798_761_599_000), "2026-12-31 23:59:59");
+    }
+
+    #[test]
+    fn a_bot_needs_a_name() {
+        assert_eq!(bot_name(" Dice ").unwrap(), "Dice");
+        for empty in ["", "  ", "\u{3164}", "\u{200b}\u{200d}"] {
+            assert!(bot_name(empty).is_err(), "{empty:?}");
+        }
     }
 
     #[test]

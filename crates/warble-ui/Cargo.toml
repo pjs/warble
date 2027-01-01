@@ -21,9 +21,11 @@ pollster = "1"
 resvg = { version = "0.51", default-features = false }
 taffy = "0.17"
 unicode-script = "0.5"
+sys-locale = "0.3"
 unicode-segmentation = "1"
 wgpu = "31"
 winit = "0.30"
+zeroize = "1.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -34,6 +36,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSEvent",
     "NSGraphics",
     "NSPanel",
+    "NSPasteboard",
     "NSTextInputContext",
     "NSResponder",
     "NSToolbar",
@@ -48,9 +51,12 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 
 # The same ones that winit uses, for bringing a window to the front.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+x11-dl = "2.21"
+x11rb = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

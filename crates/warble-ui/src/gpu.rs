@@ -8,14 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use wgpu::util::DeviceExt;
-
 use crate::el::{Frame, Picture};
 use crate::paint::{Scene, Shape, Source, Sprite, kind};
 use crate::svg::Svgs;
 use crate::text::Text;
 
-const ATLAS: u32 = 2048;
+/// How wide the textures for letters and icons and for what has colors are at first, and how wide they may get.
+const LETTERS: u32 = 1024;
+const COLORS: u32 = 512;
+const MOST: u32 = 2048;
 /// What isn't drawn any more goes after so many frames, or after a while if there are hardly any.
 const UNUSED: u32 = 240;
 const STALE: Duration = Duration::from_secs(20);
@@ -26,33 +27,79 @@ struct Atlas {
     x: u32,
     y: u32,
     row: u32,
+    /// How much of the upper left corner was the whole texture before it grew. The rows begin beside that, then below it.
+    old: u32,
     bytes: u32,
 }
 
 impl Atlas {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, bytes: u32) -> Self {
-        let texture = texture(device, ATLAS, ATLAS, format);
-        Self { texture, x: 1, y: 1, row: 0, bytes }
+    fn new(device: &wgpu::Device, side: u32, format: wgpu::TextureFormat, bytes: u32) -> Self {
+        let usage = wgpu::TextureUsages::COPY_SRC;
+        Self { texture: texture_for(device, side, side, format, usage), x: 1, y: 1, row: 0, old: 0, bytes }
     }
 
-    fn put(&mut self, queue: &wgpu::Queue, w: u32, h: u32, data: &[u8]) -> Option<(u32, u32)> {
-        if self.x + w + 1 > ATLAS {
-            self.x = 1;
+    fn side(&self) -> u32 {
+        self.texture.width()
+    }
+
+    /// Finds room for a drawing of this size.
+    fn room(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let side = self.side();
+        if self.x + w + 1 > side {
+            self.x = self.old + 1;
             self.y += self.row + 1;
             self.row = 0;
         }
-        if self.y + h + 1 > ATLAS || w + 2 > ATLAS {
+        if self.old > 0 && (self.y + h + 1 > self.old || self.x + w + 1 > side) {
+            (self.x, self.y, self.row) = (1, self.old + 1, 0);
+            self.old = 0;
+        }
+        if self.y + h + 1 > side || self.x + w + 1 > side {
             return None;
         }
         let at = (self.x, self.y);
-        write(queue, &self.texture, at, (w, h), data, w * self.bytes);
         self.x += w + 1;
         self.row = self.row.max(h);
         Some(at)
     }
+
+    fn put(&mut self, queue: &wgpu::Queue, w: u32, h: u32, data: &[u8]) -> Option<(u32, u32)> {
+        let at = self.room(w, h)?;
+        write(queue, &self.texture, at, (w, h), data, w * self.bytes);
+        Some(at)
+    }
+
+    /// Gets twice as wide and high, and everything stays where it is. Says no if it is as large as it may be.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let old = self.side();
+        if old >= MOST {
+            return false;
+        }
+        let was = std::mem::replace(self, Self::new(device, old * 2, self.texture.format(), self.bytes)).texture;
+        self.old = old;
+        self.x = old + 1;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(was.as_image_copy(), self.texture.as_image_copy(), was.size());
+        queue.submit([encoder.finish()]);
+        true
+    }
+
+    fn clear(&mut self) {
+        (self.x, self.y, self.row, self.old) = (1, 1, 0, 0);
+    }
 }
 
 fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    texture_for(device, w, h, format, wgpu::TextureUsages::empty())
+}
+
+fn texture_for(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    more: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
@@ -60,7 +107,7 @@ fn texture(device: &wgpu::Device, w: u32, h: u32, format: wgpu::TextureFormat) -
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | more,
         view_formats: &[],
         texture_binding_view_dimension: None,
     })
@@ -88,6 +135,11 @@ struct Slot {
     h: f32,
     left: f32,
     top: f32,
+    color: bool,
+}
+
+/// There is no room in one of the atlases.
+struct Full {
     color: bool,
 }
 
@@ -165,6 +217,39 @@ fn halve(d: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     (out, tw, th)
 }
 
+/// Multiplies colors with their alpha.
+pub fn multiply(d: &mut [u8]) {
+    for p in d.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] != 255) {
+        for i in 0..3 {
+            p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
+        }
+    }
+}
+
+/// The pixels of a picture that is shown at about this size.
+pub fn pixels(p: &Picture, [w, h]: [u32; 2], svgs: &mut Svgs) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h, data) = match p {
+        Picture::Pixels { width, height, data, .. } => {
+            if data.len() < (*width as usize) * (*height as usize) * 4 {
+                return None;
+            }
+            let mut d = data.to_vec();
+            multiply(&mut d);
+            let (mut sw, mut sh) = (*width, *height);
+            for _ in 0..halves((sw, sh), (w, h)) {
+                (d, sw, sh) = halve(&d, sw, sh);
+            }
+            (sw, sh, d)
+        }
+        Picture::Moving(_) => return None,
+        Picture::Svg(s) => {
+            let r = svgs.draw(s, w, h)?;
+            (r.width, r.height, r.data)
+        }
+    };
+    (data.len() >= (w * h * 4) as usize && w > 0 && h > 0).then_some((w, h, data))
+}
+
 impl Gpu {
     /// Opens the graphics card that can draw to the given window, or any if there is none.
     /// `plain` leaves the graphics card alone and lets the processor draw.
@@ -200,6 +285,10 @@ impl Gpu {
         });
         let l = lost.clone();
         device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            // Nothing works on a card that is gone, and it is opened anew before the next picture.
+            if l.load(Ordering::Relaxed) {
+                return;
+            }
             log::error!("the graphics card reported an error: {e}");
             // Anything else is a mistake in how it is used. Tests are to find those.
             let fatal = !matches!(e, wgpu::Error::Validation { .. });
@@ -248,8 +337,8 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let masks = Atlas::new(&device, wgpu::TextureFormat::R8Unorm, 1);
-        let colors = Atlas::new(&device, wgpu::TextureFormat::Rgba8Unorm, 4);
+        let masks = Atlas::new(&device, LETTERS, wgpu::TextureFormat::R8Unorm, 1);
+        let colors = Atlas::new(&device, COLORS, wgpu::TextureFormat::Rgba8Unorm, 4);
         let none = texture(&device, 1, 1, wgpu::TextureFormat::R8Unorm);
         let blank = group(&device, &planes_layout, &[&none, &none, &none]);
         Ok(Self {
@@ -273,6 +362,15 @@ impl Gpu {
             swept: Instant::now(),
             lost,
         })
+    }
+
+    /// Opens a graphics card before there is a window, with everything that the first picture needs. Whether it can draw
+    /// to the window shows later.
+    pub fn ahead(instance: wgpu::Instance) -> Result<Self, String> {
+        let mut gpu = Self::open(instance, None, false)?;
+        // Nearly every window has this one, and it would be made with the first picture otherwise.
+        gpu.pipeline(wgpu::TextureFormat::Bgra8Unorm);
+        Ok(gpu)
     }
 
     /// Whether it doesn't draw anything any more. Everything has to be opened anew then.
@@ -334,7 +432,7 @@ impl Gpu {
         })
     }
 
-    fn slot(&mut self, sprite: &Sprite, text: &mut Text) -> Result<Option<Slot>, ()> {
+    fn slot(&mut self, sprite: &Sprite, text: &mut Text) -> Result<Option<Slot>, Full> {
         if let Some(s) = self.slots.get(sprite) {
             return Ok(*s);
         }
@@ -353,31 +451,34 @@ impl Gpu {
         };
         let atlas = if color { &mut self.colors } else { &mut self.masks };
         if color {
-            for p in data.chunks_exact_mut(4) {
-                for i in 0..3 {
-                    p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
-                }
-            }
+            multiply(&mut data);
         }
-        let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(()) };
+        let Some((x, y)) = atlas.put(&self.queue, w, h, &data) else { return Err(Full { color }) };
         let slot = Slot { x: x as f32, y: y as f32, w: w as f32, h: h as f32, left, top, color };
         self.slots.insert(sprite.clone(), Some(slot));
         Ok(Some(slot))
     }
 
-    /// Finds or draws every letter and icon a scene uses. Starts the atlas over when it is full.
+    /// Finds or draws every letter and icon a scene uses. An atlas that is full grows, and starts over once it can't.
     fn sprites(&mut self, scene: &mut Scene, text: &mut Text) {
-        'again: for tries in 0..2 {
+        let mut over = false;
+        'again: loop {
             for (at, sprite) in &scene.sprites {
-                let Ok(slot) = self.slot(sprite, text) else {
-                    if tries == 0 {
-                        self.slots.clear();
-                        for a in [&mut self.masks, &mut self.colors] {
-                            (a.x, a.y, a.row) = (1, 1, 0);
+                let slot = match self.slot(sprite, text) {
+                    Ok(s) => s,
+                    Err(Full { color }) => {
+                        let atlas = if color { &mut self.colors } else { &mut self.masks };
+                        if !atlas.grow(&self.device, &self.queue) {
+                            if std::mem::replace(&mut over, true) {
+                                continue;
+                            }
+                            self.slots.clear();
+                            self.masks.clear();
+                            self.colors.clear();
                         }
+                        // Where in the texture the others are has changed with its size.
                         continue 'again;
                     }
-                    continue;
                 };
                 let s = &mut scene.shapes[*at as usize];
                 let Some(slot) = slot else {
@@ -387,7 +488,7 @@ impl Gpu {
                 if matches!(sprite, Sprite::Glyph(_)) && s.rect[2] == 0.0 {
                     s.rect = [s.rect[0] + slot.left, s.rect[1] + slot.top, slot.w, slot.h];
                 }
-                let k = ATLAS as f32;
+                let k = if slot.color { self.colors.side() } else { self.masks.side() } as f32;
                 s.uv = [slot.x / k, slot.y / k, slot.w / k, slot.h / k];
                 s.kind = if slot.color { kind::COLOR } else { kind::MASK };
             }
@@ -413,33 +514,7 @@ impl Gpu {
                     (held.used, held.seen) = (frame, Instant::now());
                     return Some(key);
                 }
-                let (w, h, data) = match p {
-                    Picture::Pixels { width, height, data, .. } => {
-                        let mut d = data.to_vec();
-                        for p in d.chunks_exact_mut(4).filter(|p| p[3] != 255) {
-                            for i in 0..3 {
-                                p[i] = (u16::from(p[i]) * u16::from(p[3]) / 255) as u8;
-                            }
-                        }
-                        let (mut w, mut h) = (*width, *height);
-                        if d.len() < (w as usize) * (h as usize) * 4 {
-                            return None;
-                        }
-                        let Key::Pixels(_, times) = key else { return None };
-                        for _ in 0..times {
-                            (d, w, h) = halve(&d, w, h);
-                        }
-                        (w, h, d)
-                    }
-                    Picture::Moving(_) => return None,
-                    Picture::Svg(s) => {
-                        let r = self.svgs.draw(s, *w, *h)?;
-                        (r.width, r.height, r.data)
-                    }
-                };
-                if data.len() < (w * h * 4) as usize || w == 0 || h == 0 {
-                    return None;
-                }
+                let (w, h, data) = pixels(p, [*w, *h], &mut self.svgs)?;
                 let t = texture(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm);
                 write(&self.queue, &t, (0, 0), (w, h), &data, w * 4);
                 let group = group(&self.device, &self.planes_layout, &[&t, &t, &t]);
@@ -485,8 +560,23 @@ impl Gpu {
         }
     }
 
-    /// Draws a scene onto a texture.
-    pub fn draw(&mut self, scene: &mut Scene, text: &mut Text, to: &wgpu::Texture, back: crate::Color) {
+    /// A buffer with this in it. There is none if the card is lost at this moment or has no memory left, and everything has
+    /// to be opened anew then. What wgpu has for this stops the whole program instead.
+    fn filled(&self, usage: wgpu::BufferUsages, with: &[u8]) -> Option<wgpu::Buffer> {
+        let size = (with.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let b =
+            self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: true });
+        let filled = b.get_mapped_range_mut(..).map(|mut to| to.slice(..with.len()).copy_from_slice(with));
+        if filled.is_err() {
+            self.lost.store(true, Ordering::Relaxed);
+            return None;
+        }
+        b.unmap();
+        Some(b)
+    }
+
+    /// Draws a scene onto a texture. Says whether it did, which it can't once the card is lost.
+    pub fn draw(&mut self, scene: &mut Scene, text: &mut Text, to: &wgpu::Texture, back: crate::Color) -> bool {
         self.frame += 1;
         self.sprites(scene, text);
         let sources: Vec<Source> = scene.batches.iter().map(|b| b.source.clone()).collect();
@@ -494,11 +584,7 @@ impl Gpu {
         let plain = to.format().remove_srgb_suffix();
         let view = to.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() });
         let size = [to.width() as f32, to.height() as f32, 0.0, 0.0];
-        let screen = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::bytes_of(&size),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let Some(screen) = self.filled(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&size)) else { return false };
         let atlases = [&self.masks, &self.colors].map(|a| a.texture.create_view(&Default::default()));
         let base = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -512,11 +598,7 @@ impl Gpu {
         });
         let empty = [Shape::default()];
         let shapes: &[Shape] = if scene.shapes.is_empty() { &empty } else { &scene.shapes };
-        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(shapes),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let Some(buffer) = self.filled(wgpu::BufferUsages::VERTEX, bytemuck::cast_slice(shapes)) else { return false };
         self.pipeline(plain);
         let pipeline = &self.pipelines[&plain];
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -553,12 +635,21 @@ impl Gpu {
                 pass.draw(0..4, batch.from..batch.to);
             }
         }
-        self.queue.submit([encoder.finish()]);
+        // Before it goes off, as that is when wgpu really gives back what was let go.
         let now = self.frame;
-        if now % 60 == 0 || self.swept.elapsed() >= STALE {
+        if now.is_multiple_of(60) || self.swept.elapsed() >= STALE {
             self.swept = Instant::now();
             self.pictures.retain(|_, h| h.used == now || h.used + UNUSED > now && h.seen.elapsed() < STALE);
         }
+        self.queue.submit([encoder.finish()]);
+        !self.is_lost()
+    }
+
+    /// Lets go of all pictures. They come back by themselves once they are drawn again.
+    pub fn drop_pictures(&mut self) {
+        self.pictures.clear();
+        // Nothing is drawn any more that would give them back.
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Draws a scene to a picture in memory.
@@ -581,7 +672,9 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.draw(scene, text, &target, back);
+        if !self.draw(scene, text, &target, back) {
+            return image::RgbaImage::new(w, h);
+        }
         let stride = (w * 4).next_multiple_of(256);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -643,6 +736,79 @@ mod tests {
         let mut new = crate::stage::gpu().unwrap();
         assert!(!new.is_lost());
         new.snapshot(&mut other, &mut text, 8, 8, Color::CLEAR);
+    }
+
+    /// Whatever was drawn before an atlas grew looks the same after it, and so does what comes in then.
+    #[test]
+    fn an_atlas_grows() {
+        let Ok(mut gpu) = crate::stage::gpu() else { return };
+        let mut text = Text::new(false);
+        let face = crate::text::Face {
+            family: crate::style::Family::Sans,
+            size: 14.0,
+            weight: 400,
+            italic: false,
+            line: 20.0,
+            spacing: 0.0,
+            tabular: false,
+            color: Color::BLACK,
+            underline: false,
+            strike: false,
+        };
+        let words = "Bring soup for the winter map";
+        let run = crate::text::Run { text: words.into(), face, node: 0, space: None };
+        let line = text.layout(&[run], crate::text::Fit::default());
+        let mut draw = |gpu: &mut Gpu, scale: f32| {
+            let mut scene = Scene::new(scale);
+            let all = crate::geom::Rect::new(0.0, 0.0, 1000.0, 100.0);
+            let clip = crate::paint::Clip { rect: all, radii: [0.0; 4], fade: Default::default(), edge: (0.0, 0.0) };
+            let mut p = crate::paint::Painter {
+                scene: &mut scene,
+                text: &mut text,
+                frame: crate::paint::Frame { clip, opacity: 1.0, turn: None },
+                rect: all,
+                color: Color::BLACK,
+                now: 0.0,
+                holes: vec![],
+            };
+            for g in &line.lines[0].glyphs {
+                p.glyph(g, 0.0, 20.0, Color::BLACK);
+            }
+            gpu.snapshot(&mut scene, &mut text, 200, 30, Color::WHITE)
+        };
+        let before = draw(&mut gpu, 1.0);
+        assert!(before.pixels().any(|p| p.0[0] < 100), "there is something to see");
+        assert_eq!(gpu.masks.side(), LETTERS);
+        let mut size = 4.0;
+        while gpu.masks.side() < MOST {
+            size += 1.0;
+            draw(&mut gpu, size);
+        }
+        let known = gpu.slots.len();
+        assert!(draw(&mut gpu, 1.0) == before);
+        assert_eq!(gpu.slots.len(), known, "nothing was drawn anew");
+        // It is full in the end, and starts over. The letters are at other places in it then, which some cards that are
+        // only software round a little differently.
+        while gpu.slots.len() >= known {
+            size += 1.0;
+            draw(&mut gpu, size);
+        }
+        let after = draw(&mut gpu, 1.0);
+        let off = after.as_raw().iter().zip(before.as_raw()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(2), "off by up to {off:?}");
+    }
+
+    /// A driver is updated just while something is drawn. That picture is missing, and everything goes on.
+    #[test]
+    fn a_card_that_is_lost_while_it_draws_does_no_harm() {
+        let Ok(mut gpu) = crate::stage::gpu() else { return };
+        let mut text = Text::new(true);
+        let mut scene = Scene::new(1.0);
+        gpu.snapshot(&mut scene, &mut text, 8, 8, Color::WHITE);
+        gpu.device.destroy();
+        let to = gpu.snapshot(&mut scene, &mut text, 8, 8, Color::WHITE);
+        assert_eq!(to.get_pixel(4, 4).0, [0; 4]);
+        assert!(gpu.is_lost());
     }
 
     /// Says where the mistake is, which the graphics layer doesn't.

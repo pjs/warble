@@ -10,6 +10,13 @@ use warble_ui::el::Video;
 
 pub type Id = Arc<str>;
 
+/// Something typed or shown that lets its reader in as you, such as a passphrase. It is wiped from memory once it isn't
+/// needed any more.
+pub type Secret = zeroize::Zeroizing<String>;
+
+/// The same, as a list of words.
+pub type SecretWords = zeroize::Zeroizing<Vec<String>>;
+
 /// The id of the person whose app this is.
 pub const ME: &str = "me";
 
@@ -215,6 +222,8 @@ pub struct Stream {
     pub watched_by: Vec<Id>,
     /// Only a public relay leads to them, so no picture comes.
     pub far: bool,
+    /// Their version of Warble doesn't fit this one, so no picture comes.
+    pub unfit: bool,
     /// The window that is shared is minimized, so its picture stands still.
     pub small: bool,
     pub video: Option<Arc<dyn Video>>,
@@ -417,6 +426,10 @@ pub enum Wait {
     Versions,
     /// The day it is dated, because this PC's clock was far ahead.
     Until(i64),
+    /// Nobody gets it any more.
+    Never,
+    /// The others show it in a moment, because there was too much at once.
+    Slowed,
 }
 
 /// Where a file is.
@@ -458,6 +471,13 @@ pub struct File {
     pub length: Option<f64>,
 }
 
+impl File {
+    /// Its picture is open, or will be as soon as someone gets close to it.
+    pub fn can_show(&self) -> bool {
+        self.picture.is_some() || self.shut.is_none() && matches!(self.have, Have::Here | Have::Saved)
+    }
+}
+
 /// A clip or a sound that is playing in the chat.
 #[derive(Clone, Default)]
 pub struct Play {
@@ -467,6 +487,8 @@ pub struct Play {
     /// Where to go on, as soon as the slider has rested there since then.
     pub jump: Option<(f64, f64)>,
     pub video: Option<Arc<dyn Video>>,
+    /// You were told that its sound can't be played.
+    pub told: bool,
 }
 
 /// A video from a site that plays in the chat. There is only one at a time.
@@ -489,6 +511,8 @@ pub struct Link {
     pub title: String,
     pub text: String,
     pub still: Option<Picture>,
+    /// It has a picture, which may not be open yet.
+    pub pictured: bool,
     pub length: Option<f64>,
     /// Whether Warble has a player for it.
     pub plays: bool,
@@ -507,6 +531,8 @@ pub struct Question {
     pub title: String,
     pub text: String,
     pub picture: Option<Picture>,
+    /// It has a picture, which may not be open right now.
+    pub pictured: bool,
     pub choices: Vec<Choice>,
     pub fields: Vec<Param>,
     /// What you are filling in.
@@ -535,6 +561,17 @@ pub enum Att {
     Clip(File),
     Link(Link),
     Ask(Question),
+}
+
+impl Att {
+    /// The picture of it that is open, or why there is none.
+    pub fn picture(&self) -> (Option<&Picture>, Option<Shut>, bool) {
+        match self {
+            Self::File(f) | Self::Picture(f) | Self::Clip(f) => (f.picture.as_ref(), f.shut, false),
+            Self::Link(l) => (l.still.as_ref(), None, l.pictured),
+            Self::Ask(q) => (q.picture.as_ref(), None, q.pictured),
+        }
+    }
 }
 
 /// A line in the chat about something that happened.
@@ -586,6 +623,10 @@ pub enum Notice {
     },
     /// A device of theirs sent two different things as one.
     TwoWays {
+        who: Id,
+    },
+    /// They sent something that only a newer version can show.
+    Newer {
         who: Id,
     },
     /// A call that ended, and how long it was in seconds.
@@ -676,6 +717,8 @@ pub struct Chat {
     /// Messages that name you.
     pub at: u32,
     pub msgs: Vec<Msg>,
+    /// Older ones that are answered here. They are not in the list.
+    pub quoted: Vec<Msg>,
     /// Older ones are there, but not loaded.
     pub more: bool,
     /// Newer ones are there, but not loaded.
@@ -694,6 +737,8 @@ pub struct Chat {
     pub reply: Option<Id>,
     /// The message you are changing, and its text.
     pub edit: Option<(Id, String)>,
+    /// How many of your messages nobody else has yet.
+    pub waiting: u32,
     /// You jumped to the late messages that begin with this one, so they aren't offered again.
     pub jumped: Option<Id>,
     /// Someone has been flooding this room.
@@ -704,6 +749,8 @@ pub struct Chat {
     pub old: Option<Id>,
     /// It needs a newer Warble than this one.
     pub moved: bool,
+    /// Whose newer Warble sends something that this one can't follow.
+    pub newer: Option<Id>,
 }
 
 impl Chat {
@@ -731,6 +778,11 @@ impl Chat {
 
     pub fn msg(&self, id: &str) -> Option<&Msg> {
         self.msgs.iter().find(|m| &*m.id == id)
+    }
+
+    /// The message that another one answers.
+    pub fn answered(&self, id: &str) -> Option<&Msg> {
+        self.msg(id).or_else(|| self.quoted.iter().find(|m| &*m.id == id))
     }
 
     pub fn msg_mut(&mut self, id: &str) -> Option<&mut Msg> {

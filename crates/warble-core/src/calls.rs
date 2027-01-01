@@ -6,14 +6,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use warble_crypto::{Hash, pack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Link;
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::log::What;
 
 use crate::Res;
 use crate::api::{Event, Showing, Talker};
-use crate::media::{Fan, Kind, Path, Route, mostly, tag};
+use crate::media::{Fan, Kind, PACKING, Path, Route, mostly, tag};
 use crate::node::{Node, clock, cx};
 use crate::people::{BEAT, clean};
 use crate::spread::Seat;
@@ -32,6 +32,8 @@ const STALE: Duration = Duration::from_secs(65);
 const MOMENT: Duration = Duration::from_secs(3);
 /// Whoever comes into voice tells it once more when they are inside. After this long they aren't on the way any more.
 const ON_THE_WAY: Duration = Duration::from_secs(15);
+/// How long it may take, in milliseconds, until someone who calls back at the same moment has come into the same call.
+const CROSSED: i64 = 8000;
 /// Someone without the call's keys is heard for this long. By then they have them, or something is wrong.
 const APART: Duration = Duration::from_secs(60);
 
@@ -74,6 +76,14 @@ const OVER: Duration = Duration::from_secs(600);
 /// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
 const REACH: u32 = 1000;
 
+/// The title of what someone in the call shows.
+struct Title {
+    call: Hash,
+    text: Option<String>,
+    /// What came last, as long as it can't be opened.
+    sealed: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub struct Calls {
     mine: Option<Mine>,
@@ -81,6 +91,8 @@ pub struct Calls {
     pub deaf: bool,
     hears: bool,
     shows: Option<Showing>,
+    /// What others in this device's call say that they show, and in which call they said so.
+    titles: HashMap<Hash, Title>,
     watches: BTreeMap<Hash, Want>,
     /// The rooms that still have to hear with a signature what changed, and from when on.
     news: HashMap<Hash, Instant>,
@@ -116,7 +128,6 @@ pub struct Calls {
     through: Option<Hash>,
     /// Whom this device only reaches through a public relay, as it last told each room. The others aren't in here.
     far: HashMap<Hash, Vec<Hash>>,
-    beats: u32,
     /// How many looks in a row found this device's line poor, and when it last was.
     poor: (u8, Option<Instant>),
     /// To how many of those in voice the way is a bad one, at the last look and for longer than that.
@@ -131,6 +142,16 @@ pub struct Calls {
 }
 
 impl Calls {
+    /// The devices in the call that this one is in.
+    pub fn with_me(&self) -> HashSet<Hash> {
+        self.mine.iter().flat_map(|m| m.call.who()).copied().collect()
+    }
+
+    /// Whether this device is in a call, or on its way into one.
+    pub fn any(&self) -> bool {
+        self.mine.is_some()
+    }
+
     pub fn is_in(&self, room: &Hash) -> bool {
         self.mine.as_ref().is_some_and(|m| m.room == *room)
     }
@@ -202,7 +223,15 @@ macro_rules! call_cx {
 /// Whether one device went into voice later than another one, from how many milliseconds ago each of them did. If it was
 /// at nearly the same time, their names decide, so that both come to the same answer.
 fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
-    if (a_ago - b_ago).abs() < SAME { a > b } else { a_ago < b_ago }
+    if a_ago.saturating_sub(b_ago).saturating_abs() < SAME { a > b } else { a_ago < b_ago }
+}
+
+/// Whether a `Decline` that came in should make this device leave voice. Only in a one-to-one chat (`direct`),
+/// for this device's own call (`my_call`), before the two had met (`!met`): that is the caller hanging up when
+/// the other turns a ringing call down. In a room with sides this is always false, so a member declining can
+/// never push anyone else out.
+fn decline_makes_me_leave(direct: bool, my_call: bool, met: bool) -> bool {
+    direct && my_call && !met
 }
 
 impl Node {
@@ -378,15 +407,16 @@ impl Node {
     }
 
     pub fn leave_voice(&mut self) {
-        self.end_call(false);
+        self.end_call(false, false);
     }
 
     /// The same, because this person wants to. Nobody can say then that the other one didn't answer.
     pub fn hang_up(&mut self) {
-        self.end_call(true);
+        self.end_call(true, false);
     }
 
-    fn end_call(&mut self, wanted: bool) {
+    /// With `goes_on`, this person goes over to another call with the same friend, so for them nothing ends.
+    fn end_call(&mut self, wanted: bool, goes_on: bool) {
         let Some(mut m) = self.calls.mine.take() else { return };
         self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
@@ -400,8 +430,10 @@ impl Node {
             }
         }
         self.hub.leave();
-        self.calls.shows = None;
-        self.calls.watches.clear();
+        if !goes_on {
+            self.calls.shows = None;
+            self.calls.watches.clear();
+        }
         if m.first && self.places.get(&m.room).is_some_and(crate::node::Place::is_direct) {
             // The time after the other one was lost is no part of the call.
             let end = clock() - m.alone.map_or(0, |t| t.elapsed().as_millis() as i64);
@@ -416,7 +448,9 @@ impl Node {
                 self.tell(Event::Missed { who, out: true });
             }
         }
-        self.tell(Event::InCall(None));
+        if !goes_on {
+            self.tell(Event::InCall(None));
+        }
         if std::mem::take(&mut self.calls.moves) {
             // Whoever hears this before the news of the other device would take the call for over.
             self.voice_news_later(&m.room);
@@ -424,7 +458,9 @@ impl Node {
         } else {
             self.voice_news(&m.room);
         }
-        self.program_left();
+        if !goes_on {
+            self.program_left();
+        }
     }
 
     /// Something about this person's voice changed, so the room hears of it at once. When many people come at the same
@@ -471,6 +507,45 @@ impl Node {
             weak: m.weak >= WEAK,
             since: m.since,
         })
+    }
+
+    /// Tells those in the call the title of what this device shows. It goes the way of everything in the room, because not
+    /// all of them have a link to this device, but nobody outside the call can open it or see how long it is.
+    pub fn tell_title(&mut self, room: &Hash) {
+        let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) else { return };
+        // One that is empty is told as well, because it takes the place of the one before.
+        let Some(s) = &self.calls.shows else { return };
+        let mut plain = pack(&clean(&s.title, 200));
+        plain.resize(plain.len().next_multiple_of(256), 0);
+        let call = m.call.id;
+        if let Some(sealed) = m.call.seal(&self.me.device.0, &plain) {
+            self.signal(room, &Signal::Title { call, sealed }, false);
+        }
+    }
+
+    pub fn on_title(&mut self, room: &Hash, from: &Hash, call: &Hash, sealed: Vec<u8>) {
+        if !self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
+            return;
+        }
+        self.calls.titles.retain(|_, t| t.call == *call);
+        let t = self.calls.titles.entry(*from).or_insert_with(|| Title { call: *call, text: None, sealed: None });
+        t.sealed = Some(sealed);
+        self.open_titles();
+    }
+
+    /// Opens the titles that came. One may be sealed with keys that this device gets a moment later, and until then the
+    /// one before counts.
+    fn open_titles(&mut self) {
+        let Some(m) = &self.calls.mine else { return };
+        for (d, t) in self.calls.titles.iter_mut().filter(|(_, t)| t.call == m.call.id) {
+            let Some(b) = t.sealed.as_ref().and_then(|s| m.call.open(&d.0, s)) else { continue };
+            t.sealed = None;
+            let text = unpack_open::<String>(&b).ok().map(|s| clean(&s, 200));
+            if text.is_some() && t.text != text {
+                t.text = text;
+                self.dirty.rooms.insert(m.room);
+            }
+        }
     }
 
     pub fn show(&mut self, s: Option<Showing>) {
@@ -537,22 +612,49 @@ impl Node {
         if name.is_empty() || side.is_empty() {
             return;
         }
+        let me = self.me.id;
         self.signal(room, &Signal::RenameSide { side: side.clone(), name: name.clone() }, true);
-        let _ = self.on_renamed(room, &side, &name);
+        let _ = self.on_renamed(room, &me, &side, &name, true);
     }
 
-    pub fn on_renamed(&mut self, room: &Hash, side: &str, name: &str) -> Res {
+    /// Whether this person is themselves in a given side of the call in a room, going by the voice others can see.
+    fn in_side(&self, room: &Hash, who: &Hash, side: &str) -> bool {
+        let side = clean(side, 32);
+        self.voices(room)
+            .iter()
+            .any(|(d, v)| self.known.get(d).map(|k| k.person).as_ref() == Some(who) && clean(&v.side, 32) == side)
+    }
+
+    pub fn on_renamed(&mut self, room: &Hash, by: &Hash, side: &str, name: &str, by_me: bool) -> Res {
         let name = clean(name, 32);
-        let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room && !name.is_empty()) else { return Ok(()) };
+        if name.is_empty() {
+            return Ok(());
+        }
+        // Only someone in the side being renamed may rename it; an admin may rename any side, as they already move
+        // people between sides. A rename from anyone else is left alone, so a member can't draw others together by
+        // renaming a side they have no part in. The new name counts as well: once the sender has applied their own
+        // rename they show up under it, and that is how two people renaming the same side at once still settle together.
+        if !by_me && !self.runs(room, by) && !self.in_side(room, by, side) && !self.in_side(room, by, &name) {
+            return Ok(());
+        }
+        let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == *room) else { return Ok(()) };
         // Two may have given it different names at the same moment. Everyone takes the one that comes first in the alphabet
-        // then, whichever they heard of first.
+        // then, whichever they heard of first, so every device settles on the same name even when the new one is a side
+        // that others are already in.
         let just = m.renamed.as_ref().is_some_and(|(was, at)| was == side && at.elapsed() < MOMENT);
         if m.side == side {
             m.renamed = Some((side.to_owned(), Instant::now()));
         } else if !just || name >= m.side {
             return Ok(());
         }
-        m.side = name;
+        if m.side == name {
+            return Ok(());
+        }
+        m.side = name.clone();
+        // Whoever's side someone else renamed is told, so no one is ever moved into another side without noticing.
+        if !by_me {
+            self.tell(Event::Moved { by: *by, side: name });
+        }
         self.voice_news(room);
         Ok(())
     }
@@ -562,6 +664,30 @@ impl Node {
     pub fn call(&mut self, who: &Hash) -> Res {
         let room = self.direct(who)?;
         self.join_voice(&room, String::new())
+    }
+
+    /// Two who had no chat yet and call each other at the same moment have each made one, and call in their own. Once both
+    /// chats are known, the same one counts for both, so whoever calls in the other one goes over to it. Returns whether the
+    /// call that someone makes in this room is such a one, which doesn't have to ring.
+    fn calls_cross(&mut self, room: &Hash, who: &Hash) -> Res<bool> {
+        let all = self.directs(who);
+        let Some(m) = self.calls.mine.as_mut().filter(|m| !m.met && !m.watching) else { return Ok(false) };
+        if m.room == *room || !all.contains(room) || !all.contains(&m.room) {
+            return Ok(false);
+        }
+        if all[0] != *room {
+            // They come here. An older version of Warble doesn't, so after a while it rings after all.
+            return Ok(clock() - m.since < CROSSED);
+        }
+        // Nobody missed that call, and this person is still in one with the same friend, so nothing says that it is over.
+        m.first = false;
+        let side = m.side.clone();
+        self.end_call(false, true);
+        if let Err(e) = self.join_voice(room, side) {
+            self.tell(Event::InCall(None));
+            return Err(e);
+        }
+        Ok(true)
     }
 
     pub fn pick_up(&mut self, who: &Hash, yes: bool) -> Res {
@@ -597,10 +723,18 @@ impl Node {
     }
 
     pub fn on_declined(&mut self, room: &Hash, call: &Hash) -> Res {
+        // A decline is only how the one person you are calling turns a one-to-one call down. In a room with
+        // sides, a member turning a call down or not answering must never make anyone else leave; moving or
+        // removing people there is for an admin alone. So in a room a decline does nothing at all.
+        if !self.places.get(room).is_some_and(crate::node::Place::is_direct) {
+            return Ok(());
+        }
         self.calls.refused.insert(*call);
         self.stop_ringing(room);
-        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
-            if self.calls.mine.as_ref().is_some_and(|m| !m.met) {
+        let my_call = self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call);
+        let met = self.calls.mine.as_ref().is_some_and(|m| m.met);
+        if my_call {
+            if decline_makes_me_leave(true, my_call, met) {
                 self.leave_voice();
             }
         } else {
@@ -637,7 +771,7 @@ impl Node {
             if let (Some(v), Some(m)) = (&b.voice, &self.calls.mine)
                 && !v.watching
                 && !m.watching
-                && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
+                && later(&from, b.time.saturating_sub(v.since), &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
                 self.tell(Event::InCallOn(from));
@@ -650,6 +784,10 @@ impl Node {
             return Ok(());
         }
         let direct = self.places[room].is_direct();
+        let crossed = match (who, &b.voice) {
+            (Some(w), Some(v)) if direct && !v.watching => self.calls_cross(room, &w)?,
+            _ => false,
+        };
         // They may have gone on with the call on another device.
         let elsewhere =
             self.calls.mine.as_ref().filter(|m| b.voice.is_none() && direct && m.room == *room).is_some_and(|m| {
@@ -670,7 +808,8 @@ impl Node {
             }
             (Some(v), None) if direct => {
                 // How long they have been calling is told by their clock, which may not be right.
-                let new = b.time - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                let new =
+                    b.time.saturating_sub(v.since) < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
                 // Another device of this person is in it already, because it called or answered.
                 let there = self.places[room].beats.iter().any(|(d, (b, t))| {
                     b.voice.is_some()
@@ -680,6 +819,7 @@ impl Node {
                 if let Some(w) = who
                     && new
                     && !there
+                    && !crossed
                     && !self.is_blocked(&w)
                     && !v.watching
                     && !self.calls.rings.contains_key(&w)
@@ -801,6 +941,8 @@ impl Node {
                         self.hub.set_call(id, place, base, at, wait, removed);
                     }
                     self.set_routes();
+                    // Whoever came in with these keys can't open what was sealed with the ones before.
+                    self.tell_title(&room);
                 }
                 CallOut::Who => {
                     self.dirty.rooms.insert(room);
@@ -909,7 +1051,9 @@ impl Node {
         let list = p.room.list();
         let there = |d: &Hash, t: &Instant| *d != self.me.device && t.elapsed() < STALE && list.device(d).is_some();
         let all = p.beats.iter().filter(|(d, (_, t))| there(d, t));
-        let ago = |b: &Beat, v: &InVoice, t: &Instant| b.time - v.since + t.elapsed().as_millis() as i64;
+        let ago = |b: &Beat, v: &InVoice, t: &Instant| {
+            b.time.saturating_sub(v.since).saturating_add(t.elapsed().as_millis() as i64)
+        };
         all.filter_map(|(d, (b, t))| b.voice.as_ref().map(|v| (*d, v.clone(), ago(b, v, t)))).collect()
     }
 
@@ -985,7 +1129,15 @@ impl Node {
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
-        for (d, v) in all {
+        for (d, mut v) in all {
+            // Those in the call know more about it than the room does.
+            if let Some(s) = &mut v.shows
+                && mine.is_some_and(|m| m.call.id == v.call)
+                && let Some(t) = self.calls.titles.get(&d).filter(|t| t.call == v.call).and_then(|t| t.text.as_ref())
+                && !t.is_empty()
+            {
+                s.title.clone_from(t);
+            }
             let who = if d == self.me.device { self.me.id } else { self.known.get(&d).map_or(d, |k| k.person) };
             let t = Talker {
                 who,
@@ -994,6 +1146,7 @@ impl Node {
                 quiet: d != self.me.device
                     && (cut.iter().any(|(x, _)| *x == d) || mine.is_some_and(|m| m.call.is_quiet(&d, clock()))),
                 far: v.shows.is_some() && d != self.me.device && self.is_far(room, &d),
+                unfit: v.shows.is_some() && d != self.me.device && !self.fits(room, &d),
                 shows: v.shows,
                 watches: v.watches.into_keys().collect(),
                 watching: v.watching,
@@ -1026,6 +1179,7 @@ impl Node {
                         quiet: false,
                         shows: None,
                         far: false,
+                        unfit: false,
                         watches: vec![],
                         watching: true,
                     });
@@ -1119,6 +1273,13 @@ impl Node {
         self.hub.set_relayed(relayed);
     }
 
+    /// A link has just begun, maybe to someone in the same call.
+    pub fn link_in_call(&mut self, d: &Hash) {
+        if let Some(m) = &mut self.calls.mine {
+            m.call.linked(d);
+        }
+    }
+
     /// Whether the way to most others has been a bad one in the last minute.
     fn is_poor(&self) -> bool {
         self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
@@ -1191,6 +1352,10 @@ impl Node {
     /// Whether someone is there to pass a call on. In a call, a sign of life also comes over others, so nobody else takes
     /// over only because one of them has lost their link to the host.
     fn can_host(&self, d: &Hash, room: &Hash) -> bool {
+        // Whoever was removed gets nothing more to pass on, and the others don't wait for them.
+        if self.places.get(room).is_none_or(|p| p.room.list().device(d).is_none()) {
+            return false;
+        }
         let there = self.places.get(room).and_then(|p| p.beats.get(d));
         let call = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.who().contains(d)).map(|m| &m.call);
         let call = call.filter(|c| !c.is_leaving(d));
@@ -1276,6 +1441,8 @@ impl Node {
             }
         }
         self.hub.set_fans(fans);
+        let most = Some(self.helps.most).filter(|m| *m > 0);
+        self.hub.set_helps(self.helps.forward, most);
         let rooms = match self.calls.room().and_then(|r| self.places.get_mut(&r)) {
             Some(p) => p.room.voices(cx!(self)),
             None => return,
@@ -1363,7 +1530,6 @@ impl Node {
         }
         self.hub.set_routes(routes, rooms, out);
         self.hub.set_show(&seats, &rates, self.host.upload);
-        let most = Some(self.helps.most).filter(|m| *m > 0);
         self.hub.set_passes(if self.helps.forward { passes } else { HashMap::new() }, most, self.host.upload);
         self.calls.through = host;
         // Whoever has had their minute doesn't get another one only because they say something new.
@@ -1418,6 +1584,11 @@ impl Node {
     /// Whether every way to a device needs a public relay.
     fn is_far(&self, room: &Hash, d: &Hash) -> bool {
         self.path(room, None, d).is_some_and(|(_, far)| far)
+    }
+
+    /// Whether this version can show the streams of a device.
+    fn fits(&self, room: &Hash, d: &Hash) -> bool {
+        self.places.get(room).and_then(|p| p.packing.get(d)).is_some_and(|(n, _)| *n == PACKING)
     }
 
     /// Those in voice in a room that this device only reaches through a public relay.
@@ -1503,8 +1674,9 @@ impl Node {
             self.calls.news.remove(&room);
             self.beat_in(&room, true);
         }
+        self.open_titles();
         // Once a second it is looked at anyway, because someone may have fallen silent.
-        if std::mem::take(&mut self.calls.news_of_others) || self.calls.beats.is_multiple_of(20) {
+        if std::mem::take(&mut self.calls.news_of_others) || self.is_second() {
             self.go_to_best()?;
         }
         if let Some(room) = self.calls.room()
@@ -1520,8 +1692,7 @@ impl Node {
             }
             self.drain_call(None)?;
         }
-        self.calls.beats += 1;
-        if self.calls.beats.is_multiple_of(20) {
+        if self.is_second() {
             self.hub.look();
             self.look_at_line();
             let (weak, poor) = (self.hub.is_weak(), self.is_poor());
@@ -1607,6 +1778,8 @@ mod tests {
         assert!(later(&a, 100, &b, 60_000) && !later(&b, 60_000, &a, 100));
         // Both at once: they agree on who stays, also if each thinks that the other one was a little later.
         assert!(!later(&a, 0, &b, 300) && later(&b, 0, &a, 300));
+        // A clock can claim anything.
+        assert!(later(&a, i64::MIN, &b, i64::MAX) && !later(&a, i64::MAX, &b, i64::MIN));
     }
 
     #[test]
@@ -1636,6 +1809,21 @@ mod tests {
         u.look([].into_iter(), no, at(161));
         u.look([b].into_iter(), no, at(162));
         assert!(u.shown(|_| true, no, at(163)).is_empty());
+    }
+
+    #[test]
+    fn a_decline_only_ends_a_one_to_one_call() {
+        // The caller leaves when the one person they rang turns it down before they have met.
+        assert!(decline_makes_me_leave(true, true, false));
+        // Not once they are already in the call together, and not for a call that isn't this device's.
+        assert!(!decline_makes_me_leave(true, true, true));
+        assert!(!decline_makes_me_leave(true, false, false));
+        // In a room with sides a decline never removes anyone, whatever else is true.
+        for my_call in [false, true] {
+            for met in [false, true] {
+                assert!(!decline_makes_me_leave(false, my_call, met), "a room decline must not remove anyone");
+            }
+        }
     }
 
     #[test]

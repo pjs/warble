@@ -26,6 +26,94 @@ fn menus_open() {
     }
 }
 
+/// Words that Warble's own fonts can't show are laid out again as soon as the system's fonts are there.
+#[test]
+fn new_fonts_count_at_once() {
+    use warble_ui::text::{Fonts, Text};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let cur = s.app.cur.clone();
+    s.app.chats.get_mut(&cur).unwrap().msgs.last_mut().unwrap().text = "漢字 hello".into();
+    let text = s.stage.ui.text.clone();
+    *text.borrow_mut() = Text::new(false);
+    let show = |s: &mut super::Screen| {
+        s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        s.stage.ui.frame(s.stage.now);
+        let mut all = s.stage.ui.tree.nodes.iter().flat_map(|n| &n.paras);
+        all.find(|p| p.runs.iter().any(|r| r.text.contains('漢'))).unwrap().lines.clone()
+    };
+    let before = show(&mut s);
+    assert!(text.borrow().lacks());
+    assert!(Rc::ptr_eq(&before, &show(&mut s)));
+    text.borrow_mut().take(Fonts::find(true));
+    assert!(!Rc::ptr_eq(&before, &show(&mut s)), "the lines from the old fonts are still there");
+}
+
+/// Only what changed is styled and laid out again. Whatever happens, it has to look as if all of it was. With `ALL=1`, this
+/// goes through every state there is.
+#[test]
+fn nothing_is_left_as_it_was() {
+    use warble_ui::{Button, Event, Point, Rect};
+    type Look = Vec<(String, Rect, Vec<(Rect, String)>)>;
+    fn look(s: &super::Screen) -> Look {
+        let nodes = &s.stage.ui.tree.nodes;
+        let (mut todo, mut out) = (vec![0], vec![]);
+        while let Some(i) = todo.pop() {
+            let n = &nodes[i as usize];
+            let words = n.paras.iter().map(|p| {
+                let runs = p.runs.iter().map(|r| {
+                    let of = &nodes[r.node as usize];
+                    format!("{} {} {:?} {:?}", r.text, of.tag, of.text, r.face)
+                });
+                (p.rect, runs.collect::<String>())
+            });
+            let style = warble_ui::style::Style { vars: Rc::default(), ..(*n.style).clone() };
+            out.push((format!("{} {:?} {:?} {style:?}", n.tag, n.classes, n.text), n.rect, words.collect()));
+            todo.extend(n.flow.iter().rev());
+        }
+        out
+    }
+    fn step(s: &mut super::Screen, e: &Event, anew: bool) -> Look {
+        s.stage.event(&mut s.app, e.clone());
+        s.stage.now += 0.03;
+        s.app.now = s.stage.now;
+        for _ in 0..3 {
+            if !s.stage.ui.stale && !s.stage.ui.sized(&mut s.app, s.stage.now) {
+                break;
+            }
+            if anew {
+                s.stage.ui.forget();
+            }
+            s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        }
+        if anew {
+            s.stage.ui.forget();
+        }
+        s.stage.ui.frame(s.stage.now);
+        look(s)
+    }
+    let all = std::env::var("ALL").is_ok();
+    for name in if all { boards::ALL } else { &["main", "live", "sgeneral", "crowd"] } {
+        let (mut a, mut b) = (screen(name, SIZE, false).unwrap(), screen(name, SIZE, false).unwrap());
+        for i in 0..30 {
+            let at = Point::new((i * 397 % 1440) as f32, (i * 211 % 900) as f32);
+            let e = match i % 6 {
+                0 | 2 | 3 => Event::Move(at),
+                1 => Event::Wheel(Point::new(0.0, if i % 4 == 1 { -260.0 } else { 90.0 }), i % 5 > 1),
+                4 => Event::Down(if i % 4 == 0 { Button::Right } else { Button::Left }, 1),
+                _ => Event::Up(if i % 4 == 1 { Button::Right } else { Button::Left }),
+            };
+            let (a, b) = (step(&mut a, &e, false), step(&mut b, &e, true));
+            assert_eq!(a.len(), b.len(), "{name} {i} {e:?}");
+            for (a, b) in a.iter().zip(&b) {
+                let near =
+                    |a: &Rect, b: &Rect| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() < 0.01);
+                let same = a.2.len() == b.2.len() && a.2.iter().zip(&b.2).all(|(a, b)| near(&a.0, &b.0) && a.1 == b.1);
+                assert!(a.0 == b.0 && near(&a.1, &b.1) && same, "{name} {i} {e:?}\nleft: {a:?}\nright: {b:?}\n");
+            }
+        }
+    }
+}
+
 /// Where the text of the message box starts, seen from the top of the box.
 fn top(s: &super::Screen) -> f32 {
     let ui = &s.stage.ui;
@@ -49,6 +137,61 @@ fn a_message_box_grows_with_its_text() {
     s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, -5000.0), true));
     s.show();
     assert_eq!(top(&s), at_first);
+}
+
+/// Names are found without their accents, and with any kind of large letters.
+#[test]
+fn names_of_any_language_are_found() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for (name, typed) in [
+        ("İlker", "ilker"),
+        ("Zoë", "zoe"),
+        ("Łukasz", "lukasz"),
+        ("ЮЛИЯ", "юлия"),
+        ("Ελένη", "ελενη"),
+        ("ガブ", "カ\u{3099}フ\u{3099}"),
+    ] {
+        s.app.edit("bob").name = name.into();
+        s.app.find_member = typed.into();
+        s.app.room_settings("people", &"owls".into());
+        s.show();
+        assert!(s.stage.find(&format!(".grp >> {name}")).is_some(), "{typed} finds {name}");
+    }
+}
+
+/// Enter asks for the same as the button, which is off while there is a side room with that name.
+#[test]
+fn two_side_rooms_never_differ_by_capitals_alone() {
+    use crate::dialog::Dlg;
+
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (room, before) = {
+        let (id, r) = s.app.rooms.iter_mut().map(|(id, r)| (id, r)).find(|(_, r)| r.sides().next().is_some()).unwrap();
+        r.voice.iter_mut().find(|(n, _)| !n.is_empty()).unwrap().0 = "küche".into();
+        (id.clone(), r.sides().count())
+    };
+    s.app.dlg = Some(Dlg::Side { room: room.clone(), side: None, name: "KÜCHE".into() });
+    s.app.save_side();
+    assert!(s.app.dlg.is_some());
+    assert_eq!(s.app.room(&room).unwrap().sides().count(), before);
+}
+
+/// A name that starts with more than one sign for a letter keeps all of them, and nothing turns into two letters.
+#[test]
+fn names_of_any_language_have_a_first_letter() {
+    for (name, first) in [
+        ("alice", "A"),
+        ("élodie", "É"),
+        ("e\u{301}lodie", "E\u{301}"),
+        ("किरण", "कि"),
+        ("👩\u{200d}🚀 Judy", "👩\u{200d}🚀"),
+        ("🇩🇪 Max", "🇩🇪"),
+        ("ßen", "ß"),
+        ("יעל", "י"),
+        ("", "?"),
+    ] {
+        assert_eq!(crate::view::art::initial(name), first);
+    }
 }
 
 /// However many files wait there, the message box and its button stay on the screen.
@@ -178,6 +321,72 @@ fn nobody_joins_the_old_room_by_mistake() {
     assert_eq!(s.app.chat(&s.app.cur).unwrap().draft, "");
 }
 
+/// An invite that nobody answers for half a minute says what may be the matter. It doesn't while the room is on its way, or
+/// when someone did answer.
+#[test]
+fn an_invite_without_an_answer_says_so() {
+    use crate::app::Waiting;
+    let mut s = screen("waitmem", SIZE, false).unwrap();
+    let told = |s: &super::Screen| {
+        let hint =
+            "Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.";
+        s.stage.find(hint).is_some()
+    };
+    let now = s.app.now;
+    s.app.waiting[0].late = now + Waiting::PATIENCE;
+    s.show();
+    assert!(!told(&s), "it was only just asked");
+    for (at, got, strange, says) in
+        [(1.0, None, false, false), (0.0, None, false, true), (0.0, Some(40), false, false), (0.0, None, true, false)]
+    {
+        let w = &mut s.app.waiting[0];
+        (w.late, w.got, w.strange) = (s.app.now + at, got, strange);
+        s.show();
+        assert_eq!(told(&s), says, "{at} s left, got {got:?}, strange {strange}");
+    }
+}
+
+/// An invite to a room that is here already opens the room, and looks for the others with it.
+#[test]
+fn an_invite_to_a_room_you_are_in() {
+    use crate::dialog::Door;
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let id = s.app.rooms.iter().find(|(i, r)| r.out.is_none() && *i != s.app.cur).unwrap().0.clone();
+    let door = Door { link: "the link".into(), id: id.to_string(), ..Door::default() };
+    s.app.at_door(&mut warble_ui::Cx::default(), door);
+    assert!(s.app.cur == id && s.app.dlg.is_none());
+    assert!(sent.borrow().iter().any(|c| matches!(c, crate::cmd::Cmd::LookIn(l) if l == "the link")));
+}
+
+/// The window with an invite goes on with one that works, and another person's invite has nothing to do with the link in it.
+#[test]
+fn turning_off_one_of_your_invites() {
+    use crate::cmd::Cmd;
+    use crate::dialog::Dlg;
+    use crate::model::{Invite, ME};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let room = s.app.cur.clone();
+    let invite = |id: &str, by: &str| Invite { id: id.into(), by: by.into(), ..Invite::default() };
+    s.app.invites.insert(room.clone(), vec![invite("one", ME), invite("two", ME), invite("three", "bob")]);
+    let key = (room.clone(), false);
+    s.app.invite_links.insert(key.clone(), "the link".into());
+    s.app.dlg = Some(Dlg::Invite { room: room.clone(), history: false, all: true, fresh: false });
+    let asks = || sent.borrow().iter().filter(|c| matches!(c, Cmd::Invite { history: false, .. })).count();
+    s.app.turn_off_invite(&room, &"three".into());
+    assert!(s.app.invite_links.contains_key(&key) && asks() == 0);
+    s.app.turn_off_invite(&room, &"one".into());
+    assert!(!s.app.invite_links.contains_key(&key) && asks() == 1);
+    // The last one is off because they want it to be, so no other takes its place by itself.
+    s.app.turn_off_invite(&room, &"two".into());
+    assert_eq!(asks(), 1);
+}
+
 /// On Wayland the desktop has the last word about the shortcuts, and says so.
 #[test]
 fn a_desktop_that_gives_out_shortcuts() {
@@ -224,6 +433,140 @@ fn a_stream_counts_once_it_is_on() {
     s.app.share.as_mut().unwrap().asking = true;
     s.show();
     assert!(!s.app.streams() && s.app.share.is_some());
+}
+
+/// The setup is empty again once it is over, whatever page is open then.
+#[test]
+fn nothing_typed_stays_after_signing_in() {
+    use crate::app::View;
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.view = View::Setup;
+    s.app.filled.words = vec!["abandon".into(); 24].into();
+    assert!(!s.app.is_inside());
+    s.app.signed_in();
+    assert!(s.app.filled.words.is_empty());
+    for view in [View::App, View::Settings, View::Room] {
+        s.app.view = view;
+        assert!(s.app.is_inside());
+    }
+}
+
+/// What is typed on one page of the setup isn't there when that page opens again.
+#[test]
+fn each_page_of_the_setup_starts_empty() {
+    use crate::view::setup::Step;
+    let mut s = screen("words", SIZE, false).unwrap();
+    for (from, to) in [(Step::Code, Step::Back), (Step::Code, Step::Backup), (Step::Bot, Step::Back)] {
+        s.app.step = from;
+        s.app.filled.words = vec!["abandon".into(); 24].into();
+        s.app.filled.bot = "K7QM".to_owned().into();
+        let mut c = warble_ui::Cx::default();
+        s.app.setup_step(&mut c, to);
+        assert!(s.app.filled.words.iter().all(String::is_empty) && s.app.filled.bot.is_empty());
+    }
+}
+
+/// What only an open dialog shows goes with it, also if it comes after that was closed.
+#[test]
+fn codes_go_with_their_dialog() {
+    let mut s = screen("recovery", SIZE, false).unwrap();
+    s.app.forget_codes();
+    assert!(!s.app.seed.is_empty() && s.app.link_words.is_empty());
+    s.app.shut();
+    s.app.forget_codes();
+    assert!(s.app.seed.is_empty());
+}
+
+/// A picture of a room's own that was deleted comes back to its place.
+#[test]
+fn a_deleted_emoji_can_come_back() {
+    let mut s = screen("remoji", SIZE, false).unwrap();
+    let names =
+        |s: &super::Screen| s.app.room("owls").unwrap().emoji.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    let all = names(&s);
+    s.app.delete_emoji(&"owls".into(), &all[1]);
+    assert_eq!(names(&s).len(), all.len() - 1);
+    let (_, undo) = s.app.toasts.last().unwrap().button.clone().unwrap();
+    undo(&mut s.app, &mut warble_ui::Cx::default());
+    assert_eq!(names(&s), all);
+}
+
+/// Your own link says why it isn't there yet.
+#[test]
+fn a_link_that_waits_says_so() {
+    let mut s = screen("mylink", SIZE, false).unwrap();
+    s.show();
+    let why = "Your link isn’t ready yet. Warble can’t reach the servers that keep your IP address out of it, and keeps trying.";
+    assert!(s.stage.find(why).is_none());
+    s.app.my_link.clear();
+    s.app.link_waits = true;
+    s.show();
+    assert!(s.stage.find(why).is_some());
+}
+
+/// Where the system gives out no sound, nothing offers to turn it on.
+#[test]
+fn no_sound_to_turn_on() {
+    let mut s = screen("sharing", SIZE, false).unwrap();
+    let all = |s: &super::Screen| crate::view::shell::share_items(&s.app).len();
+    let with = all(&s);
+    s.app.no_stream_sound = true;
+    assert_eq!(all(&s), with - 1);
+}
+
+/// Whoever has a name like another's can't hide that behind a status.
+#[test]
+fn a_status_hides_no_warning() {
+    let mut s = screen("samename", SIZE, false).unwrap();
+    s.app.edit("heidi").note = "raiding".into();
+    for on in [true, false] {
+        s.app.edit("heidi").on = on;
+        s = super::Screen::new(s.app, SIZE, |a| crate::view::people::members(a, &"owls".into(), ""));
+        s.show();
+        assert!(s.stage.find("Same name as someone else").is_some(), "{on}");
+    }
+}
+
+/// What was wrong with an invite goes once the next try begins. Other messages stay.
+#[test]
+fn a_new_try_forgets_the_old_one() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.toasts.clear();
+    s.app.didnt_join(&"thu".into(), "You weren’t let in".into());
+    s.app.didnt_join(&"den".into(), "The Den is full".into());
+    s.app.toast("Invite copied").icon = Some("link");
+    s.app.joins_anew(&"thu".into());
+    let left: Vec<_> = s.app.toasts.iter().map(|t| &*t.text).collect();
+    assert_eq!(left, ["The Den is full", "Invite copied"], "what another room said still counts");
+}
+
+/// Changing a message goes by the same setting as writing one.
+#[test]
+fn enter_in_a_message_that_changes() {
+    use warble_ui::{Key, Mods, Press};
+    let enter = |mods: Mods| Press { key: Key::Enter, plain: None, mods, repeat: false, text: None };
+    let all = [(true, Mods::default(), true), (false, Mods::default(), false), (false, Mods::only_main(false), true)];
+    for (sends, mods, saves) in all {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.app.prefs.enter_sends = sends;
+        let id = s.app.cur.clone();
+        let c = s.app.chat_mut(&id);
+        let m = c.msgs.iter().rfind(|m| !m.text.is_empty()).unwrap();
+        c.edit = Some((m.id.clone(), m.text.clone()));
+        s.show();
+        assert!(s.click("[id=edit]"));
+        s.key(enter(mods));
+        assert_eq!(s.app.chat(&id).unwrap().edit.is_none(), saves, "{sends} {mods:?}");
+    }
+}
+
+/// The next pop-out is as see-through as the last one was made.
+#[test]
+fn pop_outs_stay_see_through() {
+    let mut s = screen("popped", (440.0, 248.0), false).unwrap();
+    s.app.set_opacity(&"bob".into(), 40);
+    s.app.pops.clear();
+    assert_eq!(s.app.pop(&"bob".into()).opacity, 40);
 }
 
 /// Settings don't head a list that has nothing in it.
@@ -711,6 +1054,20 @@ fn nobody_is_blamed_for_a_clock() {
     assert!(all.contains("so others can’t see this until"), "{all}");
 }
 
+/// The start may take longer on a slow disk. Until everything is there, no room says that nobody else is in it.
+#[test]
+fn a_room_that_is_still_on_its_way_does_not_look_new() {
+    let mut s = screen("fresh", SIZE, false).unwrap();
+    let new = |s: &super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        all.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|l| l.contains("is ready")))
+    };
+    assert!(new(&s));
+    s.app.told = false;
+    s.show();
+    assert!(!new(&s));
+}
+
 /// Enter takes what is suggested, and sends the command after that.
 #[test]
 fn a_command_is_sent_after_a_suggestion() {
@@ -750,6 +1107,36 @@ fn enter_answers_a_question() {
 }
 
 /// A linked device asks once whether it starts with the computer. It is signed in already, so there is no way back.
+/// Escape, the cross and a click beside do the same as Cancel: nobody at the other end waits for an answer.
+#[test]
+fn closing_says_no_to_the_other_computer() {
+    use crate::cmd::Cmd;
+    use warble_ui::{Key, Mods, Press};
+    let sent_by = |board: &str, close: &dyn Fn(&mut super::Screen)| {
+        let mut s = screen(board, SIZE, false).unwrap();
+        let sent = Rc::new(RefCell::new(vec![]));
+        let into = sent.clone();
+        s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+        close(&mut s);
+        s.show();
+        assert!(s.app.dlg.is_none(), "{board} stays open");
+        sent.take()
+    };
+    let escape = |s: &mut super::Screen| {
+        s.key(Press { key: Key::Escape, plain: None, mods: Mods::default(), repeat: false, text: None })
+    };
+    let cross = |s: &mut super::Screen| assert!(s.click("[role=dialog] >> [aria-label=Close]"));
+    for close in [&escape as &dyn Fn(&mut super::Screen), &cross] {
+        for board in ["link", "digits", "botcode"] {
+            assert!(matches!(&sent_by(board, close)[..], [Cmd::StopLinking]), "{board}");
+        }
+        assert!(matches!(&sent_by("botok", close)[..], [Cmd::AllowBot(false)]));
+    }
+    // A yes stays a yes.
+    let said = sent_by("botok", &|s| s.app.allow_bot());
+    assert!(matches!(&said[..], [Cmd::AllowBot(true)]));
+}
+
 #[test]
 fn a_linked_device_asks_about_its_start() {
     let mut s = screen("linkstay", SIZE, false).unwrap();
@@ -813,7 +1200,7 @@ fn fields_that_wait_for_something() {
     assert!(s.stage.find(&format!("[id={id}]")).is_some());
 
     let mut s = screen("linkwords", SIZE, false).unwrap();
-    s.app.filled.words = vec!["abandon".into(); 12];
+    s.app.filled.words = vec!["abandon".into(); 12].into();
     s.app.filled.wrong = Some("Those words don’t fit.".into());
     s.show();
     assert!(s.stage.find("Those words don’t fit.").is_some());
@@ -857,13 +1244,26 @@ fn a_room_that_you_want_back_shows_once() {
             .count()
     };
     let with = spins(&s);
-    s.app.waiting = None;
+    s.app.waiting.clear();
     s.show();
     assert_eq!(with, spins(&s));
     let mut s = screen("askedback", SIZE, false).unwrap();
     assert!(s.stage.find("Show request").is_some() && s.stage.find("Delete room").is_none());
     assert!(s.click("Show request"));
     assert!(s.stage.find("Stop waiting").is_some());
+}
+
+/// The mark that turns beside a room you wait for is only for the eyes, so the line says it, whether the list is folded or not.
+#[test]
+fn the_line_of_a_room_says_that_you_wait() {
+    for folded in [false, true] {
+        let mut s = screen("waitadm", SIZE, false).unwrap();
+        s.app.dlg = None;
+        s.app.rail = folded;
+        s.show();
+        assert!(s.click("[aria-label=Waiting to join Thursday squad]"), "folded: {folded}");
+        assert!(s.stage.find("Stop waiting").is_some());
+    }
 }
 
 #[test]
@@ -1759,7 +2159,7 @@ fn a_menu_opens_where_its_button_is() {
     use warble_ui::{Key, Mods, Press};
     let mut s = screen("popped", (440.0, 248.0), false).unwrap();
     s.stage.ui.name = "pop bob".into();
-    assert!(s.click("[aria-label=Quality]"));
+    assert!(s.click("[aria-label=Quality of Bob’s stream]"));
     assert_eq!(s.app.menu.as_ref().map(|m| &*m.win), Some("pop bob"));
     assert!(crate::view::menus(&s.app, "main").is_none());
     let i = s.stage.find("[id=menu]").unwrap();
@@ -1818,16 +2218,199 @@ fn pictures_in_a_row() {
     assert_eq!(press(&mut s, Key::Right), all[1], "the keys go on");
 }
 
-/// What turns while something loads takes few frames, and nothing else may keep the screen busy.
+/// Each invite has its own entry and its own dialog, and giving up on one leaves the others alone.
+#[test]
+fn several_rooms_wait_beside_each_other() {
+    let mut s = screen("waitadm", SIZE, false).unwrap();
+    let den = crate::app::Waiting { id: "den".into(), room: "Den".into(), admin: false, ..s.app.waiting[0].clone() };
+    s.app.waiting.push(den);
+    s.show();
+    assert!(s.app.shows_invite_to("thu") && !s.app.shows_invite_to("den"));
+    assert!(s.click("Stop waiting"), "stop waiting");
+    assert_eq!(s.app.waiting.iter().map(|w| &*w.id).collect::<Vec<_>>(), ["den"]);
+    assert!(s.app.dlg.is_none());
+}
+
+/// What turns while something loads gets every picture of the screen at first. If it goes on for long, or nobody is at the
+/// window, it takes few of them, and nothing else may keep the screen busy.
 #[test]
 fn a_wheel_turns_quietly() {
     let mut s = screen("waitadm", SIZE, false).unwrap();
     s.show();
-    let now = s.stage.now;
-    let next = s.stage.ui.due(now).unwrap() - now;
-    assert!((0.02..0.05).contains(&next), "{next}");
+    let wait = |s: &super::Screen| s.stage.ui.due(s.stage.now).unwrap() - s.stage.now;
+    let turn = |s: &mut super::Screen| {
+        for _ in 0..25 {
+            s.stage.now += 0.9;
+            s.stage.ui.frame(s.stage.now);
+        }
+    };
+    assert!(wait(&s) <= 0.0);
+    s.stage.ui.awake = false;
+    assert!((0.02..0.05).contains(&wait(&s)));
+    s.stage.ui.awake = true;
+    turn(&mut s);
+    assert!((0.02..0.05).contains(&wait(&s)));
     s.stage.ui.weak = true;
-    assert!(s.stage.ui.due(now).unwrap() - now > 0.05);
+    assert!(wait(&s) > 0.05);
+}
+
+/// Once everything has come to rest, no screen asks for another picture, except for what turns on and on. What only starts to
+/// move later doesn't ask for any until then.
+#[test]
+fn nothing_is_drawn_while_nothing_moves() {
+    for name in boards::ALL {
+        let mut s = screen(name, SIZE, false).unwrap();
+        let (from, mut n) = (s.stage.now, 0);
+        while s.stage.now < from + 30.0 {
+            let Some(d) = s.stage.ui.due(s.stage.now) else { break };
+            s.stage.now = d.max(s.stage.now + 1.0 / 60.0);
+            if s.stage.ui.sized(&mut s.app, s.stage.now) || s.stage.ui.stale {
+                s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+            }
+            s.stage.ui.frame(s.stage.now);
+            n += 1;
+        }
+        // A caret blinks about twice a second.
+        let caret = s.stage.ui.tree.nodes.iter().any(|n| n.is_field() && n.has(warble_ui::tree::flag::FOCUS));
+        let most = if caret { 100 } else { 40 };
+        assert!(s.stage.ui.goes_on() || n < most, "{name}: {n} pictures");
+    }
+}
+
+/// What follows the hand is where the hand is with the very next picture, and stays there.
+#[test]
+fn the_hand_is_followed_at_once() {
+    use warble_ui::{Button, Event, Point};
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.show();
+    let list = |s: &super::Screen| {
+        let i = s.stage.find("[id=messages]").unwrap();
+        let n = &s.stage.ui.tree.nodes[i];
+        (n.rect, n.reach.1, s.stage.ui.tree.keep[&n.id].scroll.1)
+    };
+    let frame = |s: &mut super::Screen| {
+        s.stage.now += 1.0 / 240.0;
+        s.stage.ui.frame(s.stage.now);
+        list(s).2
+    };
+    s.stage.event(&mut s.app, Event::Move(Point::new(800.0, 300.0)));
+    let was = frame(&mut s);
+    s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -37.0), false));
+    assert_eq!(frame(&mut s), was - 37.0);
+    assert_eq!(frame(&mut s), was - 37.0);
+    // The thumb of the scroll bar moves as far as the pointer does, and the list as much more as it is longer.
+    let (r, whole, at) = list(&s);
+    let (top, h) = warble_ui::draw::thumb(r.h, whole, at);
+    let on = Point::new(r.right() - 5.0, r.y + top + h / 2.0);
+    s.stage.event(&mut s.app, Event::Move(on));
+    frame(&mut s);
+    s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+    for n in 1..5 {
+        let to = on.y - 10.0 * n as f32;
+        s.stage.event(&mut s.app, Event::Move(Point::new(on.x, to)));
+        let now = frame(&mut s);
+        let thumb = r.y + warble_ui::draw::thumb(r.h, whole, now).0 + h / 2.0;
+        assert!((thumb - to).abs() < 0.5, "{thumb} {to}");
+        assert_eq!(frame(&mut s), now);
+    }
+}
+
+/// Of a long chat, only what is close to what can be seen is really there. Nobody may ever see the rest, however fast they
+/// scroll, and someone who has the screen read to them gets all of it.
+#[test]
+fn messages_far_away_are_never_seen() {
+    use warble_ui::stage::Stage;
+    use warble_ui::{Event, Point, Scene};
+    let (mut a, mut s) = (super::pace::app(), Stage::new(crate::sheet(), SIZE));
+    a.fit(SIZE);
+    let picture = |a: &mut crate::app::App, s: &mut Stage<_>| {
+        for _ in 0..4 {
+            if !s.ui.stale && !s.ui.sized(a, s.now) {
+                break;
+            }
+            s.ui.show(crate::view::main(a), s.now);
+        }
+        s.ui.frame(s.now);
+        s.ui.draw(&mut Scene::new(1.0), s.now);
+        let list = s.ui.place_of("messages").unwrap();
+        for n in s.ui.tree.nodes.iter().filter(|n| n.far) {
+            assert!(n.rect.bottom() <= list.y || n.rect.y >= list.bottom(), "{:?} {:?}", n.attr("id"), n.rect);
+        }
+        s.ui.tree.nodes.iter().filter(|n| n.far).count()
+    };
+    for _ in 0..4 {
+        s.now += 1.0;
+        picture(&mut a, &mut s);
+    }
+    assert!(picture(&mut a, &mut s) > 60);
+    s.event(&mut a, Event::Move(Point::new(800.0, 400.0)));
+    for i in 0..400 {
+        s.now += 1.0 / 60.0;
+        let by = [-300.0, -2500.0, 1200.0, -9000.0, 40_000.0, -6000.0, -90.0][i / 9 % 7];
+        if i % 3 == 0 {
+            s.event(&mut a, Event::Wheel(Point::new(0.0, by), i % 2 == 0));
+        }
+        if i % 50 == 20 {
+            s.ui.size.0 = SIZE.0 - (i % 4) as f32 * 120.0;
+            a.fit(s.ui.size);
+            s.ui.stale = true;
+        }
+        picture(&mut a, &mut s);
+    }
+    s.ui.told("Warble", 1.0);
+    assert_eq!(picture(&mut a, &mut s), 0);
+    assert!(a.away.is_empty());
+}
+
+/// Whatever moves takes as long on a fast screen as on a slow one, and is in the same place at the same time.
+#[test]
+fn everything_moves_by_time() {
+    use warble_ui::{Button, Event, Point};
+    let run = |rate: f64| {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.stage.now = 50.0;
+        s.show();
+        let list = |s: &super::Screen| {
+            let i = s.stage.find("[id=messages]").unwrap();
+            s.stage.ui.tree.keep[&s.stage.ui.tree.nodes[i].id].scroll.1
+        };
+        s.stage.ui.period = 1.0 / rate;
+        s.stage.event(&mut s.app, Event::Move(Point::new(800.0, 300.0)));
+        let (start, mut seen) = (s.stage.now, vec![]);
+        s.stage.ui.frame(start);
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -300.0), true));
+        let mut next = 0.05;
+        for i in 1..=(0.5 * rate) as usize {
+            s.stage.now = start + i as f64 / rate;
+            s.stage.ui.frame(s.stage.now);
+            if i as f64 / rate + 1e-9 >= next {
+                seen.push(list(&s));
+                next += 0.05;
+            }
+        }
+        assert!(s.stage.ui.due(s.stage.now).is_none_or(|d| d > s.stage.now), "{rate}: it still moves");
+        // A menu comes up in a few steps.
+        s.stage.event(&mut s.app, Event::Down(Button::Right, 1));
+        s.stage.event(&mut s.app, Event::Up(Button::Right));
+        s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        let at = s.stage.now;
+        let mut n = 0;
+        while s.stage.ui.due(s.stage.now).is_some_and(|d| d <= s.stage.now) {
+            n += 1;
+            s.stage.now = at + f64::from(n) / rate;
+            s.stage.ui.frame(s.stage.now);
+        }
+        (seen, s.stage.now - at)
+    };
+    let slow = run(60.0);
+    assert!(slow.0[0] > slow.0[4]);
+    for rate in [120.0, 240.0, 360.0] {
+        let fast = run(rate);
+        for (a, b) in slow.0.iter().zip(&fast.0) {
+            assert!((a - b).abs() < 1.0, "{rate}: {:?} {:?}", slow.0, fast.0);
+        }
+        assert!((slow.1 - fast.1).abs() < 0.03, "{rate}: {} {}", slow.1, fast.1);
+    }
 }
 
 /// Leaving full screen leads to where the stream was before the double click, though its first click already did something.
@@ -2088,4 +2671,1107 @@ fn names_come_out_from_behind_the_card() {
     s.show();
     let (list, card) = (rect(&s, ".sb-list"), rect(&s, ".sb-bot >> .note"));
     assert!(list.bottom() > card.y, "the end of {list:?} is not behind {card:?}");
+}
+
+/// The smallest window. Larger text makes it larger, so as much fits into it.
+const SMALLEST: (f32, f32) = (480.0, 480.0);
+
+/// The lines of text that run out of what they are in at the side, without dots at their end.
+fn cut_off(s: &super::Screen) -> Vec<String> {
+    use warble_ui::Rect;
+    use warble_ui::tree::NONE;
+    let ui = &s.stage.ui;
+    let nodes = &ui.tree.nodes;
+    let mut out = vec![];
+    for n in nodes.iter().filter(|n| !n.paras.is_empty() && n.style.visible) {
+        let mut seen = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+        let (mut at, mut counts) = (n, true);
+        loop {
+            if at.style.clips() && at.text.is_none() {
+                seen = seen.cross(&at.rect);
+                // Words in a box of one pixel are for screen readers, and a list that scrolls sideways has more to come.
+                counts &= at.rect.w > 1.5 && at.style.overflow[0] != warble_ui::style::Overflow::Scroll;
+            }
+            counts &= at.style.visible && at.style.opacity > 0.05;
+            if at.anchor.is_some() || at.parent == NONE {
+                break;
+            }
+            at = &nodes[at.parent as usize];
+        }
+        for p in n.paras.iter().filter(|_| counts) {
+            for l in &p.lines.lines {
+                let x = p.rect.x + warble_ui::layout::shift(p.align, p.rect.w, l.width);
+                let line = Rect::new(x, p.rect.y + l.top, l.width, l.height);
+                let wide = line.x < seen.x - 1.0 || line.right() > seen.right() + 1.0;
+                if wide && !line.cross(&seen).is_empty() {
+                    out.push(p.lines.text.get(l.range.clone()).unwrap_or_default().to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn words_fit_in_the_smallest_window() {
+    let mut cut = vec![];
+    for name in boards::ALL {
+        // What some of them click isn't there in a small window.
+        let Some(s) = screen(name, SMALLEST, false) else { continue };
+        cut.extend(cut_off(&s).into_iter().map(|t| format!("{name}: {t}")));
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+}
+
+/// The longest names there can be, in wide letters and without a space to break at, end with dots or wrap.
+#[test]
+fn long_names_fit() {
+    let names =
+        ["東京都渋谷区のゲーマー山田太郎と田中花子の部屋へようこそ皆様今日", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"];
+    for (long, size) in names.into_iter().flat_map(|n| [(n, SMALLEST), (n, (1000.0, 700.0))]) {
+        for board in ["asked", "askedback", "botdm", "dmwait", "findfiles", "full", "late", "main", "requestone"] {
+            let mut s = screen(board, size, false).unwrap();
+            let all: Vec<_> = s.app.people.keys().cloned().collect();
+            for u in all {
+                s.app.edit(&u).name = long.into();
+            }
+            for (_, r) in &mut s.app.rooms {
+                r.name = long.into();
+            }
+            s.show();
+            assert_eq!(cut_off(&s), Vec::<String>::new(), "{board} at {size:?}");
+            // Nothing is broken into single letters either.
+            for what in [".who >> time", ".title.t3"] {
+                let Some(i) = s.stage.find(what) else { continue };
+                let lines = s.stage.ui.tree.nodes[i].paras.iter().map(|p| p.lines.lines.len()).max();
+                assert!(lines.is_none_or(|n| n == 1), "{board} at {size:?}: {what} has {lines:?} lines");
+            }
+        }
+    }
+}
+
+/// What has the keyboard is never under a note that lies over the chat.
+#[test]
+fn the_focus_comes_out_from_under_a_note() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("unplug", SMALLEST, false).unwrap();
+    let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+    let note = rect(&s, ".toast");
+    let mut left = 99;
+    loop {
+        s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+        let ui = &s.stage.ui;
+        let i = ui.focus.and_then(|f| ui.tree.index(f)).unwrap();
+        let mut words = String::new();
+        ui.words(i, true, &mut words);
+        if words.contains("Share earlier messages") {
+            assert!(ui.tree.nodes[i].rect.y >= note.bottom(), "{:?} is under {note:?}", ui.tree.nodes[i].rect);
+            break;
+        }
+        left -= 1;
+        assert!(left > 0, "the button is never reached");
+    }
+}
+
+/// The first Tab on the first page leads to its button, and not to those of the window.
+#[test]
+fn the_first_tab_gets_started() {
+    use warble_ui::{Key, Mods, Press};
+    let mut s = screen("first", SIZE, false).unwrap();
+    s.key(Press { key: Key::Tab, plain: None, mods: Mods::default(), repeat: false, text: None });
+    let ui = &s.stage.ui;
+    let mut words = String::new();
+    ui.words(ui.focus.and_then(|f| ui.tree.index(f)).unwrap(), true, &mut words);
+    assert_eq!(words.trim(), "Get started");
+}
+
+/// A dialog that fills a low window has the same room above and below.
+#[test]
+fn tall_dialogs_stay_in_the_middle() {
+    for name in ["newdm", "reset", "recovery"] {
+        let s = screen(name, SMALLEST, false).unwrap();
+        let r = s.stage.ui.tree.nodes[s.stage.find("[role=dialog]").unwrap()].rect;
+        assert!((r.y - (SMALLEST.1 - r.bottom())).abs() <= 1.0, "{name}: {r:?}");
+    }
+}
+
+/// Buttons that are there once for each person say for whom they are.
+#[test]
+fn buttons_say_whom_they_are_for() {
+    for (board, all) in [
+        ("requests", &["Accept", "Delete"][..]),
+        ("knocks", &["Let in", "Don’t let in"]),
+        ("sdevices", &["Remove"]),
+        ("two", &["Quality", "Stop watching"]),
+    ] {
+        let s = screen(board, SIZE, false).unwrap();
+        let told = s.stage.ui.told("Warble", 1.0).nodes;
+        let same = told.iter().filter_map(|(_, n)| n.label()).find(|l| all.contains(l));
+        assert_eq!(same, None, "{board}");
+    }
+}
+
+/// For people who don't want things to move, every state stands still from the start.
+#[test]
+fn nothing_moves_with_reduced_motion() {
+    let mut moving = vec![];
+    for name in boards::ALL {
+        let mut s = screen(name, SIZE, false).unwrap();
+        s.app.prefs.calm = true;
+        s.show();
+        for _ in 0..3 {
+            s.stage.step(&mut s.app, |a| crate::view::main(a), 0.05);
+        }
+        if s.stage.ui.tree.moving || s.stage.ui.tree.turning {
+            moving.push(name);
+        }
+    }
+    assert!(moving.is_empty(), "{moving:?}");
+}
+
+/// The ring around what has the keyboard can be seen on all four sides, also at the edge of a list or of the window.
+#[test]
+fn the_focus_ring_is_whole() {
+    // A computer without any way to draw has nothing to show.
+    let Ok(mut gpu) = warble_ui::stage::gpu() else { return };
+    let size = (1000.0, 700.0);
+    for (board, what) in
+        [("main", "[aria-label=Close]"), ("main", ".sb-list >> .vp"), ("two", "[aria-label=Focus Bob]")]
+    {
+        let mut s = screen(board, size, false).unwrap();
+        s.app.prefs.calm = true;
+        let i = s.stage.find(what).unwrap();
+        let (id, r) = (s.stage.ui.tree.nodes[i].id, s.stage.ui.tree.nodes[i].rect);
+        (s.stage.ui.focus, s.stage.ui.ring) = (Some(id), true);
+        s.show();
+        let picture = s.stage.picture(&mut gpu, 1.0, warble_ui::Color::WHITE);
+        let blue = |x: f32, y: f32| {
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            let inside = x >= 0 && y >= 0 && x < size.0 as i32 && y < size.1 as i32;
+            inside && {
+                let p = picture.get_pixel(x as u32, y as u32).0;
+                i32::from(p[2]) - i32::from(p[0]) > 90
+            }
+        };
+        let c = r.center();
+        for (side, x, y, dx, dy) in [
+            ("left", r.x, c.y, 1.0, 0.0),
+            ("right", r.right(), c.y, 1.0, 0.0),
+            ("top", c.x, r.y, 0.0, 1.0),
+            ("bottom", c.x, r.bottom(), 0.0, 1.0),
+        ] {
+            let seen = (-3..=3).any(|n| blue(x + dx * n as f32, y + dy * n as f32));
+            assert!(seen, "{what} in {board} has no ring on the {side}");
+        }
+    }
+}
+
+/// A stream from a version that doesn't fit says so, but never over a picture that plays.
+#[test]
+fn a_stream_that_does_not_fit() {
+    struct Plays(u64);
+    impl warble_ui::el::Video for Plays {
+        fn serial(&self) -> u64 {
+            self.0
+        }
+        fn frame(&self) -> Option<warble_ui::el::Frame> {
+            None
+        }
+    }
+    let mut s = screen("watch", SIZE, false).unwrap();
+    for (unfit, pictures, says) in [(false, 0, false), (true, 0, true), (true, 1, false)] {
+        let bob = s.app.edit("bob").stream.as_mut().unwrap();
+        bob.unfit = unfit;
+        bob.video = Some(std::sync::Arc::new(Plays(pictures)));
+        s.show();
+        assert_eq!(
+            s.stage.find("Update Warble on both computers to watch this.").is_some(),
+            says,
+            "{unfit} {pictures}"
+        );
+    }
+}
+
+/// Only the pictures close to what is on the screen are opened, also after coming back from another chat.
+#[test]
+fn only_close_pictures_are_wanted() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..30 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    let wanted = |s: &super::Screen, id: &str| s.app.near.iter().any(|(_, m, _)| &**m == id);
+    s.app.near.clear();
+    s.show();
+    s.app.asks.push(warble_ui::Ask::ScrollEnd("messages".into()));
+    s.show();
+    s.show();
+    assert!(wanted(&s, "more29") && !wanted(&s, "o9") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    // Older messages come as it nears the top.
+    for _ in 0..4 {
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -50_000.0), true));
+        s.show();
+    }
+    assert!(wanted(&s, "o9") && !wanted(&s, "more29") && s.app.near.len() < 15, "{:?}", s.app.near);
+
+    let (here, other) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.dm(&other);
+    s.show();
+    assert!(!s.app.near.iter().any(|(c, ..)| *c == here));
+    s.app.go(&here);
+    s.show();
+    s.show();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+}
+/// A file goes to the chat that is open. One that is let go on the list of rooms was meant for another one.
+#[test]
+fn the_list_of_rooms_takes_no_files() {
+    for name in ["main", "rail"] {
+        let s = screen(name, SIZE, false).unwrap();
+        let takes = |what: &str| {
+            let r = s.stage.ui.tree.nodes[s.stage.find(what).unwrap()].rect;
+            s.stage.ui.takes_files(warble_ui::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0))
+        };
+        assert!(!takes(".side"), "{name}");
+        assert!(takes("[id=composer]"), "{name}");
+    }
+}
+
+/// Whoever could be mistaken for someone else has the same mark in every list that someone is picked from.
+#[test]
+fn a_namesake_is_marked_wherever_people_are_picked() {
+    for (board, list) in
+        [("main", ".sb-list"), ("hand", ".dlg"), ("newdm", ".dlg"), ("search", ".dlg"), ("ring", "[role=alertdialog]")]
+    {
+        let mut s = screen(board, SIZE, false).unwrap();
+        let what = format!("{list} >> New");
+        s.app.code_here = false;
+        for p in s.app.people.values_mut() {
+            p.fresh = false;
+        }
+        s.show();
+        assert!(s.stage.find(list).is_some(), "{board} has no {list}");
+        assert!(s.stage.find(&what).is_none(), "{board} marks people without a reason");
+        for p in s.app.people.values_mut() {
+            p.fresh = true;
+        }
+        s.show();
+        assert!(s.stage.find(&what).is_some(), "{board} doesn't mark them");
+    }
+}
+
+/// What a room's messages say about someone uses the name they have in that room.
+#[test]
+fn toasts_about_a_room_use_its_names() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (room, who) = (s.app.rooms[0].0.clone(), crate::model::Id::from("carol"));
+    s.app.rooms[0].1.nicks.push((who.clone(), "Caz from work".into(), None));
+    s.app.keep_out(&room, &who);
+    s.show();
+    assert!(s.stage.find("Caz from work wasn’t let in").is_some());
+}
+
+/// The card of someone in a room calls them by one name only.
+#[test]
+fn a_card_in_a_room_uses_its_names() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.rooms[0].1.nicks.push(("bob".into(), "Robert at work".into(), None));
+    s.show();
+    assert!(s.click(".sb-list >> Robert at work"));
+    s.show();
+    assert!(s.stage.find("[aria-label=Volume for Robert at work]").is_some());
+    assert!(s.stage.find("[aria-label=Mute Robert at work for me]").is_some());
+}
+
+/// The picture that is open by itself is asked for in its full size, and so are those next to it.
+#[test]
+fn an_open_picture_is_wanted_large() {
+    use crate::dialog::Dlg;
+    use crate::view::dialogs::looked_at;
+    let mut s = screen("image", SIZE, false).unwrap();
+    let Some(Dlg::Image { chat, msg, at }) = &s.app.dlg else { panic!("no picture is open") };
+    let open = (chat.clone(), msg.clone(), *at);
+    let all = looked_at(&s.app);
+    assert_eq!(all[0], open);
+    assert!(all.len() <= 3);
+    s.app.dlg = None;
+    s.show();
+    assert!(looked_at(&s.app).is_empty());
+}
+
+/// Pictures that are gone from the screen altogether aren't wanted any more either.
+#[test]
+fn pictures_that_are_gone_are_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.show();
+    let here = s.app.cur.clone();
+    assert!(s.app.near.iter().any(|(c, ..)| *c == here));
+    let all = std::mem::take(&mut s.app.chat_mut(&here).msgs);
+    s.show();
+    assert!(s.app.near.is_empty(), "{:?}", s.app.near);
+    s.app.chat_mut(&here).msgs = all;
+    s.show();
+    assert!(!s.app.near.is_empty());
+}
+
+/// Whoever jumps through a long chat leaves no pictures behind.
+#[test]
+fn a_jump_leaves_no_pictures_behind() {
+    use warble_ui::{Event, Point};
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    for n in 0..200 {
+        let mut m = s.app.chat("owls").unwrap().msgs[0].clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.app.shown = 400;
+    s.show();
+    assert!(s.stage.point(&mut s.app, "[id=messages]"));
+    for n in 0..40 {
+        let by = [-3000.0, -9000.0, 5000.0, -20_000.0, 30_000.0][n % 5];
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, by), true));
+        // As in a window: first everything is where it was scrolled to, and only then it is described again.
+        let now = 1000.0 + n as f64;
+        s.stage.ui.frame(now);
+        s.stage.ui.sized(&mut s.app, now);
+        s.show();
+        assert!(s.app.near.len() < 15, "{n}: {}", s.app.near.len());
+    }
+}
+
+/// The same for one that goes away and comes back far from the screen before anyone has looked.
+#[test]
+fn a_picture_that_comes_back_far_away_is_not_wanted() {
+    let mut s = screen("image", SIZE, false).unwrap();
+    s.app.dlg = None;
+    s.app.chat_mut("owls").msgs.retain(|m| &*m.id == "o9");
+    s.show();
+    let wanted = |s: &super::Screen| s.app.near.iter().any(|(_, m, _)| &**m == "o9");
+    assert!(wanted(&s));
+    let all = std::mem::take(&mut s.app.chat_mut("owls").msgs);
+    let gone = (s.view)(&s.app);
+    s.stage.ui.show(gone, 50.0);
+    let old = all[0].clone();
+    s.app.chat_mut("owls").msgs = all;
+    for n in 0..30 {
+        let mut m = old.clone();
+        m.id = format!("more{n}").into();
+        s.app.chat_mut("owls").msgs.push(m);
+    }
+    s.show();
+    assert!(!wanted(&s), "{:?}", s.app.near);
+}
+
+fn press(key: warble_ui::Key) -> warble_ui::Press {
+    warble_ui::Press { key, plain: None, mods: warble_ui::Mods::default(), repeat: false, text: None }
+}
+
+/// What a screen reader calls the element that has the keyboard.
+fn at(s: &super::Screen) -> String {
+    let all = s.stage.ui.told("Warble", 1.0);
+    let n = all.nodes.iter().find(|(id, _)| *id == all.focus).map(|(_, n)| n).unwrap();
+    n.label().unwrap_or_default().to_owned()
+}
+
+/// What a screen reader reads out by itself once this screen is there.
+fn aloud(s: &super::Screen) -> Vec<String> {
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let lines = all.iter().filter(|(_, n)| format!("{:?} {:?}", n.role(), n.live()) == "Article Some(Polite)");
+    lines.map(|(_, n)| n.label().unwrap_or_default().to_owned()).collect()
+}
+
+/// A call can be answered with the keyboard while a dialog is open, and the dialog still keeps everything behind it away.
+#[test]
+fn a_call_is_answered_over_a_dialog() {
+    let mut s = screen("ring", SIZE, false).unwrap();
+    s.app.dlg = Some(crate::dialog::Dlg::Quit);
+    s.show();
+    let mut all = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        s.key(press(warble_ui::Key::Tab));
+        all.insert(at(&s));
+    }
+    assert!(all.contains("Answer") && all.contains("Decline") && all.contains("Cancel"), "{all:?}");
+    assert!(!all.contains("Settings") && !all.contains("Invite"), "{all:?}");
+}
+
+/// The words that bring someone back aren't read aloud when their dialog opens. The arrow keys go through them.
+#[test]
+fn secret_words_are_not_read_aloud() {
+    use warble_ui::Key;
+    let mut s = screen("code", SIZE, false).unwrap();
+    s.app.seed = (1..=24).map(|i| format!("word{i}")).collect::<Vec<_>>().into();
+    let words = s.app.seed.clone();
+    s.app.dlg = Some(crate::dialog::Dlg::recovery(None));
+    s.show();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let plain = all.iter().filter(|(_, n)| format!("{:?}", n.role()) == "Label").filter_map(|(_, n)| n.value());
+    let plain: Vec<_> = plain.filter(|v| words.iter().any(|w| v.contains(w.as_str()))).collect();
+    assert!(plain.is_empty(), "{plain:?}");
+    let first = format!("1 {}", words[0]);
+    let mut left = 12;
+    while at(&s) != first {
+        s.key(press(Key::Tab));
+        left -= 1;
+        assert!(left > 0, "no way to the words");
+    }
+    s.key(press(Key::Right));
+    assert_eq!(at(&s), format!("2 {}", words[1]));
+}
+
+/// A new message is read out once, and not again when a dialog closes or only its time or a reaction changes.
+#[test]
+fn a_message_is_read_out_once() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    s.show();
+    let chat = s.app.cur.clone();
+    aloud(&s);
+    let write = |s: &mut super::Screen, id: &str| {
+        s.app.chat_mut(&chat).msgs.push(super::say(id, "bob", super::at(0, 23, 0), id));
+        s.show();
+    };
+    write(&mut s, "one");
+    let heard = aloud(&s);
+    assert!(heard.len() == 1 && heard[0].ends_with("one"), "{heard:?}");
+    // It stays what was read out last, so nothing is said again.
+    assert_eq!(aloud(&s), heard);
+    s.app.dlg = Some(crate::dialog::Dlg::Quit);
+    s.show();
+    assert!(aloud(&s).is_empty());
+    s.app.dlg = None;
+    s.show();
+    assert!(aloud(&s).is_empty(), "{:?}", aloud(&s));
+    // What came while the dialog was open is read after it, all of it.
+    s.app.dlg = Some(crate::dialog::Dlg::Quit);
+    s.show();
+    aloud(&s);
+    write(&mut s, "two");
+    write(&mut s, "three");
+    s.app.dlg = None;
+    s.show();
+    let heard = aloud(&s);
+    assert!(heard.len() == 2 && heard[0].ends_with("two") && heard[1].ends_with("three"), "{heard:?}");
+    s.app.chat_mut(&chat).msgs.last_mut().unwrap().text = "three, edited".into();
+    s.show();
+    assert!(aloud(&s).is_empty(), "{:?}", aloud(&s));
+}
+
+/// Every step of the setup puts the keyboard on its page, which has the step's name.
+#[test]
+fn each_step_says_what_it_is() {
+    use crate::view::setup::Step;
+    let mut s = screen("name", SIZE, false).unwrap();
+    for (to, name) in [(Step::Mic, "Say something"), (Step::Reach, "Stay within reach"), (Step::Back, "Welcome back")] {
+        let mut c = warble_ui::Cx::default();
+        s.app.setup_step(&mut c, to);
+        s.stage.wish(&mut s.app, c.asks);
+        s.show();
+        assert_eq!(at(&s), name);
+    }
+}
+
+/// Going to a message with the keyboard puts it there, where it can be seen.
+#[test]
+fn a_jump_takes_the_keyboard_along() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    s.show();
+    let chat = s.app.cur.clone();
+    let m = s.app.chat(&chat).unwrap().msgs.iter().find(|m| m.notice.is_none()).unwrap().id.clone();
+    for keyboard in [false, true] {
+        s.key(press(warble_ui::Key::Tab));
+        let was = s.stage.ui.focus;
+        let mut c = warble_ui::Cx { keyboard, ..warble_ui::Cx::default() };
+        s.app.jump(&mut c, &chat, &m);
+        c.asks.append(&mut s.app.asks);
+        s.stage.wish(&mut s.app, c.asks);
+        s.show();
+        let there = s.stage.find(&format!("[id=m-{m}]")).map(|i| s.stage.ui.tree.nodes[i].id);
+        assert_eq!(s.stage.ui.focus, if keyboard { there } else { was });
+        assert!(s.stage.ui.ring);
+    }
+    // From another chat, too, although that one would put it in its message box.
+    s.app.go(&crate::app::dm("alice"));
+    s.app.asks.clear();
+    s.show();
+    let mut c = warble_ui::Cx { keyboard: true, ..warble_ui::Cx::default() };
+    s.app.jump(&mut c, &chat, &m);
+    c.asks.append(&mut s.app.asks);
+    s.stage.wish(&mut s.app, c.asks);
+    s.show();
+    let n = s.stage.ui.tree.index(s.stage.ui.focus.unwrap()).unwrap();
+    assert_eq!(s.stage.ui.tree.nodes[n].attr("id"), Some(format!("m-{m}").as_str()));
+}
+
+/// Tab goes to the choice that is picked, and on to whatever comes after all of them.
+#[test]
+fn choices_take_one_tab() {
+    let mut s = screen("slook", SIZE, false).unwrap();
+    let mut all = vec![];
+    for _ in 0..60 {
+        s.key(press(warble_ui::Key::Tab));
+        let ui = &s.stage.ui;
+        let n = &ui.tree.nodes[ui.tree.index(ui.focus.unwrap()).unwrap()];
+        if n.attr("role") == Some("radio") {
+            assert_eq!(n.attr("aria-checked"), Some("true"), "{}", at(&s));
+            all.push(at(&s));
+        }
+    }
+    assert!(all.len() >= 2, "{all:?}");
+}
+
+/// A note with a button stays while someone is at it, and goes when they leave.
+#[test]
+fn a_note_waits_for_whoever_is_at_it() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.menu = None;
+    s.app.toasts.clear();
+    s.app.toast("Blocked").button = Some(("Undo".into(), crate::app::act(|_, _| {})));
+    s.show();
+    let mut left = 80;
+    while at(&s) != "Undo" {
+        s.key(press(warble_ui::Key::Tab));
+        left -= 1;
+        assert!(left > 0, "no way to the button");
+    }
+    s.app.now += 60.0;
+    assert!(!s.app.old_toasts() && s.app.toasts.len() == 1);
+    s.key(press(warble_ui::Key::Tab));
+    s.app.now += 3.0;
+    assert!(s.app.old_toasts() && s.app.toasts.is_empty());
+}
+
+/// Less motion follows the system until someone chooses.
+#[test]
+fn motion_follows_the_system() {
+    let mut a = screen("slook", SIZE, false).unwrap().app;
+    let mut seen = vec![a.calm()];
+    a.calm_system = true;
+    seen.push(a.calm());
+    let mut s = super::Screen::new(a, SIZE, crate::view::main);
+    assert!(s.stage.find(".calm").is_some());
+    assert!(s.click("[aria-label=Reduce motion]"));
+    seen.push(s.app.calm());
+    s.app.calm_system = false;
+    assert!(s.click("[aria-label=Reduce motion]"));
+    seen.push(s.app.calm());
+    assert_eq!(seen, [false, true, false, true]);
+}
+
+/// Who reacted isn't only shown to the mouse.
+#[test]
+fn a_reaction_says_whose_it_is() {
+    let s = screen("main", SIZE, false).unwrap();
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let n = all.iter().find(|(_, n)| n.label() == Some("👍 3")).unwrap();
+    assert_eq!(n.1.description(), Some("Bob, Dave and 1 more"));
+}
+
+/// The code for a bot is as quiet as the recovery code, and neither stays in the clipboard's history.
+#[test]
+fn a_bots_code_is_a_secret() {
+    use warble_ui::{Ask, Key};
+    let mut s = screen("botcode", SIZE, false).unwrap();
+    let code = "K7QM-4TXR-9WBN";
+    let all = s.stage.ui.told("Warble", 1.0).nodes;
+    let plain = |n: &str| n == "Label";
+    assert!(!all.iter().any(|(_, n)| plain(&format!("{:?}", n.role())) && n.value().is_some_and(|v| v.contains(code))));
+    let mut left = 12;
+    while at(&s) != code {
+        s.key(press(Key::Tab));
+        left -= 1;
+        assert!(left > 0, "no way to the code");
+    }
+    s.stage.left.clear();
+    assert!(s.click("Copy"));
+    assert!(s.stage.left.iter().any(|a| matches!(a, Ask::CopySecret(t) if t == code)));
+    assert!(!s.stage.left.iter().any(|a| matches!(a, Ask::Copy(_))));
+    // What was typed for it, and a passphrase, are copied in the same way. A message isn't.
+    let mods =
+        warble_ui::Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Default::default() };
+    for (name, hides) in [("words", true), ("main", false)] {
+        let mut s = screen(name, SIZE, false).unwrap();
+        s.app.menu = None;
+        s.show();
+        assert!(s.stage.ui.focus_on(if hides { "first" } else { "composer" }, false, 0.0));
+        s.stage.event(&mut s.app, warble_ui::Event::Text("abandon".into()));
+        s.show();
+        for key in ['a', 'c'] {
+            s.key(warble_ui::Press { mods, plain: Some(key), ..press(Key::Char(key.to_string())) });
+        }
+        let secret = s.stage.left.iter().any(|a| matches!(a, Ask::CopySecret(t) if t == "abandon"));
+        let open = s.stage.left.iter().any(|a| matches!(a, Ask::Copy(t) if t == "abandon"));
+        assert_eq!((secret, open), (hides, !hides), "{name}");
+    }
+}
+
+/// What is being written stays in its chat, and so does the way back through it.
+#[test]
+fn each_chat_has_its_own_message_box() {
+    use warble_ui::{Event, Key, Mods, Press};
+    let undo = || {
+        let mods = Mods { ctrl: !cfg!(target_os = "macos"), meta: cfg!(target_os = "macos"), ..Mods::default() };
+        Press { key: Key::Char("z".into()), plain: Some('z'), mods, repeat: false, text: None }
+    };
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (here, there) = (s.app.cur.clone(), s.app.dms[0].clone());
+    let drafts = |s: &super::Screen| [&here, &there].map(|id| s.app.chat(id).map_or("", |c| &c.draft).to_owned());
+    s.app.chat_mut(&here).draft.clear();
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Text("for the room".into()));
+    s.show();
+    s.app.go(&there);
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.key(undo());
+    assert_eq!(drafts(&s), ["for the room", ""], "there is nothing to take back here");
+    s.stage.event(&mut s.app, Event::Text("for one".into()));
+    s.show();
+    s.key(undo());
+    assert_eq!(drafts(&s), ["for the room", ""]);
+    s.stage.event(&mut s.app, Event::Text("for one".into()));
+    s.show();
+    s.app.go(&here);
+    s.show();
+    assert!(s.click("[id=composer]"));
+    s.stage.event(&mut s.app, Event::Text("!".into()));
+    s.show();
+    assert_eq!(drafts(&s), ["for the room!", "for one"]);
+}
+
+/// Someone looks something up in another chat while they change a message.
+#[test]
+fn a_change_waits_while_another_chat_is_open() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let (here, there) = (s.app.cur.clone(), s.app.dms[0].clone());
+    s.app.chat_mut(&here).msgs.push(super::say("mine", super::ME, super::at(0, 23, 0), "see you at nine"));
+    s.app.edit_message(&mut warble_ui::Cx::default(), &here, &"mine".into());
+    s.show();
+    assert!(s.click("[id=edit]"));
+    s.stage.event(&mut s.app, warble_ui::Event::Text(", or ten".into()));
+    s.show();
+    let edit = |s: &super::Screen| s.app.chat(&here).and_then(|c| c.edit.clone());
+    let was = edit(&s);
+    assert!(was.as_ref().is_some_and(|(_, t)| t.contains(", or ten")), "{was:?}");
+    s.app.go(&there);
+    s.show();
+    assert!(s.stage.find("[id=edit]").is_none());
+    s.app.go(&here);
+    s.show();
+    assert!(s.stage.find("[id=edit]").is_some());
+    assert_eq!(edit(&s), was);
+}
+
+/// The backup doesn't hold the recovery code, and one that nobody has written down can't open anything.
+#[test]
+fn a_backup_asks_for_the_code_first() {
+    use crate::dialog::Dlg;
+    let mut s = screen("srecovery", SIZE, false).unwrap();
+    let open = || Some(Dlg::Export { history: false, pass: None, see: false });
+    (s.app.code_here, s.app.code_saved, s.app.dlg) = (true, false, open());
+    s.show();
+    assert!(s.stage.find("Save file").is_none());
+    assert!(s.click("Save recovery code"));
+    assert!(!matches!(s.app.dlg, None | Some(Dlg::Export { .. })), "it shows the code or asks for the password first");
+    (s.app.code_saved, s.app.dlg) = (true, open());
+    s.show();
+    assert!(s.stage.find("Save recovery code").is_none() && s.stage.find("Save file").is_some());
+}
+
+/// A magnifier or voice control hears where things are after they were scrolled, and then is left in peace.
+#[test]
+fn what_was_scrolled_is_told_again() {
+    let mut s = screen("slook", (1200.0, 500.0), false).unwrap();
+    let mut places = warble_ui::a11y::Places::default();
+    let row = |s: &super::Screen| {
+        let all = s.stage.ui.told("Warble", 1.0).nodes;
+        all.iter().find(|(_, n)| n.label() == Some("Connection")).and_then(|(_, n)| n.bounds()).unwrap()
+    };
+    places.told(s.stage.ui.places());
+    let mut told = row(&s);
+    places.drawn(s.stage.ui.places(), 0.0);
+    assert_eq!(places.due(), f64::INFINITY, "nothing has moved");
+    assert!(s.stage.point(&mut s.app, "Devices"));
+    s.stage.event(&mut s.app, warble_ui::Event::Wheel(warble_ui::Point::new(0.0, 5000.0), true));
+    // Like the window does it, with a picture every 16 ms and no new description.
+    let mut times = 0;
+    for i in 0..120 {
+        let now = 100.0 + f64::from(i) * 0.016;
+        s.stage.ui.frame(now);
+        places.drawn(s.stage.ui.places(), now);
+        if places.due() <= now {
+            places.told(s.stage.ui.places());
+            (told, times) = (row(&s), times + 1);
+        }
+    }
+    assert!(told.height() > 20.0, "{told:?}");
+    assert_eq!(told, row(&s));
+    assert_eq!(places.due(), f64::INFINITY);
+    assert!((1..6).contains(&times), "{times} times");
+}
+
+/// What comes over the window stands in the middle of what is beside the sidebar, and of the window where there is none.
+#[test]
+fn notices_stand_in_the_middle() {
+    let all = [("main", 264.0), ("rail", 52.0), ("slook", 264.0), ("watch", 0.0), ("share", 0.0), ("first", 0.0)];
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, side) in all {
+            let mut s = screen(name, size, false).unwrap_or_else(|| panic!("{name}"));
+            s.app.toast("This PC was signed out").until = None;
+            if name == "watch" {
+                s.app.full = Some("bob".into());
+            }
+            if name != "first" {
+                s.app.ringing = Some("bob".into());
+            }
+            s.show();
+            let side = if size == SIZE { side } else { f32::min(side, 52.0) };
+            let middle = (side + size.0) / 2.0;
+            for what in [".toast", ".toasts >> .toast"] {
+                let i = s.stage.find(what).unwrap_or_else(|| panic!("{name} has no {what}"));
+                let r = s.stage.ui.tree.nodes[i].rect;
+                assert!((r.center().x - middle).abs() <= 1.0, "{name} at {size:?}: {what} {r:?}, not {middle}");
+            }
+        }
+    }
+}
+
+/// A notice keeps its place when a dialog under it closes. The next one stands where it belongs by then.
+#[test]
+fn a_notice_does_not_jump() {
+    let mut s = screen("share", SIZE, false).unwrap();
+    let middle = |s: &super::Screen| s.stage.ui.tree.nodes[s.stage.find(".toast").unwrap()].rect.center().x;
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0);
+    s.app.dlg = None;
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.show();
+    assert!((middle(&s) - SIZE.0 / 2.0).abs() <= 1.0, "it jumped");
+    s.app.toggle_rail();
+    s.app.toasts.clear();
+    s.show();
+    s.app.toast("Copied");
+    s.show();
+    assert!((middle(&s) - (SIZE.0 + 264.0) / 2.0).abs() <= 1.0, "the next one");
+    s.stage.ui.size = (480.0, 480.0);
+    s.show();
+    assert!((middle(&s) - (480.0 + 52.0) / 2.0).abs() <= 1.0, "it goes along with the window");
+}
+
+/// The list of what can be picked lines up with its button, and stays in the window.
+#[test]
+fn a_list_hangs_on_its_button() {
+    for size in [SIZE, (480.0, 480.0)] {
+        for (name, left) in [("share", true), ("botyou", true), ("svoice", false)] {
+            let mut s = screen(name, size, false).unwrap();
+            let rect = |s: &super::Screen, what: &str| s.stage.ui.tree.nodes[s.stage.find(what).expect("it")].rect;
+            let b = rect(&s, ".pick");
+            assert!(s.click(".pick"));
+            s.show();
+            let m = rect(&s, ".menu");
+            let off = if left { m.x - b.x } else { m.right() - b.right() };
+            assert!(off.abs() <= 1.0, "{name} at {size:?}: {m:?} at {b:?}");
+            assert!((m.y - b.bottom() - 6.0).abs() <= 1.0 || (b.y - m.bottom() - 6.0).abs() <= 1.0, "{m:?} at {b:?}");
+            assert!(m.x >= 8.0 && m.y >= 8.0 && m.right() <= size.0 - 8.0 && m.bottom() <= size.1 - 8.0, "{m:?}");
+        }
+    }
+}
+
+/// On a computer without a browser the link can still be taken elsewhere, and trying again doesn't pile up notices.
+#[test]
+fn a_link_that_nothing_opens() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for url in ["https://example.org/1", "https://example.org/2"] {
+        warble_ui::window::Program::unopened(&mut s.app, url.into());
+    }
+    s.show();
+    assert_eq!(s.app.toasts.iter().filter(|t| t.text == "No browser opened").count(), 1);
+    assert!(s.click("Copy link"));
+    let copied = |a: &warble_ui::Ask| matches!(a, warble_ui::Ask::Copy(t) if t == "https://example.org/2");
+    assert!(s.stage.left.iter().any(copied));
+}
+
+/// What a browser still works on is sent as it is, but not without a word.
+#[test]
+fn a_file_that_is_still_being_downloaded() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    let before = s.app.toasts.len();
+    s.app.half_there(&["/a/party.zip".into(), "/a/notes.txt".into()]);
+    assert_eq!(s.app.toasts.len(), before);
+    s.app.half_there(&["/a/notes.txt".into(), "/a/Map.zip.CRDOWNLOAD".into(), "/a/b.part".into()]);
+    assert_eq!(s.app.toasts.len(), before + 1);
+    assert!(s.app.toasts.iter().any(|t| t.text == "Map.zip.CRDOWNLOAD is still being downloaded"));
+}
+
+/// A line of pixels, one wide, that an edge cuts in half: from left to right, and from top to bottom.
+struct Half([f32; 2], [f32; 2]);
+
+impl Half {
+    fn contains(&self, x: u32, y: u32) -> bool {
+        let within = |at: u32, [from, to]: [f32; 2]| (from..to).contains(&(at as f32 + 0.5));
+        within(x, self.0) && within(y, self.1)
+    }
+}
+
+/// Where the edge of something lies right in the middle of pixels. Whether they belong to it is up to who draws them, so
+/// either is right.
+fn half_pixels(scene: &warble_ui::paint::Scene) -> Vec<Half> {
+    use warble_ui::paint::kind;
+    let half = |e: f32| (e.fract() - 0.5).abs() < 0.001;
+    let mut all = vec![];
+    // A picture or video with room beside it begins and ends inside its shape.
+    let inner = scene.shapes.iter().filter(|s| matches!(s.kind, kind::PICTURE | kind::VIDEO)).map(|s| {
+        let ([x, y, w, h], [u, v, du, dv]) = (s.rect, s.uv);
+        [x - w * u / du, y - h * v / dv, w / du, h / dv]
+    });
+    for [x, y, w, h] in scene.shapes.iter().map(|s| s.rect).chain(inner) {
+        let (wide, high) = ([x.floor(), (x + w).ceil()], [y.floor(), (y + h).ceil()]);
+        all.extend([y, y + h].into_iter().filter(|e| half(*e)).map(|e| Half(wide, [e.floor(), e.ceil()])));
+        all.extend([x, x + w].into_iter().filter(|e| half(*e)).map(|e| Half([e.floor(), e.ceil()], high)));
+    }
+    all
+}
+
+/// The first pictures of a start are drawn by the processor. Nobody may see when the graphics card takes over.
+#[test]
+fn the_processor_draws_the_same() {
+    let Ok(mut gpu) = warble_ui::stage::gpu() else { return };
+    let mut soft = warble_ui::soft::Soft::default();
+    let mut wrong = vec![];
+    for (name, dark, scale) in boards::ALL.iter().flat_map(|n| [(n, false, 1.0), (n, true, 1.5)]) {
+        let mut s = screen(name, SIZE, dark).unwrap();
+        let back = warble_ui::Color::from_hex(if dark { "1f1e1d" } else { "faf9f5" }).unwrap();
+        let Some(ours) = s.stage.soft_picture(&mut soft, scale, back) else { continue };
+        let card = s.stage.picture(&mut gpu, scale, back);
+        let mut scene = warble_ui::paint::Scene::new(scale);
+        s.stage.ui.draw(&mut scene, s.stage.now);
+        let halves = half_pixels(&scene);
+        let far = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+        let (mut off, mut worst) = (0, 0);
+        for ((x, y, a), b) in ours.enumerate_pixels().zip(card.pixels()) {
+            let d = a.0.iter().zip(&b.0).map(far).max().unwrap_or(0);
+            if d > 3 && !halves.iter().any(|h| h.contains(x, y)) {
+                (off, worst) = (off + 1, worst.max(d));
+            }
+        }
+        // Cards don't round every corner alike: Windows' own stand-in for one differs in up to thirteen pixels of a picture.
+        if off > 20 {
+            if let Some(to) = std::env::var_os("WARBLE_PICTURES") {
+                let to = std::path::Path::new(&to);
+                ours.save(to.join(format!("{name}-{dark}-ours.png"))).unwrap();
+                card.save(to.join(format!("{name}-{dark}-card.png"))).unwrap();
+            }
+            wrong.push(format!("{name}, dark {dark}: {off} pixels, by up to {worst}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Names as long as they can be, for everyone and everything.
+fn with_long_names(name: &str, size: (f32, f32)) -> super::Screen {
+    let mut s = screen(name, size, false).unwrap_or_else(|| panic!("{name}"));
+    let long = "WWWWWWWW WWWWWWWW WWWWWWWW WWWWW";
+    for u in s.app.people.keys().cloned().collect::<Vec<_>>() {
+        s.app.edit(&u).name = long.into();
+    }
+    for (_, r) in &mut s.app.rooms {
+        r.name = long.into();
+    }
+    s.show();
+    s
+}
+
+type Node = warble_ui::tree::Node<crate::app::App>;
+
+/// What an element is in, from the inside out, and itself first.
+fn around(nodes: &[Node], i: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(i), |i| {
+        Some(nodes[*i].parent).filter(|p| *p != warble_ui::tree::NONE).map(|p| p as usize)
+    })
+}
+
+/// The box around the letters of a line, without the room above and below them.
+fn letters(n: &Node) -> Vec<warble_ui::Rect> {
+    let mut all = vec![];
+    for p in &n.paras {
+        for l in p.lines.lines.iter().filter(|l| l.width >= 1.0) {
+            let by = warble_ui::layout::shift(p.align, p.rect.w, l.width);
+            let size = l.glyphs.iter().map(|g| g.size).fold(0.0, f32::max);
+            let top = p.rect.y + l.baseline - size * 0.72;
+            all.push(warble_ui::Rect::new(p.rect.x + by, top, l.width, size * 0.72));
+        }
+    }
+    all
+}
+
+/// Words stand in the middle of their button and stay inside it, and a box that comes over the window stands in the
+/// middle of it.
+fn out_of_line(s: &super::Screen) -> Vec<String> {
+    use warble_ui::style::{Display, Position};
+    let nodes = &s.stage.ui.tree.nodes;
+    let mut bad = vec![];
+    for (i, n) in nodes.iter().enumerate() {
+        let gone = |a: usize| !nodes[a].style.visible || nodes[a].style.display == Display::None;
+        if !n.seen || n.rect.w < 2.0 || around(nodes, i).any(gone) {
+            continue;
+        }
+        if n.classes.contains(&warble_ui::css::atom("dlg")) {
+            let off = n.rect.center().x - s.stage.ui.size.0 / 2.0;
+            if off.abs() > 1.0 {
+                bad.push(format!("a dialog is {off} from the middle"));
+            }
+        }
+        // Only what has one line, as longer texts have their own room around them.
+        if n.tag != "button" || n.rect.h > 44.0 || n.style.background.is_clear() && n.style.shadows.is_empty() {
+            continue;
+        }
+        let inside = (0..nodes.len()).filter(|k| {
+            around(nodes, *k).take_while(|a| nodes[*a].style.position != Position::Absolute).any(|a| a == i)
+        });
+        let all: Vec<_> = inside.flat_map(|k| letters(&nodes[k])).collect();
+        let most = |f: fn(&warble_ui::Rect) -> f32| all.iter().map(f).fold(f32::MIN, f32::max);
+        if all.is_empty() {
+            continue;
+        }
+        let up = (most(|l| l.bottom()) - most(|l| -l.y)) / 2.0 - n.rect.center().y;
+        let (left, right) = (-most(|l| -l.x) - n.rect.x, n.rect.right() - most(|l| l.right()));
+        if up.abs() > 1.5 || left < 0.0 || right < 0.0 {
+            bad.push(format!("{:?} {:?}: {up} {left} {right}", n.attr("aria-label"), n.rect));
+        }
+    }
+    bad
+}
+
+#[test]
+fn nothing_stands_out_of_line() {
+    let mut all = vec![];
+    for size in [SIZE, SMALLEST] {
+        for name in super::boards::ALL {
+            let Some(s) = screen(name, size, false) else { continue };
+            all.extend(out_of_line(&s).into_iter().map(|l| format!("{name} at {size:?}: {l}")));
+        }
+    }
+    assert!(all.is_empty(), "{all:#?}");
+}
+
+#[test]
+fn a_long_name_takes_one_line() {
+    let size = (1000.0, 700.0);
+    for (name, whole, most) in
+        [("newdm", ".mi", 42.0), ("botcmd", ".sugg >> .mh", 30.0), ("live", ".in3 >> .who", 20.0)]
+    {
+        let s = with_long_names(name, size);
+        let r = s.stage.ui.tree.nodes[s.stage.find(whole).unwrap_or_else(|| panic!("{name}"))].rect;
+        assert!(r.h <= most + 1.0, "{name}: {r:?}");
+    }
+    // The names of those who watch go on in the next line, and the menu stays as wide as it is.
+    let mut s = with_long_names("sharing", size);
+    assert!(s.click(".live"));
+    let m = s.stage.ui.tree.nodes[s.stage.find(".menu").unwrap()].rect;
+    assert!(m.w < 300.0, "{m:?}");
+}
+
+#[test]
+fn a_menu_goes_when_the_window_changes() {
+    for name in ["account", "roommenu", "sharemenu", "updmenu"] {
+        let mut s = screen(name, SIZE, false).unwrap();
+        assert!(s.stage.find(".menu").is_some(), "{name}");
+        s.show();
+        assert!(s.stage.find(".menu").is_some(), "{name} closed by itself");
+        s.stage.ui.size = (1000.0, 700.0);
+        s.show();
+        assert!(s.stage.find(".menu").is_none(), "{name} stands where its button was");
+    }
+}
+
+#[test]
+fn what_stands_below_each_other_begins_at_one_edge() {
+    let s = screen("linkwords", SIZE, false).unwrap();
+    let nodes = &s.stage.ui.tree.nodes;
+    let left = |what: &str| {
+        let i = s.stage.find(what).unwrap_or_else(|| panic!("{what}"));
+        let b = around(nodes, i).find(|a| nodes[*a].tag == "button").unwrap();
+        nodes[b].kids.iter().map(|k| &nodes[*k as usize]).find(|k| k.rect.w > 1.0).map_or(0.0, |k| k.rect.x)
+    };
+    let edge = nodes[s.stage.find(".stp").unwrap()].rect.x;
+    assert!((left("Scan the QR code instead") - edge).abs() < 1.0, "{} {edge}", left("Scan the QR code instead"));
+}
+
+#[test]
+fn a_time_stays_in_one_line() {
+    for w in [1000.0, 1100.0, 1200.0, 1300.0] {
+        let s = screen("notices", (w, 800.0), false).unwrap();
+        for n in s.stage.ui.tree.nodes.iter().filter(|n| n.seen) {
+            for p in &n.paras {
+                for l in &p.lines.lines {
+                    let t = p.lines.text.get(l.range.clone()).unwrap_or("").trim();
+                    assert!(t != "PM" && t != "AM", "{w}");
+                }
+            }
+        }
+    }
+}
+
+/// Files show in the order in which they were added, whichever of them could be opened first.
+#[test]
+fn files_keep_their_order() {
+    use crate::model::Pending;
+    let mut a = screen("main", SIZE, false).unwrap().app;
+    let id = a.cur.clone();
+    let file = |n: &str, opening| Pending { name: n.into(), path: n.into(), opening, ..Pending::default() };
+    let all = ["c.png", "a.zip", "b.mp4", "d.png"];
+    a.chat_mut(&id).files.clear();
+    a.attach(&id, all[..3].iter().map(|n| file(n, true)).collect());
+    a.attach(&id, vec![file(all[3], true)]);
+    for n in ["d.png", "a.zip", "c.png", "b.mp4"] {
+        a.chat_mut(&id).opened(&file(n, false));
+    }
+    let files = &a.chat(&id).unwrap().files;
+    assert!(files.iter().all(|f| !f.opening));
+    assert_eq!(files.iter().map(|f| &*f.name).collect::<Vec<_>>(), all);
+}
+
+/// A hit opens its chat at the message. One that isn't loaded here is asked for first.
+#[test]
+fn search_goes_to_the_message() {
+    use warble_ui::{Key, Mods, Press};
+    let enter = || Press { key: Key::Enter, plain: None, mods: Mods::default(), repeat: false, text: None };
+    let mut s = screen("findroom", SIZE, false).unwrap();
+    let sent = Rc::new(RefCell::new(vec![]));
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let room = s.app.cur.clone();
+    assert!(s.click("[id=first]"));
+    s.key(enter());
+    let hit = s.app.hit.as_ref().expect("nothing is lit up").0.clone();
+    assert!(s.app.chat(&room).unwrap().msg(&hit).unwrap().text.to_lowercase().contains("soup"));
+    assert!(!sent.borrow().iter().any(|c| matches!(c, crate::cmd::Cmd::Around { .. })));
+
+    let mut s = screen("findroom", SIZE, false).unwrap();
+    let into = sent.clone();
+    s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+    let old = s.app.chat_mut(&room).msgs.iter().position(|m| m.id == hit).unwrap();
+    let old = s.app.chat_mut(&room).msgs.remove(old);
+    s.app.found = vec![(room.clone(), old)];
+    assert!(s.click("[id=first]"));
+    s.key(enter());
+    let asked = sent
+        .borrow()
+        .iter()
+        .any(|c| matches!(c, crate::cmd::Cmd::Around { chat, msg } if (chat, msg) == (&room, &hit)));
+    assert!(asked && s.app.seek.is_some(), "it isn't asked for");
 }

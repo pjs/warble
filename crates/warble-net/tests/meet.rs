@@ -78,13 +78,39 @@ async fn behind_a_router() {
     println!("called back after {:?}", [one.await.unwrap(), two.await.unwrap()]);
     door.close().await;
 
+    // Nobody was given this link just now, so the door looks rarely. Someone knocks right after it has looked and gives up
+    // before it looks again. Whoever keeps knocking is called at the next look.
+    pretend::meet_soon();
+    let door = a.open_door(random(), word, &[], false, true).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (lead, at) = (Lead { door: door.key, word }, door.at());
+    let r = b.knock(&lead, &at, false, true, false, Duration::from_secs(4)).await;
+    assert!(r.is_err(), "the door hasn't looked yet");
+    let comes = tokio::spawn(visit(b.clone(), lead, at, false, b"patient"));
+    assert_eq!(hears(&mut inc).await, b"patient");
+    let took = comes.await.unwrap();
+    println!("at an old link after {took:?}");
+    assert!(took < Duration::from_secs(16), "{took:?}");
+    door.close().await;
+
     // With a relay nobody waits for that.
     let door = a.open_door(random(), word, &[], true, true).await.unwrap();
     at_relay(&door).await;
-    let visit = tokio::spawn(visit(b, Lead { door: door.key, word }, door.at(), true, b"three"));
+    let comes = tokio::spawn(visit(b.clone(), Lead { door: door.key, word }, door.at(), true, b"three"));
     assert_eq!(hears(&mut inc).await, b"three");
-    let took = visit.await.unwrap();
+    let took = comes.await.unwrap();
     println!("over the relay after {took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    door.close().await;
+
+    // The DHT knows nothing of this one, as when it was opened a moment ago, or when looking it up takes long. Whoever comes
+    // looks under the name that goes with another word here.
+    let door = a.open_door(random(), word, &[], true, false).await.unwrap();
+    at_relay(&door).await;
+    let comes = tokio::spawn(visit(b, Lead { door: door.key, word: random() }, Here::default(), true, b"four"));
+    assert_eq!(hears(&mut inc).await, b"four");
+    let took = comes.await.unwrap();
+    println!("without knowing where it is after {took:?}");
     assert!(took < Duration::from_secs(3), "{took:?}");
     door.close().await;
 }

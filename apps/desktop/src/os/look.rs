@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! How a Linux desktop is set: whether it is dark, and where the buttons of a window are. Only the desktop portal knows,
+//! How a Linux desktop is set: whether it is dark or without animations, and where the buttons of a window are. Only the desktop portal knows,
 //! which works the same way on all of them.
 
 use warble_ui::window::Waker;
@@ -16,6 +16,9 @@ const TO: &str = "org.freedesktop.portal.Desktop";
 const AT: &str = "/org/freedesktop/portal/desktop";
 const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const DARK: (&str, &str) = ("org.freedesktop.appearance", "color-scheme");
+/// The first is for every desktop, but it is new. GNOME and others have had the second one for long.
+const CALM: [(&str, &str); 2] =
+    [("org.freedesktop.appearance", "reduced-motion"), ("org.gnome.desktop.interface", "enable-animations")];
 const BUTTONS: (&str, &str) = ("org.gnome.desktop.wm.preferences", "button-layout");
 
 /// Tells how the desktop is set now, and again whenever that changes.
@@ -59,6 +62,8 @@ fn follow(wake: &Waker<Wake>) -> zbus::Result<()> {
         Ok(v) => tell(wake, News::Dark(dark(&v))),
         Err(e) => log::info!("this desktop doesn't say whether it is dark: {e}"),
     }
+    let mut still = CALM.map(|what| ask(&bus, what).is_ok_and(|v| calm(&v)));
+    tell(wake, News::Calm(still.contains(&true)));
     let has_buttons = has_buttons();
     let place = |v: &Value<'_>| {
         if let Some(b) = buttons(v).filter(|_| has_buttons) {
@@ -75,6 +80,9 @@ fn follow(wake: &Waker<Wake>) -> zbus::Result<()> {
             tell(wake, News::Dark(dark(&v)));
         } else if (space, key) == BUTTONS {
             place(&v);
+        } else if let Some(i) = CALM.iter().position(|c| *c == (space, key)) {
+            still[i] = calm(&v);
+            tell(wake, News::Calm(still.contains(&true)));
         }
     }
     Ok(())
@@ -85,6 +93,16 @@ fn dark(v: &Value<'_>) -> bool {
     match v {
         Value::Value(v) => dark(v),
         Value::U32(n) => *n == 1,
+        _ => false,
+    }
+}
+
+/// 1 is less motion. The older setting is the other way around: whether there are animations.
+fn calm(v: &Value<'_>) -> bool {
+    match v {
+        Value::Value(v) => calm(v),
+        Value::U32(n) => *n == 1,
+        Value::Bool(moves) => !moves,
         _ => false,
     }
 }
@@ -106,6 +124,9 @@ mod tests {
         assert!(dark(&Value::U32(1)));
         assert!(!dark(&Value::U32(0)) && !dark(&Value::U32(2)) && !dark(&Value::from("1")));
         assert!(dark(&Value::Value(Box::new(Value::Value(Box::new(Value::U32(1)))))));
+
+        assert!(calm(&Value::U32(1)) && calm(&Value::Value(Box::new(Value::Bool(false)))));
+        assert!(!calm(&Value::U32(0)) && !calm(&Value::Bool(true)) && !calm(&Value::from("1")));
 
         use crate::model::Button::{Close, Maximize, Minimize};
         let read = |s: &'static str| buttons(&Value::Value(Box::new(Value::from(s)))).unwrap();

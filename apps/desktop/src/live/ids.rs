@@ -31,6 +31,11 @@ impl Ids {
         if self.rooms.contains(h) { h.hex().into() } else { dm(&h.hex()) }
     }
 
+    /// A room has this name already while someone is still on the way in, when `chat` doesn't know yet that it is one.
+    pub fn room(h: &Hash) -> Id {
+        h.hex().into()
+    }
+
     pub fn hash(&self, id: &str) -> Option<Hash> {
         if id == ME { self.me } else { Hash::from_hex(id.strip_prefix('@').unwrap_or(id)) }
     }
@@ -63,6 +68,8 @@ mod tests {
         {
             assert_eq!(ids.hash(&id), Some(h), "{id}");
         }
+        // Whoever joins a room waits for it under the name that it has once they are in.
+        assert_eq!((Ids::room(&room), Ids::default().hash(&Ids::room(&room))), (ids.chat(&room), Some(room)));
         assert!(ids.chat(&bob).starts_with('@') && !ids.chat(&room).starts_with('@'));
         assert_eq!(unhex::<3>(&hex(&[1, 255, 16])), Some([1, 255, 16]));
         assert_eq!(unhex::<3>("01zz10"), None);

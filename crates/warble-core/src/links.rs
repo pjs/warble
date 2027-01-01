@@ -6,7 +6,7 @@
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Single;
-use warble_crypto::{Hash, derive, pack, unpack_open};
+use warble_crypto::{Hash, derive, pack, unpack_start};
 use warble_net::{Here, Lead};
 use warble_sync::members::invite_id;
 
@@ -28,6 +28,10 @@ pub struct RoomLink {
     pub here: Here,
     /// The doors to try, the inviter's first.
     pub doors: Vec<[u8; 32]>,
+    /// Whether the room has the public relays turned off, so that nobody has to knock there. This comes behind everything
+    /// else, as older versions don't know it. Whoever makes it up only keeps someone from finding the door.
+    #[serde(skip)]
+    pub no_public: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -64,11 +68,12 @@ impl RoomLink {
     }
 
     pub fn write(&self) -> String {
-        write("room", self)
+        write("room", self, if self.no_public { &[1] } else { &[] })
     }
 
     pub fn read(text: &str) -> Option<Self> {
-        read("room", text)
+        let (l, more): (Self, _) = read("room", text)?;
+        Some(Self { no_public: more.first() == Some(&1), ..l })
     }
 }
 
@@ -82,23 +87,26 @@ impl DmLink {
         Lead { door: self.door, word: Self::word(&self.who) }
     }
 
+    /// People post this link where anyone can read it, so it never says at which addresses they are, whatever is in here.
     pub fn write(&self) -> String {
-        write("dm", self)
+        let here = Here { direct: vec![], relays: self.here.relays.clone() };
+        write("dm", &Self { here, ..self.clone() }, &[])
     }
 
     pub fn read(text: &str) -> Option<Self> {
-        read("dm", text)
+        read("dm", text).map(|(l, _)| l)
     }
 }
 
-fn write<T: Serialize>(kind: &str, t: &T) -> String {
+fn write<T: Serialize>(kind: &str, t: &T, more: &[u8]) -> String {
     // The first byte is the version.
-    let b = [&[1u8][..], &pack(t)].concat();
+    let b = [&[1u8][..], &pack(t), more].concat();
     let dev = matches!(option_env!("WARBLE_CHANNEL"), Some(c) if c.eq_ignore_ascii_case("dev"));
     format!("{PAGE}#{}{kind}/{}", if dev { DEV } else { "" }, BASE64URL_NOPAD.encode(&b))
 }
 
-fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
+/// Also gives what comes after that.
+fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<(T, Vec<u8>)> {
     let text = text.trim();
     let page = text.split_once('#').map(|(_, r)| r);
     let rest = page.or_else(|| text.strip_prefix("warble://")).or_else(|| text.strip_prefix("warble-dev://"))?;
@@ -109,37 +117,94 @@ fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
         return None;
     }
     let (v, b) = b.split_first()?;
-    if *v == 1 { unpack_open(b).ok() } else { None }
+    if *v == 1 { unpack_start(b).ok().map(|(t, more)| (t, more.to_vec())) } else { None }
 }
 
 /// The longest code that is worth a look.
 const LONGEST: usize = 6000;
 
+/// The most lines that one is looked for in.
+const PIECES: usize = 200;
+
 /// Finds one of Warble's links in what someone pasted, and gives it back without anything around it. Chat and mail apps
-/// break links into lines, put invisible characters and marks of their own into them, or leave out how they begin.
+/// break links into lines, put invisible characters and marks of their own into them, leave out how they begin, or put
+/// the whole link into one of their own.
 pub fn find(text: &str) -> Option<String> {
     let unseen = |c: char| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let text: String = text.chars().filter(|c| !unseen(*c)).take(100_000).collect();
-    let mut all: Vec<_> = ["room", "dm"]
-        .into_iter()
-        .flat_map(|kind| text.match_indices(kind).map(move |(at, _)| (at, kind)))
-        .filter_map(|(at, kind)| Some((at, kind, text[at + kind.len()..].strip_prefix('/')?)))
-        .collect();
-    all.sort_unstable_by_key(|(at, ..)| *at);
-    let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    for (_, kind, mut rest) in all.into_iter().take(20) {
-        let mut code = String::new();
-        while code.len() <= LONGEST {
-            let end = rest.find(|c| !is_code(c)).unwrap_or(rest.len());
-            code += &rest[..end];
+    let mut text: String = text.chars().filter(|c| !unseen(*c)).take(100_000).collect();
+    if let Some(l) = find_in(&text) {
+        return Some(l);
+    }
+    if text.contains("urldefense.proofpoint.com/v2/") {
+        text = text.replace('_', "/").replace('-', "%");
+    }
+    // A link in a link in a link is as far as this goes.
+    for _ in 0..3 {
+        let plain = percent_encoding::percent_decode_str(&text).decode_utf8_lossy().into_owned();
+        if plain == text {
+            break;
+        }
+        text = plain;
+        if let Some(l) = find_in(&text) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+/// Where the next line goes on, which starts with a mark in an answer to a mail.
+fn next_line(s: &str) -> &str {
+    s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '|'))
+}
+
+/// What comes after this word, which may be in capitals or go on in the next line.
+fn after<'a>(mut s: &'a str, word: &str) -> Option<&'a str> {
+    for (n, w) in word.chars().enumerate() {
+        let t = if n == 0 { s } else { next_line(s) };
+        s = t.strip_prefix(|c: char| c.eq_ignore_ascii_case(&w))?;
+    }
+    Some(s)
+}
+
+fn find_in(text: &str) -> Option<String> {
+    let all = text.char_indices().filter_map(|(at, c)| match c {
+        'r' | 'R' => Some(("room", after(&text[at..], "room/")?)),
+        'd' | 'D' => Some(("dm", after(&text[at..], "dm/")?)),
+        _ => None,
+    });
+    // Some apps write a dash of their own instead of one or two.
+    let long = |c: char| matches!(c, '\u{2013}' | '\u{2014}');
+    let dash = |c: char| matches!(c, '\u{2010}' | '\u{2011}' | '\u{2212}');
+    let is_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || long(c) || dash(c);
+    for (kind, rest) in all.take(20) {
+        let fits = |code: &str| {
             let link = format!("{PAGE}#{kind}/{code}");
             let fits = if kind == "room" { RoomLink::read(&link).is_some() } else { DmLink::read(&link).is_some() };
-            if fits {
-                return Some(link);
+            fits.then_some(link)
+        };
+        let (mut code, mut rest) = (String::new(), next_line(rest));
+        for _ in 0..PIECES {
+            let end = rest.find(|c| !is_code(c)).unwrap_or(rest.len());
+            if end == 0 || code.len() + end > LONGEST {
+                break;
             }
-            // The rest of it may be in the next line, which starts with a mark in an answer to a mail.
-            let next = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '|'));
-            if end == 0 || next.len() == rest[end..].len() {
+            let was = code.len();
+            code.extend(rest[..end].chars().map(|c| if dash(c) { '-' } else { c }));
+            // A dash or a mark can also be what stands behind the link, and the link can end with one of its own.
+            let marks = code.len() - code.trim_end_matches(['-', '_']).len();
+            let before = code[was..].find(long).map_or("", |at| &code[..was + at]);
+            for c in (0..=marks.min(4)).map(|n| &code[..code.len() - n]).chain([before]) {
+                let found = if c.contains(long) {
+                    fits(&c.replace(long, "--")).or_else(|| fits(&c.replace(long, "-")))
+                } else {
+                    fits(c)
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+            let next = next_line(&rest[end..]);
+            if next.len() == rest[end..].len() {
                 break;
             }
             rest = next;
@@ -151,6 +216,30 @@ pub fn find(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_says_that_there_are_no_public_relays() {
+        let doors = vec![[3; 32]];
+        let (room, name, by) = (Hash([1; 48]), "Lounge".to_owned(), "Alice".to_owned());
+        let mut l = RoomLink {
+            room,
+            name,
+            by,
+            secret: [1; 32],
+            until: 5,
+            answer: [2; 32],
+            here: Here::default(),
+            doors,
+            no_public: false,
+        };
+        let usual = l.write();
+        assert_eq!(RoomLink::read(&usual), Some(l.clone()));
+        l.no_public = true;
+        assert_eq!(RoomLink::read(&l.write()), Some(l.clone()));
+        // Without it, nothing is different from before, and an older version reads the same from both.
+        let bytes = |t: &str| BASE64URL_NOPAD.decode(t.split_once("#room/").unwrap().1.as_bytes()).unwrap();
+        assert_eq!(bytes(&l.write()), [bytes(&usual), vec![1]].concat());
+    }
 
     #[test]
     fn links_come_back() {
@@ -168,12 +257,43 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_person_never_holds_an_address() {
+        let relays = vec![warble_net::RelaySpec { url: "https://relay.example".into(), cert: None }];
+        let direct: Vec<std::net::SocketAddr> =
+            vec!["203.0.113.77:51820".parse().unwrap(), "[2001:db8::4242]:51820".parse().unwrap()];
+        let bytes = |here: Here| {
+            let l = DmLink { who: Hash([7; 48]), name: "Alice".into(), door: [1; 32], here };
+            let t = l.write();
+            (BASE64URL_NOPAD.decode(t.rsplit('/').next().unwrap().as_bytes()).unwrap(), DmLink::read(&t).unwrap())
+        };
+        let (with, l) = bytes(Here { direct: direct.clone(), relays: relays.clone() });
+        let (without, _) = bytes(Here { direct: vec![], relays: relays.clone() });
+        assert_eq!(with, without);
+        assert!(l.here.direct.is_empty() && l.here.relays == relays);
+        let has = |part: &[u8]| with.windows(part.len()).any(|w| w == part);
+        assert!(!has(&[203, 0, 113, 77]) && !has(&[0x20, 1, 0x0d, 0xb8]));
+        // One that an older version made still leads there.
+        let old = DmLink { who: Hash([7; 48]), name: "Alice".into(), door: [1; 32], here: Here { direct, relays } };
+        assert_eq!(DmLink::read(&write("dm", &old, &[])), Some(old));
+    }
+
+    #[test]
     fn finds_a_link_in_what_was_pasted() {
         let here = Here::default();
         let dm = DmLink { who: Hash([7; 48]), name: "Alice".into(), door: [1; 32], here: here.clone() }.write();
         let (room, by, doors) = ("Lounge".to_owned(), "Bob".to_owned(), vec![[3; 32]; 3]);
         let id = Hash([9; 48]);
-        let room = RoomLink { room: id, name: room, by, secret: [2; 32], until: 5, answer: [4; 32], here, doors };
+        let room = RoomLink {
+            room: id,
+            name: room,
+            by,
+            secret: [2; 32],
+            until: 5,
+            answer: [4; 32],
+            here,
+            doors,
+            no_public: false,
+        };
         for link in [dm, room.write()] {
             let link = link.replace("dev/", "");
             let bare = link.strip_prefix("https://").unwrap();

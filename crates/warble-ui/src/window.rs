@@ -5,20 +5,26 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle};
-use winit::keyboard::{Key as Code, NamedKey};
+use winit::keyboard::{Key as Code, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId, WindowLevel};
+use zeroize::Zeroizing;
 
+use crate::blit::Blit;
+use crate::clock::Clock;
 use crate::color::Color;
 use crate::css::Sheet;
 use crate::cx::{Ask, Cx, Edge, Key, Mods, Press};
@@ -26,8 +32,9 @@ use crate::el::{El, Hole};
 use crate::geom::{Point, Rect};
 use crate::gpu::Gpu;
 use crate::paint::Scene;
+use crate::soft::Soft;
 use crate::style::Cursor;
-use crate::text::Text;
+use crate::text::{Fonts, Text};
 use crate::ui::{Button, Event, Ui};
 
 /// Who draws the edge of a window.
@@ -144,6 +151,8 @@ pub struct State {
     pub full: bool,
     /// The system is set to dark.
     pub dark: bool,
+    /// How many pixels wide one point is.
+    pub scale: f32,
 }
 
 /// Something that was pasted and isn't text.
@@ -180,7 +189,8 @@ pub trait Program: Sized + 'static {
     /// Files are held over a window. An empty list means they left again.
     fn files_over(&mut self, window: &str, files: &[PathBuf]);
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>);
-    fn pasted(&mut self, window: &str, what: Pasted);
+    /// Something that isn't text was pasted into the field with this `id`.
+    fn pasted(&mut self, window: &str, field: &str, what: Pasted);
     /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
     fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
@@ -199,11 +209,38 @@ pub trait Program: Sized + 'static {
     fn token(&mut self, _window: &str) -> Option<String> {
         None
     }
+    /// This link was to open in the browser, and none came up.
+    fn unopened(&mut self, _url: String) {}
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
     }
     fn done(&self) -> bool;
+    /// The program ends. Sets it to what the next start shows first in this window, if that is known, so that a picture of
+    /// it can be made. It is asked again with the next number as long as it says yes, because what it shows may depend on
+    /// the day.
+    fn like_new(&mut self, _window: &str, _n: usize) -> bool {
+        false
+    }
+    /// Here is that picture.
+    fn keep(&mut self, _still: Still) {}
+    /// The picture from the last time, if it is still right in a window like this one. It works once.
+    fn kept(&mut self, _w: u32, _h: u32, _scale: f32, _dark: bool) -> Option<Vec<[u8; 4]>> {
+        None
+    }
+    /// Whether it knows what to show. The first window comes up with it, so that nobody sees an empty one before.
+    fn ready(&self) -> bool {
+        true
+    }
+}
+
+/// What a window shows, blue first.
+pub struct Still {
+    pub w: u32,
+    pub h: u32,
+    /// How large one point is.
+    pub scale: f32,
+    pub pixels: Vec<[u8; 4]>,
 }
 
 /// Wakes the program from another thread.
@@ -232,6 +269,8 @@ enum Signal<W> {
     Reader(accesskit_winit::Event),
     /// What the clipboard has, for the paste with this number.
     Got(u64, Got),
+    /// Nothing opens this link.
+    Unopened(String),
     /// A character that came in two halves.
     #[cfg(windows)]
     Whole(WindowId, char),
@@ -273,6 +312,27 @@ impl From<&mut arboard::Clipboard> for Got {
     }
 }
 
+/// How long a secret stays on the clipboard, in seconds.
+const LENT: f64 = 120.0;
+
+/// A secret that is on the clipboard.
+struct Lent {
+    /// Only this is kept of it, to tell whether it is still there.
+    mark: u64,
+    /// The count right after it was copied.
+    changes: Option<isize>,
+    until: f64,
+}
+
+/// How often the clipboard has changed, where the system counts that and looking at what's on it can make the system ask
+/// the person about it.
+fn changes() -> Option<isize> {
+    #[cfg(target_os = "macos")]
+    return Some(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// How long the clipboard may take, in seconds.
 const PATIENCE: f64 = 8.0;
 
@@ -300,6 +360,8 @@ struct Pane<P> {
     ui: Ui<P>,
     reader: accesskit_winit::Adapter,
     spec: Spec,
+    /// The smallest size it may have on the screen that it is on.
+    least: (f32, f32),
     scene: Scene,
     clicks: (Instant, Point, u8, Button),
     finger: Option<crate::touch::Finger>,
@@ -321,6 +383,8 @@ struct Pane<P> {
     holes: bool,
     files: Vec<PathBuf>,
     dropped: Vec<PathBuf>,
+    /// Where they were let go, if the system says so.
+    drop_at: Option<Point>,
     cursor: Cursor,
     focused: bool,
     covered: bool,
@@ -342,17 +406,24 @@ struct Pane<P> {
     composes: bool,
     /// The window's list of what is on it is behind.
     untold: bool,
+    /// Where everything was when it was last told.
+    places: crate::a11y::Places,
     /// When it has come to rest after it was moved or resized.
     rests: Option<f64>,
     /// The display scale has changed since.
     rescaled: bool,
     /// The size it was given because the screen has no room for more, and the one it had.
     shrunk: Option<((f32, f32), (f32, f32))>,
-    /// When a window comes into sight that is already open.
+    /// When a window comes into sight that is already open. If that is never, it does so with its first picture.
     #[cfg(windows)]
     veiled: Option<f64>,
     /// Since when it waits to be drawn.
     waits: Option<Instant>,
+    clock: Clock,
+    /// When it is drawn next, if that can't be at once.
+    later: Option<f64>,
+    /// When it was drawn last.
+    drew: Instant,
     #[cfg(target_os = "macos")]
     blur: Option<Blur>,
 }
@@ -363,10 +434,28 @@ impl<P> Pane<P> {
         self.spec.visible && !self.covered && !self.flat
     }
 
+    /// Tells screen readers, magnifiers and the like what is in it and where, if there are any.
+    fn tell(&mut self, scale: f64) {
+        self.untold = false;
+        self.places.told(self.ui.places());
+        let (ui, title) = (&self.ui, &self.spec.title);
+        self.reader.update_if_active(|| ui.told(title, scale));
+    }
+
+    /// What nobody can see is drawn when it is back in sight. The first picture is an exception, because a window only
+    /// comes into sight with it.
     fn draw_soon(&mut self) {
+        if !self.spec.visible || self.shown && !self.in_sight() {
+            return;
+        }
         self.waits.get_or_insert_with(Instant::now);
         self.window.request_redraw();
     }
+}
+
+/// How many pictures the screen shows that the window is on, in a thousand seconds.
+fn rate(w: &Window) -> Option<u32> {
+    w.current_monitor().or_else(|| w.primary_monitor())?.refresh_rate_millihertz()
 }
 
 /// Where the `n`th window goes that takes this much room, on a screen of this size. Once the screen is full, they start over
@@ -637,6 +726,16 @@ const GAP: f32 = 16.0;
 /// How much of the screen the system may need for itself, such as for the taskbar.
 const BAR: f32 = 48.0;
 
+/// The smallest size a window may have on a screen this large. It never has to be larger than the room there.
+fn least(min: (f32, f32), screen: Option<LogicalSize<f32>>) -> (f32, f32) {
+    screen.filter(|s| s.width > 0.0 && s.height > BAR).map_or(min, |s| (min.0.min(s.width), min.1.min(s.height - BAR)))
+}
+
+/// How large the screen is that a window is on.
+fn screen_of(w: &Window) -> Option<LogicalSize<f32>> {
+    w.current_monitor().map(|m| m.size().to_logical(m.scale_factor()))
+}
+
 /// How long a window may wait to be drawn before it goes ahead of the others.
 const LATE: Duration = Duration::from_millis(80);
 
@@ -660,10 +759,122 @@ pub struct About {
     pub icon: Option<image::RgbaImage>,
 }
 
+/// How long the first window waits for the program to be [ready](Program::ready), and for the system's fonts if something
+/// in it needs them, in seconds.
+const EMPTY: f64 = 0.5;
+
+/// The same while the picture from the last time is there. What comes next would be emptier than that.
+const STILL: f64 = 3.0;
+
+/// Whether the processor draws the first pictures. A Mac opens its graphics card in less time than it takes to show a
+/// window, and the others need up to half a second for that.
+const SOFT: bool = !cfg!(target_os = "macos");
+
+/// What takes a while and doesn't depend on the program: finding the system's fonts, and opening the graphics card. Each
+/// happens on a thread of its own.
+pub struct Ahead {
+    since: Instant,
+    fonts: Option<Receiver<Fonts>>,
+    gpu: Option<JoinHandle<Option<Gpu>>>,
+}
+
+/// A graphics card, and what a window is drawn to with it. The window has to go last.
+type Card = (Gpu, Surface, Arc<Window>);
+
+/// Which window it is, for another thread. winit only tells its own.
+struct Number(RawWindowHandle);
+
+// SAFETY: this is only the number of a window and of the connection to the desktop, and any thread may draw through them.
+unsafe impl Send for Number {}
+
+/// Opens a graphics card that can draw to this window.
+fn card(window: &Arc<Window>, spec: &Spec, at: &Number, with: wgpu::InstanceDescriptor) -> Option<Card> {
+    let ready = |gpu: Gpu| {
+        // The desktop is already known to the instance, except on Windows, where it is always the same one.
+        #[cfg(windows)]
+        let desktop = Some(winit::raw_window_handle::WindowsDisplayHandle::new().into());
+        #[cfg(not(windows))]
+        let desktop = None;
+        let to = wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: desktop, raw_window_handle: at.0 };
+        // SAFETY: the window is open, and it closes only after what it is drawn to is gone.
+        let on = unsafe { gpu.instance.create_surface_unsafe(to) }.ok()?;
+        let config =
+            gpu.adapter.is_surface_supported(&on).then(|| configured(&gpu, &on, window, spec, false).ok())??;
+        Some((gpu, Surface { on, config }, window.clone()))
+    };
+    // Windows takes long to go through every way to draw, and nearly every card has this one. The others are only looked at
+    // when it leads to no card.
+    let quick = || {
+        let d = wgpu::InstanceDescriptor::new_without_display_handle();
+        Gpu::ahead(instance(d, wgpu::Backends::VULKAN)).ok().filter(|g| !g.is_weak()).and_then(ready)
+    };
+    let any = || Gpu::ahead(instance(with, ALL)).inspect_err(|e| log::info!("{e}")).ok().and_then(ready);
+    cfg!(windows).then(quick).flatten().or_else(any)
+}
+
+impl Ahead {
+    pub fn start() -> Self {
+        let (to, fonts) = std::sync::mpsc::channel();
+        let find = move || drop(to.send(Fonts::find(true)));
+        let found = std::thread::Builder::new().name("fonts".into()).spawn(find);
+        let mut all = Self { since: Instant::now(), fonts: found.is_ok().then_some(fonts), gpu: None };
+        if !SOFT {
+            let with = wgpu::InstanceDescriptor::new_without_display_handle();
+            let open = || Gpu::ahead(instance(with, ALL)).inspect_err(|e| log::info!("{e}")).ok();
+            all.gpu = std::thread::Builder::new().name("graphics".into()).spawn(open).ok();
+        }
+        all
+    }
+}
+
+/// What one picture took, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Took {
+    /// When the work on it began, in seconds, and the time that it shows.
+    pub began: f64,
+    pub shows: f64,
+    /// The work of the processor, from what came in to the handing over.
+    pub work: f64,
+    /// How long the screen wasn't ready to take it.
+    pub wait: f64,
+}
+
+/// Drives the first window in place of a person, and notes what every picture took.
+pub trait Probe<P> {
+    /// What happens before the next picture, or nothing once it's done.
+    fn before(&mut self, program: &mut P, ui: &mut Ui<P>, now: f64, rate: f64) -> Option<Vec<Event>>;
+    fn after(&mut self, took: Took);
+    /// The graphics card has finished a picture, so many milliseconds after the work on it began.
+    fn done(&mut self, after: f64);
+    /// Whether to go on without waiting for the screen.
+    fn free(&self) -> bool;
+}
+
+/// A probe, and the pictures that the graphics card has finished since the last look.
+struct Probing<P> {
+    by: Box<dyn Probe<P>>,
+    done: Arc<Mutex<Vec<f64>>>,
+    over: bool,
+}
+
 struct Runner<P: Program> {
+    probe: Option<Probing<P>>,
     program: P,
     sheet: Rc<Sheet>,
     text: Rc<RefCell<Text>>,
+    ahead: Ahead,
+    /// Draws until the graphics card is there, which is on its way to the window with this name.
+    soft: Option<Soft>,
+    blit: Blit,
+    card: Option<(String, Receiver<Option<Card>>)>,
+    /// The first window isn't there yet.
+    begins: bool,
+    /// The picture from the last time, while it stands in for the first one.
+    still: Option<Vec<[u8; 4]>>,
+    /// What someone did with that picture. It counts once there is something behind it.
+    early: Vec<(WindowId, WindowEvent)>,
+    /// Nothing has been drawn yet, not even to [warm up](Self::warm_up).
+    cool: bool,
     display: Option<OwnedDisplayHandle>,
     instance: Option<wgpu::Instance>,
     gpu: Option<Gpu>,
@@ -681,6 +892,8 @@ struct Runner<P: Program> {
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
+    lent: Option<Lent>,
+    marks: RandomState,
     waits: Option<Waits>,
     pastes: u64,
     start: Instant,
@@ -699,7 +912,31 @@ struct Runner<P: Program> {
 
 /// Opens the windows and runs until the program is done, then gives it back. `make` gets the way to wake it from other
 /// threads.
-pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P::Wake>) -> P) -> Result<P, String> {
+pub fn run<P: Program>(
+    sheet: Rc<Sheet>,
+    about: About,
+    ahead: Ahead,
+    make: impl FnOnce(Waker<P::Wake>) -> P,
+) -> Result<P, String> {
+    run_with(sheet, about, ahead, make, None)
+}
+
+/// What the desktop finds the desktop file by, and with it the icon. On Wayland that is the name of the file, which the window
+/// switcher of KDE insists on. On X11 it is what the file says in `StartupWMClass`. winit keeps only one for both.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn class<T>(events: &EventLoop<T>, about: &About) -> &'static str {
+    use winit::platform::wayland::EventLoopExtWayland;
+    if events.is_wayland() { about.id } else { about.name }
+}
+
+/// The same with someone who drives it and watches, for measuring.
+pub fn run_with<P: Program>(
+    sheet: Rc<Sheet>,
+    about: About,
+    ahead: Ahead,
+    make: impl FnOnce(Waker<P::Wake>) -> P,
+    probe: Option<Box<dyn Probe<P>>>,
+) -> Result<P, String> {
     let mut builder = EventLoop::<Signal<P::Wake>>::with_user_event();
     #[cfg(target_os = "macos")]
     {
@@ -708,18 +945,32 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
     }
     #[cfg(windows)]
     let wakes = wholes(&mut builder);
-    let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
+    // winit stops the whole program where one of the libraries for the keyboard is missing, and nobody would hear why.
+    let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build()))
+        .map_err(|_| "no windows can be opened: a library such as libxkbcommon-x11 is missing".to_owned())?
+        .map_err(|e| format!("no windows can be opened: {e}"))?;
     let proxy = events.create_proxy();
     #[cfg(windows)]
     let _ = wakes.set(proxy.clone());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let names = (class(&events, &about), about.name);
     let icon = about.icon.and_then(|i| {
         let (w, h) = i.dimensions();
         winit::window::Icon::from_rgba(i.into_raw(), w, h).ok()
     });
     let mut runner = Runner {
+        probe: probe.map(|by| Probing { by, done: Arc::default(), over: false }),
         program: make(Waker(proxy.clone())),
         sheet,
-        text: Rc::new(RefCell::new(Text::new(true))),
+        text: Rc::new(RefCell::new(Text::new(ahead.fonts.is_none()))),
+        ahead,
+        soft: SOFT.then(Soft::default),
+        blit: Blit::default(),
+        card: None,
+        begins: true,
+        still: None,
+        early: Vec::new(),
+        cool: true,
         display: None,
         instance: None,
         gpu: None,
@@ -733,6 +984,8 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         panes: HashMap::new(),
         proxy,
         clipboard: None,
+        lent: None,
+        marks: RandomState::new(),
         waits: None,
         pastes: 0,
         start: Instant::now(),
@@ -742,7 +995,7 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
         under: None,
         icon,
         #[cfg(all(unix, not(target_os = "macos")))]
-        names: (about.id, about.name),
+        names,
         failed: None,
     };
     events.run_app(&mut runner).map_err(|e| e.to_string())?;
@@ -752,9 +1005,50 @@ pub fn run<P: Program>(sheet: Rc<Sheet>, about: About, make: impl FnOnce(Waker<P
     }
 }
 
-fn instance(display: OwnedDisplayHandle) -> wgpu::Instance {
-    let mut d = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
-    d.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+/// Lets a graphics card draw to a window.
+fn configured(
+    gpu: &Gpu,
+    on: &wgpu::Surface<'_>,
+    window: &Window,
+    spec: &Spec,
+    // Whether to go on without waiting for the screen.
+    free: bool,
+) -> Result<wgpu::SurfaceConfiguration, String> {
+    let caps = on.get_capabilities(&gpu.adapter);
+    // Colours are mixed the way a browser mixes them, so the surface must not convert anything.
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+        .or_else(|| caps.formats.first().copied())
+        .ok_or("the window can't be drawn to")?;
+    let clear = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied];
+    let alpha = clear.into_iter().find(|m| spec.sees_through() && caps.alpha_modes.contains(m));
+    let size = window.inner_size();
+    let plain = format.remove_srgb_suffix();
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: Default::default(),
+        width: size.width.max(1),
+        height: size.height.max(1),
+        present_mode: if free { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync },
+        desired_maximum_frame_latency: 2,
+        alpha_mode: alpha.unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        view_formats: if plain == format { vec![] } else { vec![plain] },
+    };
+    on.configure(&gpu.device, &config);
+    Ok(config)
+}
+
+/// Every way to draw that could lead to a graphics card.
+const ALL: wgpu::Backends = wgpu::Backends::PRIMARY.union(wgpu::Backends::GL);
+
+fn instance(mut d: wgpu::InstanceDescriptor, ways: wgpu::Backends) -> wgpu::Instance {
+    d.backends = ways;
+    // Without this, DirectX draws black where a window is see-through.
+    d.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
     wgpu::Instance::new(d.with_env())
 }
 
@@ -861,6 +1155,26 @@ fn in_sight(w: &Window, spec: &Spec) {
     }
 }
 
+/// Whether this comes from someone's hands, and not from the system.
+fn is_done_by_someone(e: &WindowEvent) -> bool {
+    use WindowEvent as E;
+    matches!(
+        e,
+        E::KeyboardInput { .. }
+            | E::ModifiersChanged(_)
+            | E::Ime(_)
+            | E::MouseInput { .. }
+            | E::MouseWheel { .. }
+            | E::CursorMoved { .. }
+            | E::CursorEntered { .. }
+            | E::CursorLeft { .. }
+            | E::Touch(_)
+            | E::HoveredFile(_)
+            | E::HoveredFileCancelled
+            | E::DroppedFile(_)
+    )
+}
+
 /// Puts a window in front of the others and gives it the keyboard.
 fn to_top(w: &Window) {
     w.focus_window();
@@ -896,6 +1210,41 @@ fn mouse_at(w: &Window) -> Option<PhysicalPosition<f64>> {
         let known = ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p).as_bool();
         known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
     }
+}
+
+/// Where the mouse is right now, in the pixels of the window. While something is dragged, no event says so.
+#[cfg(windows)]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    let RawWindowHandle::Win32(h) = w.window_handle().ok()?.as_raw() else { return None };
+    let (x, y) = on_screen(false)?;
+    let mut p = POINT { x, y };
+    // SAFETY: the window is open, and the point is only written to.
+    let known = unsafe { ScreenToClient(HWND(h.hwnd.get() as *mut std::ffi::c_void), &raw mut p) }.as_bool();
+    known.then(|| PhysicalPosition::new(f64::from(p.x), f64::from(p.y)))
+}
+
+#[cfg(target_os = "macos")]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    let n = mac(w)?;
+    let (at, high) = (n.mouseLocationOutsideOfEventStream(), n.contentView()?.frame().size.height);
+    // A Mac counts from the bottom.
+    Some(LogicalPosition::new(at.x, high - at.y).to_physical(w.scale_factor()))
+}
+
+/// Wayland doesn't say it, but there nothing is dropped either.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn mouse_now(w: &Window) -> Option<PhysicalPosition<f64>> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let id = match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(h) => u32::try_from(h.window).ok()?,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => return None,
+    };
+    let (x, _) = x11rb::connect(None).ok()?;
+    let p = x.query_pointer(id).ok()?.reply().ok().filter(|p| p.same_screen)?;
+    Some(PhysicalPosition::new(f64::from(p.win_x), f64::from(p.win_y)))
 }
 
 /// Where on the screens the mouse is, or where it was when it did what Windows is just telling of.
@@ -1054,6 +1403,16 @@ fn is_x11(_: &Window) -> bool {
     false
 }
 
+/// How tall the smallest list of an input method is, three words and a line of help.
+const LIST: f32 = 90.0;
+
+/// How much of the screen there is below a place in a window.
+fn room_below(w: &Window, y: f32) -> f32 {
+    let (Ok(at), Some(m)) = (w.inner_position(), w.current_monitor()) else { return f32::MAX };
+    let end = m.position().y as f32 + m.size().height as f32;
+    (end - at.y as f32) / w.scale_factor() as f32 - y
+}
+
 /// Tells the input method that the word it is at is done, because Warble has taken it as it stood. It has no other way to
 /// know on Windows and on a Mac. Elsewhere it goes away with [`Window::set_ime_allowed`].
 #[cfg(windows)]
@@ -1100,6 +1459,36 @@ fn twice() -> Duration {
     Duration::from_millis(450)
 }
 
+/// The letter that a shortcut calls a key by. On a layout for another alphabet, such as Cyrillic or Greek, it is the Latin one
+/// that is printed on the same key.
+fn latin(c: char, at: PhysicalKey) -> char {
+    use KeyCode::*;
+    const SIGNS: [(KeyCode, char); 11] = [
+        (Comma, ','),
+        (Period, '.'),
+        (Slash, '/'),
+        (Semicolon, ';'),
+        (Quote, '\''),
+        (BracketLeft, '['),
+        (BracketRight, ']'),
+        (Backslash, '\\'),
+        (Backquote, '`'),
+        (Minus, '-'),
+        (Equal, '='),
+    ];
+    const KEYS: [KeyCode; 26] = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR,
+        KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    // Latin letters with accents end here.
+    if c <= '\u{24f}' {
+        return c;
+    }
+    let n = KEYS.iter().position(|k| at == PhysicalKey::Code(*k));
+    let sign = || SIGNS.iter().find(|s| at == PhysicalKey::Code(s.0)).map_or(c, |s| s.1);
+    n.map_or_else(sign, |n| char::from(b'a' + n as u8))
+}
+
 fn key(code: &Code) -> Key {
     match code {
         Code::Character(c) => Key::Char(c.to_string()),
@@ -1110,6 +1499,7 @@ fn key(code: &Code) -> Key {
             NamedKey::Space => Key::Char(" ".into()),
             NamedKey::Backspace => Key::Backspace,
             NamedKey::Delete => Key::Delete,
+            NamedKey::Insert => Key::Insert,
             NamedKey::ArrowUp => Key::Up,
             NamedKey::ArrowDown => Key::Down,
             NamedKey::ArrowLeft => Key::Left,
@@ -1171,7 +1561,7 @@ impl<P: Program> Runner<P> {
 
     fn attributes(&self, spec: &Spec, events: &ActiveEventLoop) -> WindowAttributes {
         // The size may be from a larger screen, or from before the display scale changed.
-        let mut size = spec.size;
+        let (mut size, mut min) = (spec.size, spec.min);
         let on = |m: &winit::monitor::MonitorHandle| {
             let (k, p, s) = (m.scale_factor() as f32, m.position(), m.size());
             let (l, t) = (p.x as f32 / k, p.y as f32 / k);
@@ -1180,12 +1570,13 @@ impl<P: Program> Runner<P> {
         };
         if let Some(m) = events.available_monitors().find(on).or_else(|| events.primary_monitor()) {
             let s: LogicalSize<f32> = m.size().to_logical(m.scale_factor());
-            size = (size.0.min(s.width).max(spec.min.0), size.1.min(s.height - BAR).max(spec.min.1));
+            min = least(min, Some(s));
+            size = (size.0.min(s.width).max(min.0), size.1.min(s.height - BAR).max(min.1));
         }
         let mut a = Window::default_attributes()
             .with_title(&spec.title)
             .with_inner_size(LogicalSize::new(size.0, size.1))
-            .with_min_inner_size(LogicalSize::new(spec.min.0, spec.min.1))
+            .with_min_inner_size(LogicalSize::new(min.0, min.1))
             .with_maximized(spec.maximized)
             .with_active(spec.active)
             .with_visible(false)
@@ -1261,12 +1652,9 @@ impl<P: Program> Runner<P> {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::{WindowAttributesExtX11, WindowType};
             a = a.with_decorations(false).with_transparent(true);
-            let (id, name) = self.names;
-            a = WindowAttributesExtWayland::with_name(a, id, name);
-            a = WindowAttributesExtX11::with_name(a, name, name);
+            a = a.with_name(self.names.0, self.names.1);
             if !spec.active {
                 a = a.with_x11_window_type(vec![WindowType::Notification]);
             }
@@ -1279,41 +1667,79 @@ impl<P: Program> Runner<P> {
         if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
             self.lose();
         }
+        self.soft = None;
         let display = self.display.clone().ok_or("there is no display")?;
-        let instance = self.instance.get_or_insert_with(|| instance(display));
-        let on = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
-        if self.gpu.is_none() {
+        let ahead = self.ahead.gpu.take().and_then(|t| t.join().ok()).flatten();
+        let mut on = None;
+        if let Some(gpu) = ahead.filter(|g| self.gpu.is_none() && !g.is_lost()) {
+            on = gpu.instance.create_surface(window.clone()).ok().filter(|on| gpu.adapter.is_surface_supported(on));
+            if on.is_some() {
+                (self.instance, self.gpu) = (Some(gpu.instance.clone()), Some(gpu));
+            }
+        }
+        let on = match on {
+            Some(on) => on,
+            None => {
+                let with = || wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+                let instance = self.instance.get_or_insert_with(|| instance(with(), ALL));
+                instance.create_surface(window.clone()).map_err(|e| e.to_string())?
+            }
+        };
+        if let (None, Some(instance)) = (&self.gpu, &self.instance) {
             // Whatever goes wrong with the card again and again, the processor can still draw.
             self.gpu = Some(Gpu::open(instance.clone(), Some(&on), self.losses.len() > 2)?);
         }
         let Some(gpu) = &self.gpu else { return Err("the graphics card is gone".into()) };
         self.strong |= !gpu.is_weak();
-        let caps = on.get_capabilities(&gpu.adapter);
-        // Colours are mixed the way a browser mixes them, so the surface must not convert anything.
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-            .or_else(|| caps.formats.first().copied())
-            .ok_or("the window can't be drawn to")?;
-        let clear = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied];
-        let alpha = clear.into_iter().find(|m| spec.sees_through() && caps.alpha_modes.contains(m));
-        let size = window.inner_size();
-        let plain = format.remove_srgb_suffix();
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: Default::default(),
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: alpha.unwrap_or(wgpu::CompositeAlphaMode::Auto),
-            view_formats: if plain == format { vec![] } else { vec![plain] },
-        };
-        on.configure(&gpu.device, &config);
+        let free = self.probe.as_ref().is_some_and(|p| p.by.free());
+        let config = configured(gpu, &on, window, spec, free)?;
         Ok(Surface { on, config })
+    }
+
+    /// Opens the graphics card while the processor draws this window.
+    fn fetch(&mut self, name: &str) {
+        let (Some(p), Some(display)) = (self.panes.get(name), self.display.clone()) else { return };
+        if self.card.is_some() || self.gpu.is_some() || !self.losses.is_empty() {
+            return;
+        }
+        let Ok(at) = p.window.window_handle().map(|h| Number(h.as_raw())) else { return };
+        let (window, spec) = (p.window.clone(), p.spec.clone());
+        let (to, card) = std::sync::mpsc::channel();
+        let with = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        let open = move || {
+            let _ = to.send(self::card(&window, &spec, &at, with));
+        };
+        if std::thread::Builder::new().name("graphics".into()).spawn(open).is_ok() {
+            self.card = Some((name.to_owned(), card));
+        }
+    }
+
+    /// Lets the graphics card draw from now on, if it is there by now. Nothing may wait here until it is: Windows asks the
+    /// thread of a window before it lets another one draw there.
+    fn take_card(&mut self) {
+        let Some((name, from)) = &self.card else { return };
+        let got = match from.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            r => r.ok().flatten(),
+        };
+        let name = name.clone();
+        (self.card, self.soft) = (None, None);
+        if let Some((gpu, on, window)) = got.filter(|(gpu, ..)| !gpu.is_lost()) {
+            let weak = gpu.is_weak();
+            self.strong |= !weak;
+            (self.instance, self.gpu) = (Some(gpu.instance.clone()), Some(gpu));
+            // The window may have been closed and opened again meanwhile.
+            if let Some(p) = self.panes.get_mut(&name).filter(|p| Arc::ptr_eq(&p.window, &window)) {
+                (p.surface, p.ui.weak) = (Some(on), weak);
+            } else {
+                drop(on);
+            }
+        }
+        // If it didn't come, there may be another way, and it is an error if there is none.
+        for name in self.panes.keys().cloned().collect::<Vec<_>>() {
+            self.begin(&name);
+            self.draw(&name);
+        }
     }
 
     /// The graphics card is gone. Nothing that was made with it works any more, so it is let go of, and one is opened anew
@@ -1337,7 +1763,10 @@ impl<P: Program> Runner<P> {
         let is_dark = |p: &Pane<P>| p.surface.is_none();
         if !self.panes.values().any(is_dark) {
             // The processor has been drawing since the card was lost. While a driver is replaced, there is no card.
-            if !self.display.clone().is_some_and(|d| Gpu::is_there(&instance(d))) {
+            if !self.display.clone().is_some_and(|d| {
+                let with = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(d));
+                Gpu::is_there(&instance(with, ALL))
+            }) {
                 self.look_later();
                 return;
             }
@@ -1414,14 +1843,20 @@ impl<P: Program> Runner<P> {
             self.display = Some(events.owned_display_handle());
         }
         let had = self.gpu.is_some() || !self.losses.is_empty();
-        let surface = match self.surface(&window, &spec) {
-            Ok(s) => Some(s),
-            Err(e) if had => {
-                log::warn!("a new window can't be drawn to yet: {e}");
-                self.lose();
-                None
+        // The first one gets it with its first picture or after it, and so do others that open meanwhile.
+        let hides = !spec.visible;
+        let surface = if self.card.is_some() || self.begins && (self.soft.is_some() || spec.visible) {
+            None
+        } else {
+            match self.surface(&window, &spec) {
+                Ok(s) => Some(s),
+                Err(e) if had => {
+                    log::warn!("a new window can't be drawn to yet: {e}");
+                    self.lose();
+                    None
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let reader = accesskit_winit::Adapter::with_event_loop_proxy(events, &window, self.proxy.clone());
         if spec.through {
@@ -1430,11 +1865,14 @@ impl<P: Program> Runner<P> {
         let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
         ui.name = name.into();
         ui.weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
+        let mut clock = Clock::default();
+        clock.screen(rate(&window));
         let pane = Pane {
             surface,
             refused: 0,
             ui,
             reader,
+            least: spec.min,
             spec,
             scene: Scene::new(1.0),
             clicks: (Instant::now(), Point::default(), 0, Button::Middle),
@@ -1451,6 +1889,7 @@ impl<P: Program> Runner<P> {
             holes: false,
             files: Vec::new(),
             dropped: Vec::new(),
+            drop_at: None,
             cursor: Cursor::Default,
             focused: false,
             covered: false,
@@ -1465,24 +1904,199 @@ impl<P: Program> Runner<P> {
             nudge: false,
             composes: false,
             untold: true,
+            places: crate::a11y::Places::default(),
             rests: None,
             rescaled: false,
             shrunk: None,
             #[cfg(windows)]
             veiled: None,
             waits: None,
+            clock,
+            later: None,
+            drew: Instant::now(),
             #[cfg(target_os = "macos")]
             blur,
             window,
         };
         self.panes.insert(name.to_owned(), pane);
+        if hides && self.soft.is_some() {
+            // Then it is there by the time that someone wants to see the window.
+            self.fetch(name);
+        }
         self.draw(name);
         Ok(())
+    }
+
+    /// Goes on with the system's fonts, if they are there by now.
+    fn take_fonts(&mut self) -> bool {
+        let Some(from) = &self.ahead.fonts else { return false };
+        match from.try_recv() {
+            Ok(all) => {
+                self.ahead.fonts = None;
+                let lacked = self.text.borrow().lacks();
+                self.text.borrow_mut().take(all);
+                for p in self.panes.values_mut().filter(|_| lacked) {
+                    (p.ui.stale, p.ui.dirty) = (true, true);
+                    p.draw_soon();
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.ahead.fonts = None;
+                false
+            }
+        }
+    }
+
+    /// Shows the picture from the last time, or shows it again, until there is something else to show.
+    fn show_still(&mut self, name: &str) {
+        let Some(p) = self.panes.get(name).filter(|p| p.spec.visible && !p.spec.hidden_from_capture) else { return };
+        let (px, window, clear) = (p.window.inner_size(), p.window.clone(), p.spec.sees_through());
+        let (first, active) = (!p.shown, p.spec.active);
+        if first {
+            if !crate::blit::can(&window, clear) {
+                return;
+            }
+            let scale = window.scale_factor() as f32 * self.program.zoom();
+            let dark = window.theme() == Some(Theme::Dark);
+            self.still = self.program.kept(px.width, px.height, scale, dark);
+        }
+        let Some(still) = &self.still else { return };
+        if still.len() != px.width as usize * px.height as usize {
+            return;
+        }
+        if first {
+            #[cfg(windows)]
+            {
+                let ground = self.program.back(name);
+                self.ground = Some(ground);
+                set_ground(&window, ground);
+                veil(&window, true);
+            }
+            window.set_visible(true);
+            in_sight(&window, &p.spec);
+        }
+        let shown = self.blit.show(&window, still, px.width, px.height);
+        if first {
+            #[cfg(windows)]
+            veil(&window, false);
+            if active {
+                window.focus_window();
+            }
+            if let Some(p) = self.panes.get_mut(name) {
+                p.shown = true;
+            }
+            log::info!("the picture of the last time is there after {} ms", self.ahead.since.elapsed().as_millis());
+        }
+        if !shown {
+            self.still = None;
+        }
+    }
+
+    /// Makes a picture of what the next start shows first, now that nobody sees the window any more.
+    fn keep_still(&mut self) {
+        // A Mac has no use for it, because there an empty window takes nearly as long as one with everything in it.
+        if !SOFT {
+            return;
+        }
+        let Some((name, spec)) = self.program.windows().into_iter().next() else { return };
+        let Some(p) = self.panes.get(&name) else { return };
+        let (px, scale) = (p.window.inner_size(), p.window.scale_factor() as f32 * self.program.zoom());
+        if px.width == 0 || px.height == 0 || spec.hidden_from_capture || is_full(&p.window) {
+            return;
+        }
+        let dark = p.window.theme() == Some(Theme::Dark);
+        let (maximized, clear) = (is_max(&p.window), p.spec.sees_through());
+        for p in self.panes.values() {
+            p.window.set_visible(false);
+        }
+        let mut soft = Soft::default();
+        for n in 0.. {
+            if !self.program.like_new(&name, n) {
+                break;
+            }
+            let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
+            ui.name = name.as_str().into();
+            ui.size = (px.width as f32 / scale, px.height as f32 / scale);
+            let state = State { size: ui.size, maximized, dark, ..State::default() };
+            // The same way as in `look`.
+            for _ in 0..4 {
+                if !ui.stale && !ui.sized(&mut self.program, 0.0) {
+                    break;
+                }
+                let root = self.program.view(&name, state);
+                ui.show(root, 0.0);
+            }
+            ui.frame(0.0);
+            let mut scene = Scene::new(scale);
+            ui.draw(&mut scene, 0.0);
+            let back = if clear { Color::CLEAR } else { self.program.back(&name) };
+            let Some(pixels) = soft.draw(&scene, &mut self.text.borrow_mut(), px.width, px.height, back) else {
+                return;
+            };
+            self.program.keep(Still { w: px.width, h: px.height, scale, pixels });
+        }
+    }
+
+    /// Draws what there is so far, and shows it to nobody. That way the letters and icons that are always there are ready
+    /// by the time that the rest is.
+    fn warm_up(&mut self, name: &str) {
+        let (Some(p), Some(soft)) = (self.panes.get_mut(name), &mut self.soft) else { return };
+        if !std::mem::take(&mut self.cool) || !p.spec.visible {
+            return;
+        }
+        #[cfg(windows)]
+        let waits = !p.shown;
+        // Windows takes longer to show a window than Warble to draw one, so that begins now, too, but out of sight.
+        #[cfg(windows)]
+        if waits && !p.spec.hidden_from_capture {
+            p.veiled = Some(f64::INFINITY);
+            veil(&p.window, true);
+            p.window.set_visible(true);
+        }
+        let (px, scale) = (p.window.inner_size(), p.window.scale_factor() as f32 * self.program.zoom());
+        let mut ui = Ui::new(self.sheet.clone(), self.text.clone());
+        ui.name = name.into();
+        ui.size = (px.width as f32 / scale, px.height as f32 / scale);
+        let dark = p.window.theme() == Some(Theme::Dark);
+        let state = State { size: ui.size, focused: p.focused, dark, ..State::default() };
+        ui.show(self.program.view(name, state), 0.0);
+        let mut scene = Scene::new(scale);
+        ui.draw(&mut scene, 0.0);
+        soft.draw(&scene, &mut self.text.borrow_mut(), px.width, px.height, Color::CLEAR);
+    }
+
+    /// Opens what the first window is drawn to, now that there is something to draw.
+    fn begin(&mut self, name: &str) {
+        let Some(p) = self.panes.get(name).filter(|p| p.surface.is_none() && self.losses.is_empty()) else { return };
+        let (window, spec) = (p.window.clone(), p.spec.clone());
+        let (had, ahead) = (self.gpu.is_some(), self.ahead.gpu.is_some());
+        let mut on = self.surface(&window, &spec);
+        if on.is_err() && ahead {
+            // It was opened before there was a window. One that is made for the window may do better.
+            (self.gpu, self.instance) = (None, None);
+            on = self.surface(&window, &spec);
+        }
+        match on {
+            Ok(s) => {
+                let weak = self.gpu.as_ref().is_some_and(Gpu::is_weak);
+                if let Some(p) = self.panes.get_mut(name) {
+                    (p.surface, p.ui.weak) = (Some(s), weak);
+                }
+            }
+            Err(e) if had => {
+                log::warn!("a new window can't be drawn to yet: {e}");
+                self.lose();
+            }
+            Err(e) => self.failed = Some(e),
+        }
     }
 
     /// Opens, closes and changes windows until they are what the program wants.
     fn sync(&mut self, events: &ActiveEventLoop) {
         if self.program.done() {
+            self.keep_still();
             self.panes.clear();
             events.exit();
             return;
@@ -1495,6 +2109,7 @@ impl<P: Program> Runner<P> {
         let wayland = false;
         let want: Vec<_> = want.into_iter().filter(|(_, spec)| spec.visible || !wayland).collect();
         for (name, p) in self.panes.extract_if(|name, _| !want.iter().any(|(n, _)| n == name)) {
+            self.blit = Blit::default();
             // Nothing more is heard of a window that is gone.
             if p.focused {
                 self.program.focused(&name, false);
@@ -1503,6 +2118,7 @@ impl<P: Program> Runner<P> {
         let keyboard = self.panes.iter().find(|(_, p)| p.focused).map(|(n, _)| n.clone());
         // The window that should be in front once all of them are what they should be.
         let mut front = None;
+        let mut hid = false;
         // The one that has just stopped to fill the screen.
         let mut filled = None;
         for (name, spec) in want {
@@ -1523,11 +2139,13 @@ impl<P: Program> Runner<P> {
                 w.set_title(&now.title);
             }
             if was.min != now.min {
-                w.set_min_inner_size(Some(LogicalSize::new(now.min.0, now.min.1)));
+                let min = least(now.min, screen_of(w));
+                p.least = min;
+                w.set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
                 let size: LogicalSize<f32> = w.inner_size().to_logical(w.scale_factor());
-                let small = size.width < now.min.0 || size.height < now.min.1;
+                let small = size.width < min.0 || size.height < min.1;
                 if small && w.is_minimized() != Some(true) && !is_max(w) && !is_full(w) {
-                    let least = LogicalSize::new(size.width.max(now.min.0), size.height.max(now.min.1));
+                    let least = LogicalSize::new(size.width.max(min.0), size.height.max(min.1));
                     let _ = w.request_inner_size(least);
                 }
             }
@@ -1574,8 +2192,16 @@ impl<P: Program> Runner<P> {
                         w.focus_window();
                     }
                     p.ui.stale = true;
+                    p.draw_soon();
+                } else {
+                    p.ui.drop_pictures();
+                    p.scene = Scene::new(1.0);
+                    hid = true;
                 }
             }
+        }
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| hid && !self.panes.values().any(|p| p.spec.visible)) {
+            gpu.drop_pictures();
         }
         let Some(name) = front else { return };
         // Nobody can put a window in front on Wayland, but one that opens is there. The other one filled the same screen, so
@@ -1625,6 +2251,13 @@ impl<P: Program> Runner<P> {
                 continue;
             }
             p.rests = None;
+            p.clock.screen(rate(&p.window));
+            // It may be on another screen now, or on one with another scale.
+            let min = least(p.spec.min, screen_of(&p.window));
+            if min != p.least {
+                p.least = min;
+                p.window.set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
+            }
             let k = p.window.scale_factor();
             let size: LogicalSize<f32> = p.window.inner_size().to_logical(k);
             // Windows moves a minimized window far away and makes it tiny.
@@ -1680,13 +2313,20 @@ impl<P: Program> Runner<P> {
         next
     }
 
+    /// Tells screen readers and magnifiers where everything is after it was scrolled. Returns when to look again.
+    fn tell_places(&mut self, now: f64) -> f64 {
+        let zoom = f64::from(self.program.zoom());
+        for p in self.panes.values_mut().filter(|p| p.places.due() <= now) {
+            p.tell(p.window.scale_factor() * zoom);
+        }
+        self.panes.values().map(|p| p.places.due()).fold(f64::INFINITY, f64::min)
+    }
+
     /// Something changed, so every window looks again at what it should show.
     fn refresh(&mut self) {
         for p in self.panes.values_mut() {
             p.ui.stale = true;
-            if p.spec.visible {
-                p.draw_soon();
-            }
+            p.draw_soon();
         }
     }
 
@@ -1714,6 +2354,7 @@ impl<P: Program> Runner<P> {
                 focused: p.focused,
                 full: is_full(&p.window),
                 dark: p.window.theme() == Some(Theme::Dark),
+                scale,
             };
             let root = self.program.view(name, state);
             p.ui.show(root, now);
@@ -1723,16 +2364,39 @@ impl<P: Program> Runner<P> {
     }
 
     fn draw(&mut self, name: &str) {
-        let now = self.now();
+        let mut now = self.now();
         let zoom = self.program.zoom();
         if let Some(p) = self.panes.get_mut(name) {
-            p.waits = None;
+            (p.waits, p.later, p.drew) = (None, None, Instant::now());
+            now = p.clock.tick(now);
+            p.ui.period = p.clock.period();
         }
+        let (began, began_at) = (Instant::now(), self.now());
+        let probing = self.probe_before(name, now);
         if self.gpu.as_ref().is_some_and(Gpu::is_lost) {
             self.lose();
             return;
         }
-        let Some((px, scale)) = self.look(name, now) else { return };
+        // Nobody waits forever for a slow disk without seeing that Warble has started.
+        if self.begins {
+            self.show_still(name);
+        }
+        let early = self.begins && now < if self.still.is_some() { STILL } else { EMPTY };
+        if early && !self.program.ready() {
+            self.warm_up(name);
+            return;
+        }
+        let Some((mut px, mut scale)) = self.look(name, now) else { return };
+        if early && self.ahead.fonts.is_some() && self.text.borrow().lacks() {
+            if !self.take_fonts() {
+                return;
+            }
+            let Some(again) = self.look(name, now) else { return };
+            (px, scale) = again;
+        }
+        if self.begins && self.soft.is_none() {
+            self.begin(name);
+        }
         let all = self.program.windows();
         let Some(p) = self.panes.get_mut(name) else { return };
         // What is to stay hidden must not be seen even in the first frame.
@@ -1749,18 +2413,8 @@ impl<P: Program> Runner<P> {
                 p.draw_soon();
             }
         }
-        let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return };
-        if (config.width, config.height) != (px.width, px.height) {
-            #[cfg(windows)]
-            {
-                // All windows are of one class, and only the one whose size changes needs it.
-                let ground = self.program.back(name);
-                if self.ground.replace(ground) != Some(ground) {
-                    set_ground(&p.window, ground);
-                }
-            }
-            (config.width, config.height) = (px.width, px.height);
-            on.configure(&gpu.device, config);
+        if p.surface.is_none() && self.soft.is_none() {
+            return;
         }
         p.scene = Scene::new(scale);
         let holes = p.ui.draw(&mut p.scene, now);
@@ -1769,52 +2423,19 @@ impl<P: Program> Runner<P> {
         if let Some(r) = p.ui.place_of("window-buttons").filter(|r| r.w > 0.0) {
             level_buttons(&p.window, f64::from((r.y + r.h / 2.0) * zoom));
         }
-        use wgpu::CurrentSurfaceTexture as Got;
-        let frame = match on.get_current_texture() {
-            Got::Success(f) | Got::Suboptimal(f) => f,
-            Got::Outdated => {
-                on.configure(&gpu.device, config);
-                p.draw_soon();
-                return;
-            }
-            Got::Timeout | Got::Occluded => return,
-            bad @ (Got::Lost | Got::Validation) => {
-                p.refused += 1;
-                if p.refused > 3 || gpu.is_lost() {
-                    self.lose();
-                } else if matches!(bad, Got::Lost) {
-                    p.surface = None;
-                    self.again = Some(now);
-                } else {
-                    on.configure(&gpu.device, config);
-                    p.draw_soon();
-                }
-                return;
-            }
+        let drawn = if p.surface.is_none() {
+            self.by_hand(name, px)
+        } else {
+            self.by_card(name, px, now, probing.then_some((began, began_at)))
         };
-        p.refused = 0;
-        let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
-        gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back);
-        p.window.pre_present_notify();
-        gpu.queue.present(frame);
-        if !p.shown {
-            p.shown = true;
-            #[cfg(windows)]
-            if p.spec.hidden_from_capture {
-                p.window.set_content_protected(true);
-                p.veiled = Some(now + 0.1);
-            }
-            p.window.set_visible(true);
-            in_sight(&p.window, &p.spec);
-            let raise = self.raise.take_if(|n| *n == name).is_some();
-            if p.spec.active || raise {
-                p.window.focus_window();
-            }
+        if !drawn {
+            return;
         }
+        let Some(p) = self.panes.get_mut(name) else { return };
         if p.untold {
-            p.untold = false;
-            let (ui, title) = (&p.ui, &p.spec.title);
-            p.reader.update_if_active(|| ui.told(title, f64::from(scale)));
+            p.tell(f64::from(scale));
+        } else {
+            p.places.drawn(p.ui.places(), now);
         }
         let caret = p.ui.caret();
         if caret.is_some() != p.typing {
@@ -1827,8 +2448,10 @@ impl<P: Program> Runner<P> {
             && p.caret != Some(c)
         {
             p.caret = Some(c);
-            // X11 only gets to know a point, and the list of words opens right below it.
-            let top = if is_x11(&p.window) { c[1] + c[3] } else { c[1] };
+            // X11 only gets to know a point, and the list of words opens right below it, or right above it where the
+            // screen ends. There it has to be the top, or the list would hide the word.
+            let below = is_x11(&p.window) && room_below(&p.window, c[1] + c[3]) > LIST;
+            let top = if below { c[1] + c[3] } else { c[1] };
             let size = LogicalSize::new(c[2], c[3]);
             if std::mem::take(&mut p.nudge) {
                 // The same place twice in a row isn't passed on.
@@ -1850,6 +2473,199 @@ impl<P: Program> Runner<P> {
                 self.program.holes(name, h.as_raw(), &holes, scale);
             }
         }
+        self.follow(name, now);
+    }
+
+    /// Lets the probe do what it does before a picture of the first window. Tells whether it's at work.
+    fn probe_before(&mut self, name: &str, now: f64) -> bool {
+        let first = self.program.windows().first().is_some_and(|(n, _)| n == name);
+        let Some(mut probe) = self.probe.take_if(|p| first && !p.over) else { return false };
+        let mut events = None;
+        if let Some(p) = self.panes.get_mut(name).filter(|p| p.shown) {
+            for d in probe.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default() {
+                probe.by.done(d);
+            }
+            events = probe.by.before(&mut self.program, &mut p.ui, now, 1.0 / p.clock.period());
+            probe.over = events.is_none();
+        }
+        let on = events.is_some();
+        self.probe = Some(probe);
+        for e in events.into_iter().flatten() {
+            self.input(name, e);
+        }
+        on
+    }
+
+    /// Asks for the next picture at once if something still moves. Handing one over waits until the screen takes it, so this
+    /// goes at the rate of the screen, whatever that is. A timer would come too late for the fast ones.
+    fn follow(&mut self, name: &str, now: f64) {
+        if self.probe.as_ref().is_some_and(|p| !p.over)
+            && let Some(p) = self.panes.get_mut(name)
+        {
+            return p.draw_soon();
+        }
+        let real = self.now();
+        let others = self.panes.iter().filter(|(n, p)| *n != name && p.in_sight());
+        let fastest = others.map(|(_, p)| p.clock.period()).fold(f64::INFINITY, f64::min);
+        let Some(p) = self.panes.get_mut(name) else { return };
+        if !p.in_sight() || p.ui.due(now).is_none_or(|d| d > now) {
+            return;
+        }
+        // Waiting for a slow screen would hold up the windows on a fast one.
+        let at = if fastest < p.clock.period() * 0.95 { p.clock.free() } else { p.clock.next() };
+        if at <= real {
+            p.draw_soon();
+        } else {
+            p.later = Some(at);
+        }
+    }
+
+    /// Draws a window with the graphics card. Says whether it did.
+    fn by_card(&mut self, name: &str, px: PhysicalSize<u32>, now: f64, probed: Option<(Instant, f64)>) -> bool {
+        let Some(p) = self.panes.get_mut(name) else { return false };
+        let (Some(gpu), Some(Surface { on, config })) = (&mut self.gpu, &mut p.surface) else { return false };
+        if (config.width, config.height) != (px.width, px.height) {
+            #[cfg(windows)]
+            {
+                // All windows are of one class, and only the one whose size changes needs it.
+                let ground = self.program.back(name);
+                if self.ground.replace(ground) != Some(ground) {
+                    set_ground(&p.window, ground);
+                }
+            }
+            (config.width, config.height) = (px.width, px.height);
+            on.configure(&gpu.device, config);
+        }
+        use wgpu::CurrentSurfaceTexture as Got;
+        let asked = Instant::now();
+        let got = on.get_current_texture();
+        let wait = asked.elapsed();
+        let frame = match got {
+            Got::Success(f) | Got::Suboptimal(f) => f,
+            Got::Outdated => {
+                on.configure(&gpu.device, config);
+                p.draw_soon();
+                return false;
+            }
+            Got::Timeout | Got::Occluded => {
+                p.later = Some(now + 0.016);
+                return false;
+            }
+            bad @ (Got::Lost | Got::Validation) => {
+                p.refused += 1;
+                if p.refused > 3 || gpu.is_lost() {
+                    self.lose();
+                } else if matches!(bad, Got::Lost) {
+                    p.surface = None;
+                    self.again = Some(now);
+                } else {
+                    on.configure(&gpu.device, config);
+                    p.draw_soon();
+                }
+                return false;
+            }
+        };
+        p.refused = 0;
+        let back = if p.spec.sees_through() { Color::CLEAR } else { self.program.back(name) };
+        if !gpu.draw(&mut p.scene, &mut self.text.borrow_mut(), &frame.texture, back) {
+            drop(frame);
+            self.lose();
+            return false;
+        }
+        p.window.pre_present_notify();
+        if let (Some(probe), Some((began, _))) = (&self.probe, probed) {
+            let done = probe.done.clone();
+            gpu.queue.on_submitted_work_done(move || {
+                if let Ok(mut d) = done.lock() {
+                    d.push(began.elapsed().as_secs_f64() * 1000.0);
+                }
+            });
+        }
+        gpu.queue.present(frame);
+        if let (Some(probe), Some((began, began_at))) = (&mut self.probe, probed) {
+            let _ = gpu.device.poll(wgpu::PollType::Poll);
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let (all, wait) = (ms(began.elapsed()), ms(wait));
+            probe.by.after(Took { began: began_at, shows: now, work: all - wait, wait });
+        }
+        self.blit = Blit::default();
+        self.seen(name);
+        self.unveil(name);
+        true
+    }
+
+    /// Draws a window on the processor, and sends for the graphics card. Says whether it did.
+    fn by_hand(&mut self, name: &str, px: PhysicalSize<u32>) -> bool {
+        let ground = self.program.back(name);
+        let (Some(p), Some(soft)) = (self.panes.get(name), &mut self.soft) else { return false };
+        let back = if p.spec.sees_through() { Color::CLEAR } else { ground };
+        let all = soft.draw(&p.scene, &mut self.text.borrow_mut(), px.width, px.height, back);
+        // Nothing can be put into a window that nobody sees yet. These pixels are ready, so it stays empty for less time
+        // than a screen needs for one picture.
+        #[cfg(windows)]
+        if self.ground.replace(ground) != Some(ground) {
+            set_ground(&p.window, ground);
+        }
+        let first = !p.shown;
+        let window = p.window.clone();
+        if let Some(all) = all.filter(|_| crate::blit::can(&window, p.spec.sees_through())) {
+            self.seen(name);
+            window.pre_present_notify();
+            if self.blit.show(&window, &all, px.width, px.height) {
+                self.unveil(name);
+                self.fetch(name);
+                return true;
+            }
+        }
+        // Only the graphics card can draw this. Whoever sees nothing yet waits for it.
+        if self.card.is_some() {
+            return false;
+        }
+        if first {
+            self.begin(name);
+            if let Some(p) = self.panes.get_mut(name) {
+                p.draw_soon();
+            }
+        } else {
+            self.fetch(name);
+        }
+        false
+    }
+
+    /// Lets a window come into sight that was only waiting for its first picture.
+    fn unveil(&mut self, _name: &str) {
+        #[cfg(windows)]
+        if let Some(p) = self.panes.get_mut(_name)
+            && p.veiled.take_if(|at| at.is_infinite()).is_some()
+        {
+            veil(&p.window, false);
+        }
+    }
+
+    /// There is a picture in a window now, so it can be shown.
+    fn seen(&mut self, name: &str) {
+        #[cfg(windows)]
+        let now = self.now();
+        let Some(p) = self.panes.get_mut(name) else { return };
+        if self.begins {
+            log::info!("the first window is there after {} ms", self.ahead.since.elapsed().as_millis());
+        }
+        // From now on it is the real one.
+        (self.still, self.begins) = (None, false);
+        if !p.shown {
+            p.shown = true;
+            #[cfg(windows)]
+            if p.spec.hidden_from_capture {
+                p.window.set_content_protected(true);
+                p.veiled = Some(now + 0.1);
+            }
+            p.window.set_visible(true);
+            in_sight(&p.window, &p.spec);
+            let raise = self.raise.take_if(|n| *n == name).is_some();
+            if p.spec.active || raise {
+                p.window.focus_window();
+            }
+        }
     }
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
@@ -1857,6 +2673,36 @@ impl<P: Program> Runner<P> {
             self.clipboard = arboard::Clipboard::new().ok();
         }
         self.clipboard.as_mut()
+    }
+
+    /// Takes a secret off the clipboard, unless something else was copied since. Other programs can be slow to say what is
+    /// there, so this happens beside everything else, and the end of the program only waits for it for a moment.
+    fn take_back(&mut self, ends: bool) {
+        let Some(Lent { mark, changes: then, .. }) = self.lent.take() else { return };
+        let marks = self.marks.clone();
+        let clear = move |c: &mut arboard::Clipboard| {
+            let same = match then {
+                Some(n) => changes() == Some(n),
+                None => c.get_text().is_ok_and(|t| marks.hash_one(Zeroizing::new(t).as_str()) == mark),
+            };
+            if same && let Err(e) = c.clear() {
+                log::warn!("the clipboard can't be cleared: {e}");
+            }
+        };
+        // A Mac wants to be asked here.
+        if cfg!(target_os = "macos") {
+            return self.clipboard().map_or((), clear);
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let run = move || {
+            if let Ok(mut c) = arboard::Clipboard::new() {
+                clear(&mut c);
+            }
+            let _ = done.send(());
+        };
+        if std::thread::Builder::new().name("clipboard".into()).spawn(run).is_ok() && ends {
+            let _ = wait.recv_timeout(Duration::from_millis(500));
+        }
     }
 
     /// Hands the window to the system, which moves it with the mouse. Except on a Mac, that has to wait until the mouse
@@ -1872,7 +2718,7 @@ impl<P: Program> Runner<P> {
         p.pull = None;
         #[cfg(windows)]
         if let Some(from) = p.grip.take() {
-            catch_up(&p.window, from, edge, p.spec.min);
+            catch_up(&p.window, from, edge, p.least);
         }
         let _ = match edge {
             #[cfg(target_os = "macos")]
@@ -1938,7 +2784,10 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::Cursor(c) => p.window.set_cursor(cursor(c)),
-                    Ask::Open(url) => open_link(&url),
+                    Ask::Open(url) => {
+                        let proxy = self.proxy.clone();
+                        open_link(&url.clone(), move || drop(proxy.send_event(Signal::Unopened(url))));
+                    }
                     Ask::Copy(t) => {
                         if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_text(t)
@@ -1947,15 +2796,21 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::CopySecret(t) => {
-                        if let Some(c) = self.clipboard()
-                            && let Err(e) = copy_secret(c, t)
-                        {
-                            log::warn!("copying failed: {e}");
+                        let (t, until) = (Zeroizing::new(t), now + LENT);
+                        let Some(c) = self.clipboard() else { continue };
+                        match copy_secret(c, &t) {
+                            Ok(()) => {
+                                let mark = self.marks.hash_one(t.as_str());
+                                self.lent = Some(Lent { mark, changes: changes(), until });
+                            }
+                            Err(e) => log::warn!("copying failed: {e}"),
                         }
                     }
                     Ask::CopyPicture(p) => {
-                        if let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0
-                            && let Some(c) = self.clipboard()
+                        let crate::Picture::Pixels { width, height, data, .. } = p.at(0.0).0 else { continue };
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        let (width, height, data) = &light(*width, *height, data);
+                        if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_image(arboard::ImageData {
                                 width: *width as usize,
                                 height: *height as usize,
@@ -2005,7 +2860,10 @@ impl<P: Program> Runner<P> {
                     p.ui.type_text(&t, &mut self.program, now);
                 }
             }
-            Got::Other(o) => self.program.pasted(&w.window, o),
+            Got::Other(o) => {
+                let field = self.panes.get(&w.window).and_then(|p| p.ui.field_id()).unwrap_or_default();
+                self.program.pasted(&w.window, &field, o);
+            }
             Got::Nothing => {}
         }
         self.asks(&w.window);
@@ -2066,7 +2924,7 @@ impl<P: Program> Runner<P> {
             p.at = to;
             if let Some((from, was)) = p.stretch {
                 let size = (f64::from(was.width) + to.x - from.x, f64::from(was.height) + to.y - from.y);
-                return stretch(&p.window, size, p.spec.min);
+                return stretch(&p.window, size, p.least);
             }
         }
         // A Mac has edges to pull at outside of the window. Elsewhere they go with the system's bar, which Warble's
@@ -2091,7 +2949,7 @@ impl<P: Program> Runner<P> {
 }
 
 /// Tells the system's own history, its clipboard in the cloud and other programs that keep one to leave this out.
-fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::Error> {
+fn copy_secret(c: &mut arboard::Clipboard, text: &str) -> Result<(), arboard::Error> {
     #[cfg(target_os = "macos")]
     use arboard::SetExtApple as _;
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2104,25 +2962,68 @@ fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::
     to.text(text)
 }
 
-/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.
-pub fn open_link(url: &str) {
+/// X11 hands over no more than 16 MB at once, so a picture with more than that is made smaller. Anyone who wants all of it
+/// can save it.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn light(width: u32, height: u32, data: &[u8]) -> (u32, u32, Vec<u8>) {
+    const MOST: f64 = 15_000_000.0;
+    let mut now = (width, height, data.to_vec());
+    // Without its compression, a small one fits already.
+    while now.2.len() as f64 > MOST {
+        let mut png = Vec::new();
+        let to = image::codecs::png::PngEncoder::new(&mut png);
+        let done = image::ImageEncoder::write_image(to, &now.2, now.0, now.1, image::ExtendedColorType::Rgba8);
+        if done.is_err() || png.len() as f64 <= MOST {
+            break;
+        }
+        let by = (MOST / png.len() as f64).sqrt() * 0.95;
+        let (w, h) = ((f64::from(now.0) * by) as u32, (f64::from(now.1) * by) as u32);
+        let Some(img) = image::RgbaImage::from_raw(now.0, now.1, now.2) else { return (width, height, data.to_vec()) };
+        let img = image::imageops::thumbnail(&img, w.max(1), h.max(1));
+        now = (img.width(), img.height(), img.into_raw());
+    }
+    now
+}
+
+/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message. `fails` runs if no browser
+/// comes up.
+fn open_link(url: &str, fails: impl FnOnce() + Send + 'static) {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control) {
         return;
     }
     #[cfg(target_os = "windows")]
-    let run = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let mut run = std::process::Command::new("rundll32");
+    #[cfg(target_os = "windows")]
+    run.arg("url.dll,FileProtocolHandler");
     #[cfg(target_os = "macos")]
-    let run = std::process::Command::new("open").arg(url).spawn();
+    let mut run = std::process::Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let run = {
-        let mut c = std::process::Command::new("xdg-open");
-        // What Warble itself was started with is of no use to the browser.
-        c.arg(url).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID").spawn()
-    };
-    match run {
+    let mut run = std::process::Command::new("xdg-open");
+    // What Warble itself was started with is of no use to the browser.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    run.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
+    run.arg(url);
+    opens(run, fails);
+}
+
+/// What is said this much later about opening a link was said by the browser when it was closed.
+const OPENS: Duration = Duration::from_secs(10);
+
+/// Starts what opens a link, and sees whether it does.
+fn opens(mut run: std::process::Command, fails: impl FnOnce() + Send + 'static) {
+    let began = Instant::now();
+    match run.spawn() {
         // Someone has to wait for it, or it stays behind as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => log::warn!("the browser could not be opened: {e}"),
+        Ok(mut child) => drop(std::thread::spawn(move || {
+            if child.wait().is_ok_and(|s| !s.success()) && began.elapsed() < OPENS {
+                log::warn!("nothing opens links");
+                fails();
+            }
+        })),
+        Err(e) => {
+            log::warn!("the browser could not be opened: {e}");
+            fails();
+        }
     }
 }
 
@@ -2135,7 +3036,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let now = self.now();
         self.program.at(now);
         for p in self.panes.values_mut() {
-            if p.in_sight() && p.ui.due(now).is_some_and(|d| d <= now) {
+            if p.in_sight() && p.later.is_none_or(|t| t <= now) && p.ui.due(now).is_some_and(|d| d <= now) {
                 p.draw_soon();
             }
         }
@@ -2162,8 +3063,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 match e.window_event {
                     accesskit_winit::WindowEvent::InitialTreeRequested => {
                         let scale = p.window.scale_factor() * f64::from(zoom);
-                        let (ui, title) = (&p.ui, &p.spec.title);
-                        p.reader.update_if_active(|| ui.told(title, scale));
+                        p.tell(scale);
                     }
                     accesskit_winit::WindowEvent::ActionRequested(r) => {
                         p.ui.asked(&r, &mut self.program, now);
@@ -2174,6 +3074,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 }
             }
             Signal::Got(turn, got) => self.got(turn, got),
+            Signal::Unopened(url) => {
+                self.program.unopened(url);
+                self.refresh();
+            }
             #[cfg(windows)]
             Signal::Whole(id, c) => {
                 if let Some(name) = self.named(id) {
@@ -2184,6 +3088,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
+        if self.begins && self.still.is_some() && is_done_by_someone(&e) {
+            self.early.push((id, e));
+            return;
+        }
         let Some(name) = self.named(id) else { return };
         let zoom = self.program.zoom();
         let Some(p) = self.panes.get_mut(&name) else { return };
@@ -2191,11 +3099,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let scale = p.window.scale_factor() * f64::from(zoom);
         match e {
             WindowEvent::RedrawRequested => {
+                let before = p.drew;
                 self.draw(&name);
                 self.asks(&name);
-                // Windows asks for the topmost window first, every time. With a video in it that takes long to draw, the
-                // others would never get their turn.
-                let late = |p: &Pane<P>| p.waits.is_some_and(|t| t.elapsed() > LATE);
+                // Windows asks for the topmost window first, every time. While something moves in it, the others would
+                // never get their turn. So whoever has waited since before its last picture comes right after it.
+                let late = |p: &Pane<P>| p.waits.is_some_and(|t| t < before || t.elapsed() > LATE);
                 let other = self.panes.iter().filter(|(_, p)| late(p)).min_by_key(|(_, p)| p.waits);
                 if let Some(name) = other.map(|(n, _)| n.clone()) {
                     self.draw(&name);
@@ -2231,11 +3140,17 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 self.refresh();
             }
             WindowEvent::Focused(on) => {
+                // X11 says so for a moment to a window under the mouse while it is put away, and never takes it back.
+                #[cfg(all(unix, not(target_os = "macos")))]
+                if on && p.window.is_minimized() == Some(true) {
+                    return;
+                }
                 p.focused = on;
                 if on {
                     self.program.seen(&name, true);
                 }
                 p.ui.awake = on;
+                p.clock.screen(rate(&p.window));
                 p.ui.still &= !on;
                 p.caret = None;
                 if !on {
@@ -2325,7 +3240,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                     return;
                 }
                 let plain = match event.key_without_modifiers() {
-                    Code::Character(c) => c.chars().next(),
+                    Code::Character(c) => c.chars().next().map(|c| latin(c, event.physical_key)),
                     _ => None,
                 };
                 let mods = p.ui.mods;
@@ -2365,6 +3280,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             WindowEvent::DroppedFile(f) => {
                 // They come one by one, and belong together in the order they come in.
                 p.files.clear();
+                if p.dropped.is_empty() {
+                    p.drop_at =
+                        mouse_now(&p.window).map(|at| at.to_logical::<f32>(scale)).map(|at| Point::new(at.x, at.y));
+                }
                 p.dropped.push(f);
             }
             _ => {}
@@ -2373,6 +3292,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.take_back(true);
         if !self.program.done() {
             self.program.ending();
         }
@@ -2382,7 +3302,12 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
         let now = self.now();
         for (name, p) in &mut self.panes {
             if !p.dropped.is_empty() {
-                self.program.files_dropped(name, std::mem::take(&mut p.dropped));
+                let files = std::mem::take(&mut p.dropped);
+                if p.drop_at.take().is_none_or(|at| p.ui.takes_files(at)) {
+                    self.program.files_dropped(name, files);
+                } else {
+                    self.program.files_over(name, &[]);
+                }
                 p.ui.stale = true;
                 p.draw_soon();
             }
@@ -2399,6 +3324,9 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             log::info!("the clipboard took too long");
             self.got(w.turn, Got::Nothing);
         }
+        if self.lent.as_ref().is_some_and(|l| l.until <= now) {
+            self.take_back(false);
+        }
         let mut c = Cx { now, ..Cx::default() };
         let due = self.program.tick(&mut c);
         self.due = due.next;
@@ -2406,8 +3334,32 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             self.refresh();
         }
         self.sync(events);
+        // Until something shows, only what lacks them has to have the system's fonts.
+        if !self.begins {
+            self.take_fonts();
+        }
+        self.take_card();
+        if self.begins {
+            // Systems don't ask to draw a window that isn't shown yet.
+            let some = self.still.is_some();
+            let new = self.panes.iter().filter(|(_, p)| (!p.shown || some) && p.spec.visible).map(|(n, _)| n.clone());
+            for name in new.collect::<Vec<_>>() {
+                self.draw(&name);
+            }
+        }
+        if !self.begins {
+            for (id, e) in std::mem::take(&mut self.early) {
+                self.window_event(events, id, e);
+            }
+        }
+        if self.failed.is_some() {
+            events.exit();
+        }
         if self.again.is_some_and(|t| t <= now) {
             self.reopen();
+        }
+        if self.probe.as_ref().is_some_and(|p| p.over) {
+            events.exit();
         }
         let first = self.program.windows().first().map(|(n, _)| n.clone());
         if let Some(name) = first.filter(|_| !c.asks.is_empty())
@@ -2416,7 +3368,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             p.ui.asks.append(&mut c.asks);
             self.asks(&name);
         }
-        let rests = self.settle(now);
+        let rests = self.settle(now).min(self.tell_places(now));
         #[cfg(windows)]
         if now >= self.peeked + 1.0 && self.panes.values().any(|p| p.in_sight() && (p.ui.still || p.ui.goes_on())) {
             self.peeked = now;
@@ -2424,15 +3376,24 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 p.ui.still = p.in_sight() && !p.spec.top && p.ui.goes_on() && is_behind(&p.window);
             }
         }
-        let frames = self
-            .panes
-            .values()
-            .filter(|p| p.in_sight())
-            .filter_map(|p| p.ui.due(now).map(|d| if d <= now { now + 0.004 } else { d }));
+        let frames = self.panes.values().filter(|p| p.in_sight()).filter_map(|p| {
+            let due = p.ui.due(now)?;
+            Some(match p.later {
+                _ if due > now => due,
+                // The system was asked to have it drawn already. This is only in case it forgets.
+                _ if p.waits.is_some() => now + 0.1,
+                Some(t) => t.max(now),
+                None => now + 0.004,
+            })
+        });
         let waits = self.waits.as_ref().map(|w| w.until);
-        let next = frames.chain(self.due).chain(self.again).chain(waits).fold(f64::INFINITY, f64::min).min(rests);
+        let lent = self.lent.as_ref().map(|l| l.until);
+        let next =
+            frames.chain(self.due).chain(self.again).chain(waits).chain(lent).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
         let next = if self.panes.values().any(|p| p.ui.still) { next.min(self.peeked + 1.0) } else { next };
+        let next = if self.begins && now < EMPTY { next.min(EMPTY) } else { next };
+        let next = if self.ahead.fonts.is_some() || self.card.is_some() { next.min(now + 0.02) } else { next };
         events.set_control_flow(if next.is_finite() {
             ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(next.max(now)))
         } else {
@@ -2444,6 +3405,46 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what opens links itself says that there is no browser. One that runs until someone closes it is there.
+    #[test]
+    #[cfg(unix)]
+    fn a_browser_that_is_missing() {
+        let fails = |what: &str| {
+            let (tell, told) = std::sync::mpsc::channel();
+            opens(std::process::Command::new(what), move || tell.send(()).unwrap());
+            told.recv_timeout(Duration::from_secs(5)).is_ok()
+        };
+        assert!(fails("false"));
+        assert!(fails("/there/is/no/such/program"));
+        assert!(!fails("true"));
+    }
+
+    #[test]
+    fn shortcuts_on_every_layout() {
+        let at = |k| PhysicalKey::Code(k);
+        // Cyrillic, Greek, Hebrew and Arabic.
+        for c in ['с', 'ψ', 'ב', 'ؤ'] {
+            assert_eq!(latin(c, at(KeyCode::KeyC)), 'c');
+        }
+        // A layout that only moves the Latin letters keeps them where it has them.
+        assert_eq!(latin('z', at(KeyCode::KeyY)), 'z');
+        assert_eq!(latin('ł', at(KeyCode::KeyL)), 'ł');
+        assert_eq!(latin('б', at(KeyCode::Comma)), ',');
+        assert_eq!(latin('ё', at(KeyCode::IntlBackslash)), 'ё');
+    }
+
+    #[test]
+    fn the_smallest_window_fits_the_screen() {
+        let on = |w, h| least((552.0, 552.0), Some(LogicalSize::new(w, h)));
+        assert_eq!(on(1920.0, 1080.0), (552.0, 552.0));
+        // 1920 x 1080 at 200 %, and a narrow screen on its side.
+        assert_eq!(on(960.0, 540.0), (552.0, 492.0));
+        assert_eq!(on(540.0, 960.0), (540.0, 552.0));
+        // Some systems don't say how large the screen is.
+        assert_eq!(on(0.0, 0.0), (552.0, 552.0));
+        assert_eq!(least((480.0, 480.0), None), (480.0, 480.0));
+    }
 
     #[test]
     fn what_is_pulled_stays_on_the_mouse() {

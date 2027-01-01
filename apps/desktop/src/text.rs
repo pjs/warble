@@ -5,6 +5,7 @@
 //! Every other language is a copy of that file in the same folder, named after its code. A text that is missing from
 //! one shows in English.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -85,9 +86,19 @@ pub fn say(english: &str, fill: &[(&str, &dyn std::fmt::Display)]) -> String {
         .with_borrow(|o| if o.is_empty() { None } else { o.get(&id(english)).cloned() })
         .unwrap_or_else(|| english.to_owned());
     for (name, value) in fill {
-        out = out.replace(&format!("{{{name}}}"), &value.to_string());
+        out = out.replace(&format!("{{{name}}}"), &apart(&value.to_string()));
     }
     out
+}
+
+/// Something to put into a sentence. Names in Arabic or Hebrew are read from right to left, and would turn the words around
+/// them about, too, so they are marked as a piece of their own. Nothing of that shows.
+pub fn apart(text: &str) -> Cow<'_, str> {
+    let right_to_left = |c| {
+        matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefe}')
+            || matches!(c, '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+    };
+    if text.contains(right_to_left) { format!("\u{2068}{text}\u{2069}").into() } else { text.into() }
 }
 
 /// `t!("Join")`, or `t!("{name} is blocked", name = who)`.
@@ -174,6 +185,29 @@ mod tests {
         assert_eq!(id("24 words that bring you back"), "n-24-words-that-bring-you-back");
         assert_eq!(id("yesterday"), "yesterday-in-text");
         assert_eq!(id("Quit Warble?"), "quit-warble-question");
+    }
+
+    #[test]
+    fn names_from_right_to_left_leave_the_sentence_as_it_is() {
+        use warble_ui::text::{Face, Fit, Run, Text};
+        let mut all = Text::new(false);
+        let face = Face::of(&warble_ui::style::Style::default());
+        let mut order = |text: &str| -> Vec<String> {
+            let run = Run { text: text.into(), face: face.clone(), node: 0, space: None };
+            let l = all.layout(&[run], Fit::default());
+            let mut words: Vec<(f32, &str)> = text
+                .split([' ', '\u{2068}', '\u{2069}'])
+                .filter(|w| !w.is_empty())
+                .map(|w| (l.boxes(text.find(w).map(|i| i..i + w.len()).unwrap())[0].1, w))
+                .collect();
+            words.sort_by(|a, b| a.0.total_cmp(&b.0));
+            words.into_iter().map(|w| w.1.to_owned()).collect()
+        };
+        for name in ["ירון", "محمد", "Bob"] {
+            assert_eq!(order(&t!("{name} is calling", name = name)), [name, "is", "calling"]);
+            assert_eq!(order(&t!("Call with {name}, {time}", name = name, time = "5 min"))[..2], ["Call", "with"]);
+        }
+        assert_eq!(t!("{name} is calling", name = "Bob"), "Bob is calling", "nothing is added where it isn’t needed");
     }
 
     #[test]

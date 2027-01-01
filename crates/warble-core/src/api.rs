@@ -69,6 +69,9 @@ pub enum Tell {
 }
 
 pub enum Cmd {
+    /// Keeps a picture of what the next start shows first. It is written once everything else is over, and the next start
+    /// takes it out again before anything can change, so it is never older than what it shows.
+    Still(Vec<u8>),
     // ---- the start ----
     /// Makes a new person.
     Finish {
@@ -129,7 +132,11 @@ pub enum Cmd {
         /// What to be called there, if it is something else than everywhere.
         name: Option<String>,
     },
-    StopJoining,
+    /// Looks for someone at the doors of an invite to a room that this person is in already, if nobody there can be
+    /// reached. It says nothing about it.
+    LookIn(String),
+    /// Gives up on the invite to a room.
+    StopJoining(Hash),
     LeaveRoom {
         room: Hash,
         delete: bool,
@@ -193,6 +200,11 @@ pub enum Cmd {
         name: String,
         png: Vec<u8>,
     },
+    /// Brings back one that was deleted just now.
+    RestoreEmoji {
+        room: Hash,
+        name: String,
+    },
     DeleteEmoji {
         room: Hash,
         name: String,
@@ -224,7 +236,14 @@ pub enum Cmd {
         who: Hash,
         yes: bool,
     },
+    /// This one may have a name like someone else's. It doesn't count for a name that they take later.
+    SameName(Hash),
     Volume {
+        who: Hash,
+        percent: u32,
+    },
+    /// How loud the stream of someone is.
+    StreamVolume {
         who: Hash,
         percent: u32,
     },
@@ -244,6 +263,8 @@ pub enum Cmd {
         text: String,
         re: Option<Hash>,
         files: Vec<Attach>,
+        /// The app's own number for it, which comes back with what became of it.
+        post: u64,
     },
     Edit {
         chat: Hash,
@@ -272,6 +293,8 @@ pub enum Cmd {
         text: String,
         re: Option<Hash>,
     },
+    /// Someone has scrolled up in this chat, so what is there stays while more comes. Or nobody has.
+    Stay(Option<Hash>),
     Older(Hash),
     /// The next ones, while the newest are not on the screen.
     Newer(Hash),
@@ -382,6 +405,10 @@ pub enum Cmd {
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Showing {
     pub title: String,
+    /// What those in the room see instead of the title who aren't in the call, such as "Window". It goes out in the
+    /// place of the title, which only those in the call are told.
+    #[serde(skip)]
+    pub plain: String,
     pub game: bool,
     /// Such as `1080p60`.
     pub quality: String,
@@ -422,6 +449,8 @@ pub struct PersonView {
     pub renewed: bool,
     pub hush: bool,
     pub volume: u32,
+    /// How loud their stream is, if that was ever changed.
+    pub stream: Option<u32>,
     /// They haven't accepted your message request yet.
     pub asked: bool,
     pub bot: Option<BotView>,
@@ -455,6 +484,8 @@ pub struct Talker {
     pub shows: Option<Showing>,
     /// Only a public relay leads to them, and streams don't go that way.
     pub far: bool,
+    /// Their version of Warble packs streams in another way, so none of the pictures can be shown.
+    pub unfit: bool,
     pub watches: Vec<Hash>,
     /// Only watching a stream.
     pub watching: bool,
@@ -466,6 +497,7 @@ pub struct InviteView {
     pub by: Hash,
     pub until: i64,
     pub history: bool,
+    /// How many got in with it.
     pub used: u32,
 }
 
@@ -505,6 +537,10 @@ pub enum Wait {
     Versions,
     /// It was said while this person's clock was far ahead. The others see it from this moment on.
     Until(i64),
+    /// Nobody gets it any more: this person is out of the room or was when they wrote it, or has blocked the one it is for.
+    Never,
+    /// The others have it, and show it in a moment, because there was too much at once.
+    Slowed,
 }
 
 /// Where a file is.
@@ -569,6 +605,10 @@ pub enum Notice {
     TwoWays {
         who: Hash,
     },
+    /// They sent something that this version can't read. After an update it is there.
+    Newer {
+        who: Hash,
+    },
     Call {
         who: Hash,
         ms: Option<u32>,
@@ -628,12 +668,29 @@ pub struct ChatView {
     pub old: Option<Hash>,
     /// It needs a newer version of Warble than this one.
     pub moved: bool,
+    /// Someone whose newer version sends what this one can't read. Everything else goes on.
+    pub newer: Option<Hash>,
     /// There are older messages in the database.
     pub more: bool,
     /// The newest message is in the list.
     pub newest: bool,
     /// It isn't, and something new has come since then.
     pub came: bool,
+    /// How many messages of this person nobody else has yet.
+    pub waiting: u32,
+    /// What messages in the list answer, and the one in the message box, as far as it is from before the list.
+    pub quoted: Vec<MsgView>,
+}
+
+/// As much of a chat as shows while another one is open. It comes before the first picture, and the rest of the chat after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Head {
+    pub id: Hash,
+    pub unread: u32,
+    /// How many of them name you.
+    pub at: u32,
+    /// When the last message was sent, in a chat with one person. The list of them is sorted by that.
+    pub last: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -643,6 +700,8 @@ pub struct DeviceView {
     pub system: String,
     pub online: bool,
     pub seen: i64,
+    /// When it was linked.
+    pub made: i64,
     pub here: bool,
 }
 
@@ -707,7 +766,6 @@ pub struct DmInfo {
 pub enum Joining {
     /// The doors to a room are being tried.
     Looking {
-        room: Hash,
         name: String,
         /// They have asked to come in before, and nobody has decided yet as far as they know.
         asked: bool,
@@ -748,13 +806,19 @@ pub struct Told {
 pub enum Event {
     /// There is nobody here yet.
     Fresh,
+    /// Someone tried to join this room with an invite of this person, and their version of Warble doesn't fit this one.
+    OtherVersion(Hash),
     /// Another device of this person signed this one out. [`Event::Fresh`] comes next.
     TakenOff,
+    /// This person has reset their identity since, so this device is signed out. [`Event::Fresh`] comes next.
+    WasReset,
     /// So many rooms and chats are stored here that this version can't open. They stay where they are.
     CantOpen(usize),
     /// Whether nothing can be saved, because the disk is full or Warble may not write to its folder. What friends send
     /// doesn't show up until that is over.
     CantSave(bool),
+    /// Since the start, everyone has been told, and every room, and the chat that shows first.
+    Loaded,
     Me(Box<MeView>),
     Person(Box<PersonView>),
     Room(Box<RoomView>),
@@ -762,7 +826,8 @@ pub enum Event {
     /// What was to be said in a chat couldn't be. It goes back to where it was written.
     Unsaid {
         chat: Hash,
-        text: String,
+        /// The number that the app gave it.
+        post: u64,
     },
     /// Someone reset their identity. The chat with them goes on under the new one.
     Renewed {
@@ -777,6 +842,8 @@ pub enum Event {
     /// Whether this PC has a network at all.
     Online(bool),
     Chat(Box<ChatView>),
+    /// The chats that come after the first picture.
+    Heads(Vec<Head>),
     Requests(Vec<RequestView>),
     Words(Vec<&'static str>),
     Unlocked(bool),
@@ -788,7 +855,8 @@ pub enum Event {
     /// An invite was kept that nobody came in with yet.
     Invited(String),
     DmInfo(Result<DmInfo, &'static str>),
-    Joining(Joining),
+    /// How far joining this room has come. Several can be going on beside each other.
+    Joining(Hash, Joining),
     /// A new invite link, and whether it shows this PC's address.
     InviteLink {
         room: Hash,
@@ -797,16 +865,21 @@ pub enum Event {
         history: bool,
         shows_ip: bool,
     },
-    DmLink(String),
+    /// Your own link, or nothing as long as it can't work without showing where you are.
+    DmLink(Option<String>),
     /// A message went out. The app looks up where its links lead.
     Sent {
         chat: Hash,
         msg: Hash,
         text: String,
+        /// The number that the app gave it. Messages that the app didn't send itself have none.
+        post: Option<u64>,
     },
     Told(Told),
     /// These messages were deleted, so nothing may go on showing what they said.
     Untold(Vec<Hash>),
+    /// These messages were read on another device, so nobody has to be called to them here.
+    ReadElsewhere(Vec<Hash>),
     /// A message says something else now.
     Retold {
         msg: Hash,
@@ -851,9 +924,10 @@ pub enum Event {
         sure: bool,
     },
     Weighed(u64),
-    Exported(bool),
+    /// A backup is written, or what went wrong.
+    Exported(Result<(), String>),
     /// Whether the recovery code or a backup file worked, and otherwise what is wrong: the "words", the "secret" of the
-    /// file, the "person" it belongs to, that it is too "old", or that it is "damaged".
+    /// file, the "person" it belongs to, that it is too "old" or from a "newer" version, or that it is "damaged".
     Restored(Result<(), &'static str>),
     RelayWorks(bool),
     /// Someone's Warble is newer. This is the signed list of what it is made of.

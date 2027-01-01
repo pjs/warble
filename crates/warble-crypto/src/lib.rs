@@ -22,7 +22,6 @@ pub mod vault;
 use std::fmt;
 
 use aws_lc_rs::digest;
-use aws_lc_rs::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -160,7 +159,7 @@ pub fn hex(b: &[u8]) -> String {
 /// Random bytes from the operating system's generator.
 pub fn random<const N: usize>() -> [u8; N] {
     let mut out = [0; N];
-    aws_lc_rs::rand::SystemRandom::new().fill(&mut out).expect("the system's random generator works");
+    getrandom::fill(&mut out).expect("the system's random generator works");
     out
 }
 

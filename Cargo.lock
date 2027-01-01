@@ -3285,9 +3285,11 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -9611,6 +9613,7 @@ dependencies = [
  "nokhwa",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications 0.3.2",
  "qrcodegen",
@@ -9618,9 +9621,11 @@ dependencies = [
  "reqwest",
  "rfd",
  "rqrr",
+ "rustix 1.1.7",
  "security-framework",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sys-locale",
  "tokio",
  "tray-icon",
@@ -9646,6 +9651,7 @@ dependencies = [
  "x11rb 0.14.0",
  "zbus 5.19.2",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -9666,6 +9672,8 @@ dependencies = [
  "data-encoding",
  "fs4",
  "iroh",
+ "libc",
+ "percent-encoding",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -9674,6 +9682,8 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
+ "unicode-segmentation",
  "warble-crypto",
  "warble-net",
  "warble-sync",
@@ -9691,6 +9701,7 @@ dependencies = [
  "bip39",
  "data-encoding",
  "fips205",
+ "getrandom 0.4.4",
  "libcrux-ml-dsa",
  "libcrux-ml-kem",
  "openmls",
@@ -9758,6 +9769,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "warble-late"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "warble-media"
 version = "0.1.0"
 dependencies = [
@@ -9787,6 +9806,7 @@ dependencies = [
  "n0-mainline",
  "netdev",
  "noq",
+ "noq-udp",
  "objc2-core-foundation",
  "portmapper",
  "rcgen",
@@ -9827,6 +9847,7 @@ dependencies = [
  "rav1d",
  "tokio",
  "tracing",
+ "warble-late",
  "warble-voice",
  "windows",
  "windows-capture",
@@ -9880,6 +9901,8 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "pollster",
  "resvg",
+ "rustix 1.1.7",
+ "sys-locale",
  "taffy",
  "unicode-script",
  "unicode-segmentation",
@@ -9889,6 +9912,9 @@ dependencies = [
  "wgpu",
  "windows",
  "winit",
+ "x11-dl",
+ "x11rb 0.14.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -9914,6 +9940,7 @@ dependencies = [
  "libc",
  "nnnoiseless",
  "opusic-sys",
+ "pulseaudio",
  "rtrb",
  "rustfft",
  "sonora",

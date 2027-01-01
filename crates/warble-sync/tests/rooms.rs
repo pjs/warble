@@ -4,19 +4,21 @@
 //! Rooms on several simulated PCs that come and go. There is no network here: a list of links says who can reach whom,
 //! and messages take a moment to arrive.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use warble_crypto::hybrid::{Key, Seed, Single, Use};
 use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
-use warble_crypto::{Hash, random};
+use warble_crypto::{Hash, pack, random, unpack};
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
-use warble_sync::log::{Moment, What};
+use warble_sync::log::{Moment, Named, Profile, What};
 use warble_sync::members::{
-    Act, Change, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
+    Act, Change, Icon, InviteCard, Joining, Kind, Last, Role, Setting, SignedChange, joining, resetting,
 };
-use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Room, RoomError, To};
-use warble_sync::store::Store;
+use warble_sync::room::{self, Cx, Event, Me, Msg, Out, Package, Room, RoomError, To};
+use warble_sync::store::{CHECKED, Store};
+use warble_sync::tree::{self, Tree};
 
 const START: i64 = 1_800_000_000_000;
 
@@ -78,13 +80,22 @@ struct World {
     busy: Vec<i64>,
     /// How much of each kind was sent.
     bytes: BTreeMap<String, (usize, usize)>,
+    /// How many messages and bytes went out of each PC in each second.
+    loads: BTreeMap<(usize, i64), [usize; 2]>,
     /// What happens to the welcomes that one PC gets.
     welcomes: Option<(usize, Welcomes)>,
     /// Its links stay up, but it does nothing.
     hung: Option<usize>,
-    /// They have the first version, which knows neither links that begin with a mark nor a hash of the last messages.
+    /// They have the first version, which knows neither links that begin with a mark nor a hash of the last messages. It
+    /// doesn't hand things on either.
     old: Vec<usize>,
+    /// They keep for themselves what they were to hand on.
+    lazy: Vec<usize>,
+    /// This one can't read changes that say [`NEW`], as if they were of a kind that it doesn't know.
+    cuts: Option<usize>,
 }
+
+const NEW: u16 = 999;
 
 #[derive(Clone, Copy)]
 enum Welcomes {
@@ -108,9 +119,12 @@ impl World {
             rate: 0,
             busy: vec![],
             bytes: BTreeMap::new(),
+            loads: BTreeMap::new(),
             welcomes: None,
             hung: None,
             old: vec![],
+            lazy: vec![],
+            cuts: None,
         };
         let p = &mut w.pcs[0];
         p.room = Some(Room::create(Cx { store: &p.store, me: &p.me, now: START, tick: START }, Kind::Room).unwrap());
@@ -138,8 +152,9 @@ impl World {
         for o in out {
             match o {
                 Out::Event(e) => self.pcs[i].events.push(e),
-                Out::Ahead(to, m) => {
+                Out::Ahead(to, mut m) => {
                     let Some(j) = (0..self.pcs.len()).find(|j| self.pcs[*j].me.device == to) else { continue };
+                    self.cut_new(j, &mut m);
                     if self.linked(i, j) {
                         let takes = (warble_crypto::pack(&m).len() * 1000).checked_div(self.rate).unwrap_or(0);
                         let at = self.now + 20 + takes as i64;
@@ -158,11 +173,14 @@ impl World {
                         }
                         self.sent += 1;
                         if let Msg::Changes(c) = &m {
-                            self.changes += c.len();
+                            self.changes += c.list.len();
                         }
                         // Everything crosses the wire as bytes, as it would for real.
                         let b = warble_crypto::pack(&m);
+                        let load = self.loads.entry((i, self.now / 1000)).or_default();
+                        *load = [load[0] + 1, load[1] + b.len()];
                         let mut m = warble_crypto::unpack(&b).unwrap();
+                        self.cut_new(j, &mut m);
                         if let (Msg::Welcome { line, .. }, Some((_, how))) =
                             (&mut m, self.welcomes.filter(|w| w.0 == j))
                         {
@@ -171,11 +189,16 @@ impl World {
                                 Welcomes::Lost => continue,
                             }
                         }
+                        if let (Msg::Pass { to, .. }, true) = (&mut m, self.lazy.contains(&j)) {
+                            to.clear();
+                        }
                         if self.old.contains(&i) || self.old.contains(&j) {
                             match &mut m {
+                                Msg::Pass { .. } => panic!("the first version doesn't know that"),
+                                Msg::Welcome { to, .. } => assert_ne!(*to, Hash::ZERO, "nor who that is for"),
                                 Msg::Hello(h) => {
                                     assert_ne!(h.links.first(), Some(&Hash::ZERO), "only what changed");
-                                    h.links.retain(|d| *d != Hash([1; 48]));
+                                    h.links.retain(|d| *d != Hash([1; 48]) && *d != Hash([2; 48]));
                                 }
                                 Msg::History { bytes, .. } => {
                                     let k = self.pcs[i].room.as_ref().unwrap().secret("warble history").unwrap();
@@ -200,6 +223,16 @@ impl World {
                     }
                 }
             }
+        }
+    }
+
+    fn cut_new(&self, to: usize, m: &mut Msg) {
+        if self.cuts == Some(to)
+            && let Msg::Changes(c) = m
+            && let Some(i) = c.list.iter().position(|c| matches!(c.change.act, Act::Later { kind: NEW, .. }))
+        {
+            c.list.truncate(i);
+            c.cut = true;
         }
     }
 
@@ -366,8 +399,14 @@ impl World {
 
     fn remove(&mut self, by: usize, who: usize) {
         let who = vec![self.id(who)];
-        let last = self.pcs[by].room.as_ref().unwrap().last_of(&who);
+        let last = self.pcs[by].room.as_ref().unwrap().last_of(&self.pcs[by].me, &who);
         self.act(by, Act::Remove { who, last, since: None });
+    }
+
+    fn remove_and_clear(&mut self, by: usize, who: usize) {
+        let who = vec![self.id(who)];
+        let last = self.pcs[by].room.as_ref().unwrap().last_of(&self.pcs[by].me, &who);
+        self.act(by, Act::Remove { who, last, since: Some(0) });
     }
 
     fn saw(&mut self, i: usize, e: &Event) -> bool {
@@ -399,6 +438,7 @@ fn a_room_that_moved_on_stands_still() {
     let mut w = World::room(&["Ana", "Ben"]);
     w.say(0, "before");
     w.run(3000);
+    w.act(0, Act::Formats(vec![1, u16::MAX]));
     w.act(0, Act::Format(u16::MAX));
     w.run(3000);
     let epoch = w.with(1, |r, _| r.epoch());
@@ -415,6 +455,39 @@ fn a_room_that_moved_on_stands_still() {
     assert_eq!(w.role(0, 1), None);
 }
 
+/// A later version should never send anything that an earlier one can't read, but one that does has to be noticed.
+#[test]
+fn changes_that_can_not_be_read_are_noticed() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.cuts = Some(1);
+    let needs = |w: &mut World| w.with(1, |r, _| r.newer().is_some());
+    // Only one person sends such a thing, and that could be anything.
+    w.groups(&[&[0, 1, 2], &[1, 3]]);
+    w.act(3, Act::Later { kind: NEW, what: vec![] });
+    w.run(5000);
+    assert!(!needs(&mut w), "one person is enough to worry everyone");
+    // Nobody else is here who could tell.
+    w.groups(&[&[1, 3]]);
+    w.run(5000);
+    assert!(needs(&mut w));
+    w.groups(&[&[0, 1, 2]]);
+    w.run(5000);
+    assert!(!needs(&mut w));
+    // By now, everyone else has it.
+    w.groups(&[&[0, 2, 3]]);
+    w.run(5000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(5000);
+    assert!(needs(&mut w));
+    // After the update, it goes on.
+    w.groups(&[&[0, 2, 3]]);
+    w.cuts = None;
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(10_000);
+    assert!(!needs(&mut w));
+    w.agree(&[0, 1, 2, 3]);
+}
+
 #[test]
 fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
     let mut w = World::room(&["Ana", "Ben", "Cleo"]);
@@ -426,7 +499,7 @@ fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
     let path = dir.join("a.db");
     let cleo = w.pcs[2].me.id;
     let p = &mut w.pcs[1];
-    p.store.copy_to(&Store::open(&path, &[0; 32]).unwrap()).unwrap();
+    p.store.copy_to(&Store::open(&path, &[0; 32]).unwrap(), true).unwrap();
     {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.pragma_update(None, "key", format!("x'{}'", "00".repeat(32))).unwrap();
@@ -791,7 +864,7 @@ fn nobody_who_is_out_opens_later_changes() {
     after.dedup();
     let fay = make(&w, 4, after, joins(&w, 6, id, &key));
     let d = w.pcs[5].me.device;
-    w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![fay.clone()]))).unwrap();
+    w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![fay.clone()].into()))).unwrap();
     assert!(w.pcs[1].room.as_ref().unwrap().members().has(&fay.id()));
     w.run(4000);
     assert!(!knows(&w, 5), "Dave is none of her business");
@@ -935,13 +1008,44 @@ fn a_second_device_and_its_removal() {
     w.run(500);
     let gone = DeviceGone::of(&w.pcs[1].me.card.what, w.now);
     let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
-    let last = w.pcs[2].room.as_ref().unwrap().last_of(&[w.id(1)]).into_iter().find(|l| l.device == w.pcs[1].me.device);
+    let last = w.pcs[2]
+        .room
+        .as_ref()
+        .unwrap()
+        .last_of(&w.pcs[2].me, &[w.id(1)])
+        .into_iter()
+        .find(|l| l.device == w.pcs[1].me.device);
     w.act(2, Act::DeviceGone { card, last });
     w.run(15_000);
     w.say(0, "bye PC");
     w.run(500);
     w.agree_on(&[0, 2], &["from the PC", "from the laptop", "bye PC"]);
     assert_eq!(w.texts(1).len(), 2);
+}
+
+/// Two devices of one person name them anew in the same millisecond. Everyone ends up with the same name, whichever they
+/// heard first.
+#[test]
+fn two_names_at_the_same_moment() {
+    let mut w = World::room(&["Alice", "Bob"]);
+    let laptop = w.pcs[1].other("Bob's laptop");
+    w.pcs.push(laptop);
+    let card = Box::new(w.pcs[2].me.card.clone());
+    w.act(1, Act::Device(card));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(2000);
+    for round in 0..4 {
+        for (i, name) in [(1, format!("PC {round}")), (2, format!("laptop {round}"))] {
+            let p = Profile { name, face: Icon::Letter, nick: true };
+            w.with(i, |r, cx| r.introduce(cx, p).unwrap());
+        }
+        w.run(2000);
+        let bob = w.id(1);
+        let names = [0, 1, 2].map(|i| w.pcs[i].room.as_ref().unwrap().nick(&bob).unwrap().name.clone());
+        assert!(names[0].ends_with(&round.to_string()) && names.iter().all(|n| *n == names[0]), "{names:?}");
+    }
 }
 
 /// Whoever deletes a room keeps the links, but what still comes for it leads nowhere, also the questions. Right after,
@@ -1190,6 +1294,61 @@ fn a_restart_loses_nothing() {
     w.agree_on(&[0, 1], &["one", "two", "three"]);
 }
 
+/// What was checked at one start isn't checked at the next one, but only if it is still the same, byte for byte.
+#[test]
+fn a_changed_signature_is_noticed_at_the_start() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.run(12_000);
+    let p = &w.pcs[1];
+    let id = p.room.as_ref().unwrap().id;
+    // The rooms of a database, and what to remember.
+    let open = |s: &Store, build: &str| {
+        let cx = Cx { store: s, me: &p.me, now: w.now, tick: w.now };
+        let (mut all, checked) = Room::open_all(cx, s.rooms().unwrap(), build);
+        (all.remove(0).1, checked)
+    };
+    let rows = |s: &Store| s.change_rows(s.rooms().unwrap()[0].0).unwrap();
+    // The same database, with other changes in it.
+    let with = |rows: &[Vec<u8>], old: &Store| {
+        let s = Store::in_memory().unwrap();
+        let n = s.add_room(&id).unwrap();
+        rows.iter().for_each(|r| s.save_change(n, &unpack(r).unwrap()).unwrap());
+        if let Some(c) = old.get::<Vec<room::Checked>>(CHECKED).unwrap() {
+            s.set(CHECKED, &c).unwrap();
+        }
+        s
+    };
+    let (all, none) = (rows(&p.store), Store::in_memory().unwrap());
+    let s = with(&all, &none);
+    let (room, checked) = open(&s, "one");
+    assert_eq!(room.unwrap().members().len(), all.len());
+    let checked = checked.unwrap();
+    assert_eq!(checked.len(), 1);
+    s.set(CHECKED, &checked).unwrap();
+    assert_eq!(open(&s, "one").1, None, "nothing new");
+    assert_eq!(open(&s, "").1, None, "nothing is remembered without a name");
+    assert!(open(&s, "two").1.is_some_and(|c| c != checked), "another build checks it again");
+    // The signature is the last thing in each of them.
+    let flip = |i: usize| {
+        let mut all = all.clone();
+        *all[i].last_mut().unwrap() ^= 1;
+        all
+    };
+    for i in 1..all.len() {
+        let (room, checked) = open(&with(&flip(i), &s), "one");
+        assert!(room.unwrap().members().len() < all.len(), "change {i}");
+        assert_eq!(checked, Some(vec![]));
+    }
+    // With only the first ones checked, the others are checked now, and then all are remembered.
+    let few = with(&all[..2], &none);
+    few.set(CHECKED, &open(&few, "one").1.unwrap()).unwrap();
+    assert_eq!(open(&with(&all, &few), "one").1, Some(checked));
+    let last = all.len() - 1;
+    let (room, now) = open(&with(&flip(last), &few), "one");
+    assert!(room.unwrap().members().len() < all.len());
+    assert_eq!(now, Some(vec![]));
+}
+
 #[test]
 fn an_old_disk_image_is_noticed() {
     let mut w = World::room(&["Carol", "Bob", "Alice"]);
@@ -1199,7 +1358,7 @@ fn an_old_disk_image_is_noticed() {
     w.say(1, "one");
     w.run(500);
     let p = &w.pcs[1];
-    p.store.copy_to(&copy).unwrap();
+    p.store.copy_to(&copy, true).unwrap();
     w.say(1, "two");
     w.run(500);
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
@@ -1214,6 +1373,63 @@ fn an_old_disk_image_is_noticed() {
     assert_eq!(w.texts(1), ["one", "two"], "and hand them back");
 }
 
+/// Bob writes something, puts an older copy of the data back and writes something else before the others are there.
+#[test]
+fn whoever_writes_on_an_old_disk_image_gets_everything_back() {
+    for (before, after) in [(2, 1), (1, 1), (3, 2), (1, 3), (120, 2)] {
+        // Alice is away until Bob is, so that she only hears of it from Carol. Dave comes back to Alice alone.
+        let mut w = World::room(&["Carol", "Bob", "Alice", "Dave"]);
+        w.run(12_000);
+        w.say(1, "one");
+        w.run(500);
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
+        let again = Store::in_memory().unwrap();
+        copy.copy_to(&again, true).unwrap();
+        w.groups(&[&[0, 1]]);
+        for i in 0..before {
+            w.say(1, &format!("before {i}"));
+        }
+        w.run(2000);
+        w.groups(&[]);
+        let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
+        let p = &mut w.pcs[1];
+        p.store = copy;
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        for i in 0..after {
+            w.say(1, &format!("after {i}"));
+        }
+        w.run(500);
+        w.groups(&[&[0, 1]]);
+        // What has just been said shows no faster than someone types.
+        w.run(150_000);
+        assert!(w.saw(1, &Event::Clash(w.pcs[1].me.device)));
+        let all: Vec<_> = ["one".to_owned()]
+            .into_iter()
+            .chain((0..before).map(|i| format!("before {i}")))
+            .chain((0..after).map(|i| format!("after {i}")))
+            .collect();
+        w.groups(&[&[0, 2]]);
+        w.run(150_000);
+        w.groups(&[&[2, 3]]);
+        w.run(150_000);
+        // Erin is new, and Bob's old copy is put back once more. Neither meets anyone who wrote on it or was there.
+        let i = w.invite(3, true);
+        w.pcs.push(Pc::new("Erin"));
+        w.join_with(4, 3, &i);
+        w.run(150_000);
+        let p = &mut w.pcs[1];
+        p.store = again;
+        p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+        w.groups(&[&[1, 3]]);
+        w.run(150_000);
+        for i in 0..5 {
+            let lacks: Vec<_> = all.iter().filter(|t| !w.texts(i).contains(t)).collect();
+            assert!(lacks.is_empty(), "{before} before, {after} after: {} lacks {lacks:?}", w.pcs[i].name);
+        }
+    }
+}
+
 #[test]
 fn a_chain_that_goes_two_ways_stops() {
     let mut w = World::room(&["Carol", "Mallory", "Alice"]);
@@ -1221,7 +1437,7 @@ fn a_chain_that_goes_two_ways_stops() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.groups(&[&[0, 1]]);
     w.say(1, "yes");
     w.run(500);
@@ -1571,7 +1787,7 @@ fn a_removal_clears_what_is_dated_ahead() {
     w.run(2000);
     assert_eq!(w.texts(1).len(), 3);
     let who = vec![w.id(2)];
-    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&w.pcs[0].me, &who);
     w.act(0, Act::Remove { who, last, since: Some(since) });
     w.run(2000);
     w.agree_on(&[0, 1], &["hello"]);
@@ -1596,6 +1812,31 @@ fn a_long_history_shows_at_once() {
     let got: Vec<String> = w.texts(2).iter().map(|t| t[..4].trim_end_matches(['x', ' ']).to_owned()).collect();
     let all: Vec<String> = (0..300).map(|n| n.to_string()).collect();
     assert_eq!(got, all);
+}
+
+/// Behind a slow line, whoever comes back sees the newest messages soon, and doesn't have to wait for the older ones first.
+#[test]
+fn the_newest_messages_come_first_over_a_slow_line() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.groups(&[&[0, 1]]);
+    let long = "x".repeat(1000);
+    for n in 0..300 {
+        w.say(0, &format!("{n} {long}"));
+        w.now += 1100;
+    }
+    w.run(1000);
+    w.rate = 65_000;
+    w.groups(&[&[0, 1, 2]]);
+    let start = w.now;
+    while !w.texts(2).iter().any(|t| t.starts_with("299 ")) {
+        w.run(20);
+        assert!(w.now - start < 20_000, "the newest one never comes");
+    }
+    let (after, many) = (w.now - start, w.texts(2).len());
+    assert!(after < 2000, "the newest one comes after {after} ms");
+    assert!((10..300).contains(&many), "{many} come with it");
+    w.run(60_000);
+    assert_eq!(w.texts(2), w.texts(0));
 }
 
 /// Whoever is removed may say something before they hear of it. If the same device comes back later, that is a piece of its
@@ -1638,7 +1879,7 @@ fn what_does_not_count_is_not_asked_for_forever() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.groups(&[&[0, 1]]);
     w.say(1, "yes");
     w.say(1, "yes yes");
@@ -1765,6 +2006,80 @@ fn staggered_schedules_end_up_the_same_4() {
     schedules(3);
 }
 
+impl World {
+    /// Whoever `who` has among those with the keys.
+    fn holders(&self, who: usize) -> BTreeSet<Hash> {
+        let r = self.pcs[who].room.as_ref().unwrap();
+        (0..64).filter_map(|n| r.at(n)).collect()
+    }
+}
+
+/// Someone gave way to another part of a split room before they had heard of every note, but their own part goes on. The
+/// others count them as one of those with the keys, so they have to go on with them by themselves.
+#[test]
+fn whoever_gave_way_too_early_goes_on() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1, 2]]);
+    w.with(3, |r, _| r.give_way());
+    w.say(0, "meanwhile");
+    w.with(1, |r, cx| r.renew(cx)).unwrap();
+    w.run(3000);
+    assert!(!w.pcs[3].room.as_ref().unwrap().is_in());
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(5000);
+    w.agree_on(&[0, 1, 2, 3], &["meanwhile"]);
+}
+
+/// The same, but someone was removed meanwhile. They get nothing from whoever goes on with the keys from before that.
+#[test]
+fn whoever_goes_on_does_not_bring_back_someone_removed() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.with(3, |r, _| r.give_way());
+    w.remove(0, 2);
+    w.run(12_000);
+    let (old, cleo) = (w.pcs[3].room.as_ref().unwrap().epoch(), w.pcs[2].me.device);
+    assert!(!w.holders(0).contains(&cleo));
+    // Dave still has a link to Cleo when he hears of it.
+    w.groups(&[&[0, 1, 3]]);
+    w.connect(2, 3);
+    let mut said = 0;
+    for _ in 0..500 {
+        w.run(20);
+        let knows = w.role(3, 2).is_none();
+        if knows && said < 3 {
+            w.say(3, &format!("secret {said}"));
+            said += 1;
+        }
+        assert!(!w.holders(0).contains(&cleo) && !w.holders(1).contains(&cleo), "Cleo came back");
+    }
+    assert_eq!(said, 3);
+    w.agree(&[0, 1, 3]);
+    assert_ne!(w.pcs[3].room.as_ref().unwrap().epoch(), old);
+    assert_eq!(w.texts(0).len(), 3);
+    assert!(w.texts(2).is_empty(), "Cleo got {:?}", w.texts(2));
+}
+
+/// Someone was removed and let in again after they gave way. Their keys from before the removal never count again.
+#[test]
+fn keys_from_before_a_removal_stay_given_up() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[0, 1, 2]]);
+    let old = w.pcs[3].room.as_ref().unwrap().epoch();
+    w.remove(0, 3);
+    w.run(12_000);
+    w.with(3, |r, _| r.give_way());
+    w.join(3, 0);
+    w.act(0, Act::LetIn { who: w.id(3), yes: true });
+    w.groups(&[&[0, 1, 2, 3]]);
+    for _ in 0..1000 {
+        let r = w.pcs[3].room.as_ref().unwrap();
+        assert!(!r.is_in() || r.epoch() != old, "Dave went on with keys from before");
+        w.run(20);
+    }
+    w.agree(&[0, 1, 2, 3]);
+}
+
 /// What comes while the disk is full isn't stored, and has to be asked for again once there is room.
 #[test]
 fn what_came_while_the_disk_was_full_comes_back() {
@@ -1889,7 +2204,7 @@ fn whoever_comes_back_after_a_flood_is_heard() {
     w.run(1000);
     assert!(w.texts(0).len() < 40, "{} of them show already", w.texts(0).len());
     let who = vec![w.id(1)];
-    let last = w.pcs[0].room.as_ref().unwrap().last_of(&who);
+    let last = w.pcs[0].room.as_ref().unwrap().last_of(&w.pcs[0].me, &who);
     w.act(0, Act::Remove { who, last, since: Some(START) });
     w.run(3000);
     w.join(1, 0);
@@ -2280,19 +2595,20 @@ fn nobody_who_was_removed_stops_a_room() {
         (0..n).map(|i| SignedChange::new(&me.key, one(i))).collect()
     };
     let d = w.pcs[2].me.device;
-    // While they are still in the room, nothing holds them back.
+    // Also while they are still in the room, only a few stay of those that start from the same point.
     for part in junk(&w, 150).chunks(50) {
         let part = part.to_vec();
-        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part))).unwrap();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(part.into()))).unwrap();
     }
     w.run(5000);
-    assert!(size(&w, 1) > 150, "{} {}", size(&w, 0), size(&w, 1));
+    assert_eq!(size(&w, 0), size(&w, 1));
+    assert!(size(&w, 1) < 30, "{}", size(&w, 1));
     w.remove(0, 2);
     w.run(3000);
     assert!(w.role(0, 2).is_none());
     let before = size(&w, 0);
     for one in junk(&w, 100) {
-        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(vec![one]))).unwrap();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Changes(vec![one].into()))).unwrap();
     }
     w.run(3000);
     assert!(size(&w, 0) - before < 70, "{} more", size(&w, 0) - before);
@@ -2305,6 +2621,340 @@ fn nobody_who_was_removed_stops_a_room() {
     w.say(0, "still here");
     w.run(2000);
     w.agree(&[0, 1]);
+}
+
+/// Changes that start from an old point make everyone work out the list again. Someone who sends many of them can't keep
+/// the others busy, or keep them from hearing of a removal and letting someone in.
+#[test]
+fn nobody_keeps_the_others_busy_with_changes() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.pcs.push(Pc::new("Cleo"));
+    let old = w.pcs[0].room.as_ref().unwrap().members().heads();
+    for _ in 0..150 {
+        w.act(0, Act::Formats(vec![1]));
+    }
+    w.run(5000);
+    w.agree(&[0, 1, 2]);
+    let (room, d) = (w.pcs[0].room.as_ref().unwrap().id, w.pcs[2].me.device);
+    let work = |w: &World| w.pcs[1].room.as_ref().unwrap().members().work();
+    // Each comes after the one before and another change of Ana's.
+    let all = w.pcs[0].room.as_ref().unwrap().members().missing(&old);
+    let (mut last, mut junk) = (old[0], vec![]);
+    for (i, c) in all.iter().take(140).enumerate() {
+        let (me, act) = (&w.pcs[2].me, Act::Formats(vec![1]));
+        let (after, time) = (vec![last, c.id()], w.now + i as i64);
+        let c =
+            Change { room, by: me.device, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act };
+        junk.push(SignedChange::new(&me.key, c));
+        last = junk[i].id();
+    }
+    let start = work(&w);
+    let mut most = 0;
+    for (i, one) in junk.into_iter().enumerate() {
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one].into()))).unwrap();
+        if i == 30 {
+            // Someone who isn't on the list can't have much kept for them meanwhile, and only what a newcomer sends.
+            let out = Pc::new("Out").me;
+            let waiting = |w: &World| {
+                let t = w.pcs[1].room.as_ref().unwrap().trace();
+                t.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
+            };
+            w.with(1, |r, cx| r.link_up(cx, out.device));
+            let before = waiting(&w);
+            assert!(before > 0, "the list rests");
+            for n in 0..6 {
+                let what = Package { room, device: out.device, time: w.now + n, package: vec![0; 300_000] };
+                let p = Signed::new(&out.key, Use::Package, what);
+                w.with(1, |r, cx| r.receive(cx, out.device, Msg::Package(Box::new(p)))).unwrap();
+                w.with(1, |r, cx| r.receive(cx, out.device, Msg::Notes(vec![]))).unwrap();
+            }
+            assert_eq!(waiting(&w) - before, 3, "up to a megabyte");
+        }
+        if i == 60 {
+            w.join(3, 0);
+            w.connect(1, 3);
+        }
+        w.run(20);
+        most = most.max(work(&w) - start);
+    }
+    // Without a limit it is more than 60,000.
+    assert!(most < 30_000, "went through {most} changes");
+    assert!(w.pcs[1].room.as_ref().unwrap().list().device(&w.pcs[3].me.device).is_some(), "Cleo is in");
+    w.remove(0, 2);
+    w.run(2000);
+    assert_eq!(w.role(1, 2), None, "Ben heard of it");
+    w.run(20_000);
+    w.agree(&[0, 1, 3]);
+    w.say(3, "hi");
+    w.run(2000);
+    assert!(w.texts(1).contains(&"hi".to_owned()));
+}
+
+/// Changes with a wrong signature are refused, but only after it was checked. That counts, so they don't keep anyone busy
+/// either. Honest ones of someone who was away for long don't count, however many there are.
+#[test]
+fn false_signatures_count_as_work() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.groups(&[&[0], &[1, 2]]);
+    for _ in 0..400 {
+        w.act(0, Act::Formats(vec![1]));
+    }
+    let from = w.now;
+    w.connect(0, 1);
+    while w.pcs[1].room.as_ref().unwrap().members().heads() != w.pcs[0].room.as_ref().unwrap().members().heads() {
+        w.run(20);
+        assert!(w.now < from + 1000, "400 honest ones take longer than they have to");
+    }
+    w.run(3000);
+    let (r, d) = (w.pcs[1].room.as_ref().unwrap(), w.pcs[2].me.device);
+    let (room, after, time) = (r.id, r.members().heads(), w.now);
+    let wrong = Key::from_seed(&Seed::new());
+    let act = Act::Formats(vec![1]);
+    let c = Change { room, by: d, after, epoch: Hash::ZERO, time, ahead: 0, past: vec![], salt: random(), act };
+    let one = SignedChange::new(&wrong, c);
+    let work = |w: &World| w.pcs[1].room.as_ref().unwrap().members().work();
+    let before = work(&w);
+    for _ in 0..40 {
+        w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![one.clone(); 400].into()))).unwrap();
+        w.run(50);
+    }
+    // Each is as much as 25 that are gone through, and there were 16,000.
+    let checked = (work(&w) - before) / 25;
+    assert!((64..1000).contains(&checked), "checked {checked}");
+    w.act(0, Act::Set(Setting::Name("new".into())));
+    w.run(3000);
+    assert_eq!(w.pcs[1].room.as_ref().unwrap().list().settings.name, "new");
+}
+
+/// Someone resets their identity on a new PC that hears of the room from `by`.
+fn reset(w: &mut World, who: usize, by: usize) -> usize {
+    let new = Pc::new("Someone again");
+    let (old, id) = (w.id(who), new.me.id);
+    let sig = w.pcs[who].master.recovery().sign(Use::Reset, &resetting(&old, &id));
+    let reset = warble_sync::members::Reset { old, new: new.me.person.clone(), sig };
+    let yes = Box::new(Key::from_seed(&new.master.identity()).sign(Use::Reset, &resetting(&old, &id)));
+    let act = Act::Reset { reset: Box::new(reset), device: Box::new(new.me.card.clone()), yes };
+    w.pcs.push(new);
+    let n = w.pcs.len() - 1;
+    w.learn(n, by);
+    w.with(n, |r, cx| r.act(cx, act)).unwrap();
+    n
+}
+
+/// In a quiet room, a few people confirm a reset. That someone left is not confirmed, because a thief with their device can
+/// say so, too.
+#[test]
+fn a_few_confirm_a_reset() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan", "Eve", "Fay"]);
+    w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+    w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+    w.run(5000);
+    let size = |w: &World| w.pcs[0].room.as_ref().unwrap().members().len();
+    let before = size(&w);
+    w.act(1, Act::Leave);
+    w.run(20_000);
+    assert_eq!(size(&w), before + 1, "nobody confirms it");
+    w.groups(&[&[0, 3, 4, 5]]);
+    let new = reset(&mut w, 2, 0);
+    w.groups(&[&[0, 3, 4, 5, new]]);
+    w.run(20_000);
+    assert_eq!(size(&w), before + 5, "three confirm it");
+    w.agree(&[0, 3, 4, 5, new]);
+}
+
+/// A thief has the unlocked device of an admin, who resets their identity. The thief goes round those who were away and
+/// haven't heard, one by one, and leaves there. They don't help the thief by doing what the app does by itself.
+#[test]
+fn a_thief_who_goes_round_wins_nobody() {
+    for (informed, away) in [(3, 4), (0, 1)] {
+        let mut names = vec!["Olga", "Cleo"];
+        names.extend(["In1", "In2", "In3"].iter().take(informed));
+        names.extend(["Aw1", "Aw2", "Aw3", "Aw4"].iter().take(away));
+        let mut w = World::room(&names);
+        w.act(0, Act::Role { who: w.id(1), role: Role::Admin });
+        w.run(5000);
+        w.groups(&[]);
+        w.run(1000);
+        let new = reset(&mut w, 1, 0);
+        let mut here = vec![new];
+        // If nobody else has heard of it, the new PC is alone for now.
+        if informed > 0 {
+            here.extend((0..2 + informed).filter(|i| *i != 1));
+        }
+        w.groups(&[&here]);
+        w.run(30_000);
+
+        let heads = w.pcs[1].room.as_ref().unwrap().members().heads();
+        w.act(1, Act::Set(Setting::Name("stolen".into())));
+        w.act(1, Act::Leave);
+        let theirs = w.pcs[1].room.as_ref().unwrap().members().missing(&heads);
+        let d = w.pcs[1].me.device;
+        for a in 2 + informed..2 + informed + away {
+            let theirs = Msg::Changes(theirs.clone().into());
+            w.with(a, |r, cx| {
+                r.link_up(cx, d);
+                r.receive(cx, d, theirs)
+            })
+            .unwrap();
+        }
+        w.run(30_000);
+        let all: Vec<usize> = (0..w.pcs.len()).filter(|i| *i != 1).collect();
+        w.groups(&[&all]);
+        w.run(60_000);
+        for i in &all {
+            assert!(w.role(*i, new).is_some(), "{i}, with {informed} who knew and {away} who didn't");
+            assert_ne!(w.pcs[*i].room.as_ref().unwrap().list().settings.name, "stolen");
+        }
+        w.agree(&all);
+    }
+}
+
+/// Time goes by, and everyone in the list looks every half an hour whether their keys are old. Gives back how often each
+/// gave itself new ones.
+fn days(w: &mut World, half_days: i64, who: &[usize]) -> Vec<usize> {
+    let mut times = vec![0; w.pcs.len()];
+    for _ in 0..half_days * 24 {
+        w.now += 29 * 60_000;
+        w.run(1000);
+        for &i in who {
+            times[i] += usize::from(w.with(i, |r, cx| r.renew_if_due(cx)).unwrap());
+        }
+        w.run(1000);
+    }
+    times
+}
+
+/// Each device gives itself new keys about once a week, without anyone doing anything.
+#[test]
+fn old_keys_are_renewed() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    let times = days(&mut w, 6, &[0, 1, 2]);
+    assert!(times.iter().all(|t| *t <= 1), "{times:?} within three days");
+    let more = days(&mut w, 36, &[0, 1, 2]);
+    let all: Vec<usize> = times.iter().zip(more).map(|(a, b)| a + b).collect();
+    assert!(all.iter().all(|t| (2..=6).contains(t)), "{all:?} within three weeks");
+    w.agree(&[0, 1, 2]);
+    // One who is alone doesn't do it, and does once they are back, but not at once.
+    w.groups(&[&[0, 1]]);
+    assert_eq!(days(&mut w, 24, &[2])[2], 0, "alone");
+    w.groups(&[&[0, 1, 2]]);
+    w.run(4 * 60_000);
+    assert!(!w.with(2, |r, cx| r.renew_if_due(cx)).unwrap(), "right after the others are back");
+    assert_eq!(days(&mut w, 1, &[2])[2], 1, "soon after");
+    w.agree(&[0, 1, 2]);
+    w.say(2, "still here");
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &["still here"]);
+}
+
+/// Someone sleeps while many join and leave, and writes something without a link. When they are back, only a plain member is
+/// there. They get in, and everyone has every message.
+#[test]
+fn back_after_many_came_and_went() {
+    const NEW: [&str; 15] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"];
+    let mut w = World::room(&["Owner", "Ben", "Sleeper"]);
+    w.run(10_000);
+    w.groups(&[&[0, 1]]);
+    w.say(2, "from the sleeper");
+    let mut all = vec!["from the sleeper".to_owned()];
+    for (n, name) in NEW.into_iter().enumerate() {
+        w.pcs.push(Pc::new(name));
+        let i = w.pcs.len() - 1;
+        w.join(i, 0);
+        w.connect(1, i);
+        w.run(3000);
+        for by in [1, i] {
+            let text = format!("{n} from {by}");
+            w.say(by, &text);
+            all.push(text);
+        }
+        w.run(1000);
+        w.remove(0, i);
+        w.run(2000);
+        w.cut(0, i);
+        w.cut(1, i);
+    }
+    w.run(5000);
+    w.agree(&[0, 1]);
+    let missed: usize = {
+        let r = w.pcs[1].room.as_ref().unwrap();
+        let p = &w.pcs[1].store;
+        let line = p.line(r.n, &r.epoch().unwrap(), 200).unwrap();
+        line.iter().filter_map(|e| p.epoch(r.n, e).unwrap()?.commit).map(|b| b.len()).sum()
+    };
+    (w.rate, w.busy) = (200_000, vec![w.now; w.pcs.len()]);
+    w.groups(&[&[1, 2]]);
+    w.pcs[2].events.clear();
+    let from = w.now;
+    all.sort();
+    let has = |w: &World, i: usize| {
+        let mut t = w.texts(i);
+        t.sort();
+        t
+    };
+    while w.now < from + 120_000 && (has(&w, 2) != all || has(&w, 1) != all) {
+        w.run(100);
+    }
+    assert!(missed > 300_000, "{missed} bytes are little enough to be handed over");
+    assert!(w.bytes.contains_key("Welcome"), "let in anew");
+    assert!(w.now - from < 15_000, "{} ms", w.now - from);
+    assert_eq!((has(&w, 1), has(&w, 2)), (all.clone(), all));
+    w.agree(&[1, 2]);
+}
+
+/// Nobody can keep the others from it by never being quiet or by changing the keys all the time.
+#[test]
+fn old_keys_are_renewed_in_a_busy_room() {
+    let mut w = World::room(&["Ana", "Ben", "Xen"]);
+    w.now += 12 * 86_400_000;
+    w.run(20_000);
+    let (mut took, mut n) = (None, 0);
+    while took.is_none() && n < 2 * 60 * 4 {
+        n += 1;
+        w.now += 29_000;
+        w.say(2, "again");
+        // Nobody has said that they have these keys when Ben looks.
+        w.with(2, |r, cx| r.renew(cx)).unwrap();
+        w.run(40);
+        took = w.with(1, |r, cx| r.renew_if_due(cx)).unwrap().then_some(n);
+        w.run(960);
+        took = took.or_else(|| w.with(1, |r, cx| r.renew_if_due(cx)).unwrap().then_some(n));
+    }
+    let minutes = took.expect("it happens in the end") / 2;
+    assert!((175..200).contains(&minutes), "{minutes} minutes");
+    w.run(10_000);
+    w.agree(&[0, 1, 2]);
+}
+
+/// Two do it in the same moment, and in a split room one in each half. Whoever loses does it again.
+#[test]
+fn keys_that_are_renewed_at_once() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.run(10_000);
+    for i in [1, 2] {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+    }
+    w.say(1, "one");
+    w.say(2, "two");
+    w.run(15_000);
+    w.agree(&[0, 1, 2, 3]);
+    let again = days(&mut w, 1, &[1, 2]);
+    assert_eq!(again.iter().sum::<usize>(), 1, "only the one whose keys didn't count: {again:?}");
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.run(2000);
+    for i in [1, 3] {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+        w.say(i, ["", "three", "", "four"][i]);
+    }
+    w.run(60_000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(60_000);
+    w.agree(&[0, 1, 2, 3]);
+    for i in 0..4 {
+        let mut all = w.texts(i);
+        all.sort();
+        assert_eq!(all, ["four", "one", "three", "two"], "{}", w.pcs[i].name);
+    }
 }
 
 /// Mallory, a plain member or someone who only waits, says that Ana's PC is Mallory's.
@@ -2342,7 +2992,7 @@ fn nobody_takes_the_device_of_another() {
                 act: Act::Device(Box::new(card)),
             };
             let (c, d) = (SignedChange::new(&m.me.key, c), m.me.device);
-            let _ = w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![c])));
+            let _ = w.with(1, |r, cx| r.receive(cx, d, Msg::Changes(vec![c].into())));
         }
         w.run(5000);
         for i in [0, 1] {
@@ -2685,12 +3335,12 @@ fn nobody_can_hide_what_someone_says_next() {
         };
         SignedChange::new(&w.pcs[1].me.key, c)
     };
-    // Only a change that lets someone in says that at all.
+    // It says nothing in a change that lets nobody in.
     let (other, join) = (change(5000, Act::Formats(vec![1])), change(5000, Act::Join(Box::new(j.clone()))));
     let endless = change(u64::MAX, Act::Join(Box::new(j)));
     for (to, from) in [(0, mallory), (1, alice)] {
-        for (c, counts) in [(&other, false), (&endless, false), (&join, true)] {
-            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+        for (c, counts) in [(&other, true), (&endless, false), (&join, true)] {
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()].into()))).unwrap();
             assert_eq!(w.pcs[to].room.as_ref().unwrap().members().has(&c.id()), counts);
         }
     }
@@ -2713,6 +3363,32 @@ fn nobody_can_hide_what_someone_says_next() {
     assert_eq!(w.texts(2), ["live", "while Bob was away"]);
 }
 
+/// Someone kept a package that Bob's PC signed and never got an answer to. Nothing but its date tells that it is old, as the
+/// dates inside it aren't looked at.
+#[test]
+fn an_old_package_adds_nobody() {
+    const MINUTE: i64 = 60_000;
+    let mut w = World::room(&["Alice", "Bob"]);
+    w.hung = Some(1);
+    w.run(12 * MINUTE);
+    for (age, adds) in [(11 * MINUTE, false), (9 * MINUTE, true)] {
+        let r = w.pcs[0].room.as_ref().unwrap();
+        let (id, before) = (r.id, r.epoch());
+        let me = &w.pcs[1].me;
+        let package = warble_crypto::mls::Ticket::new(&me.member).unwrap().package().to_vec();
+        let what = room::Package { room: id, device: me.device, time: w.now - age, package };
+        let (d, package) = (me.device, Signed::new(&me.key, Use::Package, what));
+        // Whoever says that they have the keys gets no others.
+        let heads = w.pcs[0].room.as_ref().unwrap().members().heads();
+        let h = room::Hello { heads, time: w.now, ..Default::default() };
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Hello(h))).unwrap();
+        w.with(0, |r, cx| r.receive(cx, d, Msg::Package(Box::new(package)))).unwrap();
+        w.run(15_000);
+        let after = w.pcs[0].room.as_ref().unwrap().epoch();
+        assert_eq!(after != before, adds, "{} minutes old", age / MINUTE);
+    }
+}
+
 /// Mallory asks for the keys again and again, says each time that they came, and changes something small in between.
 #[test]
 fn small_changes_dont_get_anyone_more_keys() {
@@ -2729,7 +3405,7 @@ fn small_changes_dont_get_anyone_more_keys() {
         let what = room::Package { room: w.pcs[0].room.as_ref().unwrap().id, device: d, time: w.now, package };
         let package = Signed::new(&me.key, Use::Package, what);
         for i in [0, 1] {
-            w.with(i, |r, cx| r.receive(cx, d, Msg::Changes(new.clone()))).unwrap();
+            w.with(i, |r, cx| r.receive(cx, d, Msg::Changes(new.clone().into()))).unwrap();
             w.with(i, |r, cx| r.receive(cx, d, Msg::Package(Box::new(package.clone())))).unwrap();
         }
         w.run(5000);
@@ -2835,7 +3511,7 @@ fn a_date_far_ahead_keeps_nothing_from_a_newcomer() {
         };
         let c = SignedChange::new(&w.pcs[1].me.key, c);
         for (to, from) in [(0, mallory), (1, alice)] {
-            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()]))).unwrap();
+            w.with(to, |r, cx| r.receive(cx, from, Msg::Changes(vec![c.clone()].into()))).unwrap();
         }
         w.learn(3, 0);
         (0..3).for_each(|i| w.connect(3, i));
@@ -3162,6 +3838,104 @@ fn old_and_new_versions_share_a_big_room() {
     }
 }
 
+/// Everyone joined while only the first was there, so they know little of each other. Then all come online within a second.
+/// Nobody splits off, nobody is left behind, and nobody sends the same as everyone else.
+fn come_online(n: usize, slow: usize, old: Vec<usize>, lazy: Vec<usize>) {
+    let names: Vec<&'static str> = (0..n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    (w.slow, w.old, w.lazy) = (slow, old, lazy);
+    let i = w.invite(0, false);
+    for k in 1..n {
+        w.join_with(k, 0, &i);
+        w.run(1500);
+        assert!(w.pcs[k].room.as_ref().unwrap().is_in());
+        w.cut(k, 0);
+    }
+    w.run(120_000);
+    w.changes = 0;
+    for step in 0..20 {
+        for (a, b) in (0..n).flat_map(|a| (0..a).map(move |b| (a, b))) {
+            if (a * 13 + b * 29 + slow) % 20 == step {
+                w.connect(a, b);
+            }
+        }
+        w.run(50);
+    }
+    w.say(n / 2, "right away");
+    // What isn't handed on has to be asked for once more.
+    w.run(if w.lazy.is_empty() { 24_000 } else { 60_000 });
+    w.say(n - 1, "a little later");
+    w.run(if w.lazy.is_empty() { 1500 } else { 8000 });
+    let all: Vec<usize> = (0..n).collect();
+    w.agree(&all);
+    for i in 0..n {
+        let texts = w.texts(i);
+        assert!(["right away", "a little later"].iter().all(|t| texts.contains(&t.to_string())), "{i}: {texts:?}");
+    }
+    // Each of them lacked those that came after them.
+    let least = n * (n - 1) / 2;
+    assert!(w.changes < 3 * least, "{} changes were sent, and {least} would do", w.changes);
+}
+
+#[test]
+fn everyone_comes_online_at_once() {
+    for slow in 1..4 {
+        come_online(14, slow, vec![], vec![]);
+    }
+}
+
+#[test]
+fn a_big_room_comes_online_at_once() {
+    come_online(32, 1, vec![], vec![]);
+}
+
+#[test]
+fn everyone_comes_online_with_old_versions_among_them() {
+    come_online(18, 2, vec![3, 9, 15], vec![]);
+}
+
+#[test]
+fn everyone_comes_online_and_some_hand_nothing_on() {
+    come_online(18, 3, vec![], vec![2, 7, 11]);
+}
+
+/// In a big room a few hand on what is large. If they don't, the others still hear of a removal and get the new keys.
+#[test]
+fn nobody_has_to_rely_on_those_who_hand_things_on() {
+    let names: Vec<&'static str> = (0..24).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names);
+    w.run(20_000);
+    w.lazy = (1..23).collect();
+    w.remove(0, 23);
+    w.run(200);
+    w.say(0, "without them");
+    w.run(15_000);
+    let all: Vec<usize> = (0..23).collect();
+    w.agree(&all);
+    for i in 0..23 {
+        assert!(w.texts(i).contains(&"without them".into()), "{i}");
+    }
+    assert!(!w.texts(23).contains(&"without them".into()));
+}
+
+/// Whoever is to hand something on only does so once, and not whatever they are told.
+#[test]
+fn nothing_is_handed_on_in_circles() {
+    let names: Vec<&'static str> = (0..12).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names);
+    w.run(10_000);
+    let to: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
+    let one = Msg::Pass { to: to.clone(), msg: Box::new(Msg::Echo(false)) };
+    let two = Msg::Pass { to: to.clone(), msg: Box::new(Msg::Pass { to, msg: Box::new(Msg::Changes(vec![].into())) }) };
+    let from = w.pcs[1].me.device;
+    for m in [one, two] {
+        let sent = w.sent;
+        w.with(2, |r, cx| r.receive(cx, from, m)).unwrap();
+        assert_eq!(w.sent, sent);
+    }
+}
+
 /// A member whose app says all the time that it has other messages, and never which ones, doesn't keep anyone from getting
 /// theirs from the others.
 #[test]
@@ -3199,4 +3973,1311 @@ fn nobody_keeps_the_others_from_being_asked() {
         w.run(20);
     }
     assert!(w.texts(away).contains(&"while away".into()));
+}
+
+fn put_back(w: &mut World, i: usize, copy: Store) {
+    let (n, id) = w.pcs[i].room.as_ref().map(|r| (r.n, r.id)).unwrap();
+    let p = &mut w.pcs[i];
+    p.store = copy;
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+}
+
+/// Dan comes after Bob said something, and only then Bob goes on from an older copy.
+#[test]
+fn a_second_way_shows_no_newcomer_the_past() {
+    let mut w = World::room(&["Carol", "Bob"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
+    for i in 0..3 {
+        w.say(1, &format!("before Dan {i}"));
+    }
+    w.run(2000);
+    w.groups(&[]);
+    w.pcs.push(Pc::new("Dan"));
+    w.join(2, 0);
+    w.cut(0, 2);
+    w.run(20_000);
+    put_back(&mut w, 1, copy);
+    w.say(1, "after Dan");
+    w.run(500);
+    w.connect(0, 1);
+    w.run(60_000);
+    assert!(all_texts(&w, 0).contains(&"after Dan".to_owned()));
+    w.connect(0, 2);
+    w.run(60_000);
+    assert!(!all_texts(&w, 2).iter().any(|t| t.starts_with("before")), "{:?}", all_texts(&w, 2));
+}
+
+/// Mallory is removed and goes another way after that. Alice hasn't heard of the removal and lacks the first way.
+#[test]
+fn whoever_was_removed_goes_no_second_way() {
+    let mut w = World::room(&["Carol", "Mallory", "Alice"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
+    w.groups(&[&[0, 1]]);
+    for i in 0..20 {
+        w.say(1, &format!("way A {i}"));
+    }
+    w.run(3000);
+    w.groups(&[]);
+    w.remove(0, 1);
+    w.run(20_000);
+    put_back(&mut w, 1, copy);
+    w.run(10_000);
+    for i in 0..15 {
+        w.say(1, &format!("after removal {i}"));
+    }
+    w.groups(&[&[1, 2]]);
+    w.run(30_000);
+    w.groups(&[&[0, 2]]);
+    w.run(60_000);
+    assert!(!all_texts(&w, 0).iter().any(|t| t.starts_with("after")), "{:?}", all_texts(&w, 0));
+}
+
+/// Bob goes on with a new key, and everything from the old one still counts. That ends when he is removed.
+#[test]
+fn a_removal_also_ends_a_key_that_was_given_up() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    let new = w.pcs[1].other("Bob with a new key");
+    w.pcs.push(new);
+    w.say(1, "one");
+    w.run(500);
+    let old = w.pcs[1].me.device;
+    let card = Box::new(w.pcs[3].me.card.clone());
+    w.act(1, Act::Device(card));
+    let gone = DeviceGone::of(&w.pcs[1].me.card.what, -w.now);
+    let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
+    w.act(1, Act::DeviceGone { card, last: None });
+    w.run(2000);
+    let end = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().list().last[&old].0;
+    assert_eq!((end(&w, 0), end(&w, 2)), (u64::MAX, u64::MAX));
+    w.remove(0, 1);
+    w.run(2000);
+    assert_eq!((end(&w, 0), end(&w, 2)), (1, 1));
+}
+
+/// Also keys given up one after the other, and one that Bob never said anything with.
+#[test]
+fn a_removal_names_every_key_that_was_given_up() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    for (i, name) in ["second", "third"].into_iter().enumerate() {
+        let new = w.pcs[1].other(name);
+        w.pcs.push(new);
+        let card = Box::new(w.pcs[3 + i].me.card.clone());
+        w.act(1, Act::Device(card));
+    }
+    w.say(1, "one");
+    w.run(2000);
+    let old = [w.pcs[1].me.card.clone(), w.pcs[3].me.card.clone()];
+    for c in &old {
+        let gone = DeviceGone::of(&c.what, -w.now);
+        let card = Signed::new(&Key::from_seed(&w.pcs[1].master.identity()), Use::Gone, gone);
+        w.act(0, Act::DeviceGone { card, last: None });
+    }
+    w.run(2000);
+    // Dora can't tell whether there is something that she never got.
+    w.pcs.push(Pc::new("Dora"));
+    w.join(5, 0);
+    w.run(3000);
+    let named = |w: &World, i: usize| {
+        let pc = &w.pcs[i];
+        pc.room.as_ref().unwrap().last_of(&pc.me, &[w.id(1)]).iter().map(|l| l.device).collect::<Vec<_>>()
+    };
+    assert!(named(&w, 0).contains(&old[1].what.id()));
+    assert!(!named(&w, 5).contains(&old[1].what.id()));
+    w.remove(0, 1);
+    w.run(2000);
+    for i in [0, 2] {
+        let list = w.pcs[i].room.as_ref().unwrap().list();
+        assert_eq!(old.each_ref().map(|c| list.last[&c.what.id()].0), [1, 0]);
+    }
+}
+
+/// Someone closed Warble right after they came in, and never got the keys. Nobody else waits for them.
+#[test]
+fn nobody_waits_for_whoever_never_got_the_keys() {
+    let mut w = World::room(&["Alice", "Bob"]);
+    w.pcs.push(Pc::new("Carol"));
+    let i = w.invite(0, false);
+    w.let_in(2, 0, &i);
+    w.run(60_000);
+    w.groups(&[]);
+    w.run(60_000);
+    w.connect(0, 1);
+    w.pcs.push(Pc::new("Dave"));
+    w.join(3, 0);
+    w.run(3000);
+    assert!(w.pcs[3].room.as_ref().unwrap().is_in());
+}
+
+/// Nobody hands on a message that doesn't open, and only a little of what can't be checked.
+#[test]
+fn junk_isnt_handed_on() {
+    let names: Vec<&'static str> = (0..24).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    w.run(20_000);
+    w.rate = 1 << 30;
+    let to: Vec<Hash> = w.pcs.iter().map(|p| p.me.device).collect();
+    let (by, now) = (to[1], w.pcs[1].room.as_ref().unwrap().epoch().unwrap());
+    let mut spread = |m: &dyn Fn(u8) -> Msg| {
+        w.bytes.clear();
+        for n in 0..10 {
+            let m = Msg::Pass { to: to.clone(), msg: Box::new(m(n)) };
+            w.with(2, |r, cx| r.receive(cx, by, m)).unwrap();
+        }
+        w.run(5000);
+        w.bytes.values().map(|b| b.1).sum::<usize>() >> 20
+    };
+    for epoch in [now, Hash::of("no epoch", &[])] {
+        assert_eq!(spread(&|n| Msg::Live { epoch, by, bytes: vec![n; 1 << 20] }), 0);
+    }
+    let all = spread(&|n| Msg::Welcome { to: Hash::ZERO, line: vec![], bytes: vec![n; 1 << 20] });
+    assert!(all <= 80, "{all} of 220 MB");
+}
+
+/// What is dated far ahead waits until its day comes, also beside a chain.
+#[test]
+fn a_second_way_that_is_far_ahead_waits() {
+    let mut w = World::room(&["Carol", "Mallory"]);
+    w.run(12_000);
+    w.say(1, "one");
+    w.run(500);
+    let copy = Store::in_memory().unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
+    w.say(1, "way A");
+    w.run(2000);
+    w.groups(&[]);
+    w.pcs[1].off = 400 * 86_400_000;
+    put_back(&mut w, 1, copy);
+    w.say(1, "far 0");
+    w.say(1, "far 1");
+    w.say(1, "far 2");
+    w.run(500);
+    w.groups(&[&[0, 1]]);
+    w.run(60_000);
+    assert!(all_texts(&w, 0).contains(&"far 1".to_owned()));
+    assert!(!w.texts(0).iter().any(|t| *t == "far 1" || *t == "far 2"), "{:?}", w.texts(0));
+}
+
+/// The second way comes in several pieces.
+#[test]
+fn a_long_second_way_comes_whole() {
+    for (before, after) in [(5, 1000), (1000, 5), (1000, 1000)] {
+        let mut w = World::room(&["Carol", "Bob"]);
+        w.run(12_000);
+        w.say(1, "one");
+        w.run(500);
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
+        for i in 0..before {
+            w.say(1, &format!("before {i}"));
+        }
+        w.run(2000);
+        w.groups(&[]);
+        put_back(&mut w, 1, copy);
+        for i in 0..after {
+            w.say(1, &format!("after {i}"));
+        }
+        w.groups(&[&[0, 1]]);
+        w.run(120_000);
+        for i in [0, 1] {
+            let has = all_texts(&w, i);
+            let all = (0..before).map(|i| format!("before {i}")).chain((0..after).map(|i| format!("after {i}")));
+            let lacks: Vec<_> = all.filter(|t| !has.contains(t)).collect();
+            let some = &lacks[..lacks.len().min(6)];
+            assert!(lacks.is_empty(), "{before} before, {after} after: {} lacks {some:?}", w.pcs[i].name);
+        }
+    }
+}
+/// Whether a text is anywhere in someone's database, also as an edit.
+fn has_text(w: &World, i: usize, text: &str) -> bool {
+    let (p, devices) = (&w.pcs[i], w.pcs.iter().map(|p| p.me.device).collect::<Vec<_>>());
+    let all = p.store.said_by(p.room.as_ref().unwrap().n, &devices, 0, i64::MAX).unwrap();
+    all.iter().any(|o| format!("{:?}", o.what).contains(text))
+}
+
+fn delete(w: &mut World, i: usize, of: Hash) {
+    w.with(i, |r, cx| r.say(cx, &What::Delete { of: vec![of] })).unwrap();
+}
+
+/// Carol runs the room, Bob is an admin, Alice writes, and Dora is away while it is deleted.
+fn with_an_admin() -> World {
+    let mut w = World::room(&["Carol", "Bob", "Alice", "Dora"]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Admin });
+    w.run(12_000);
+    w
+}
+
+#[test]
+fn what_an_admin_deleted_stays_deleted_when_they_are_none_any_more() {
+    for how in ["still", "demoted", "removed", "left", "two at once"] {
+        let mut w = with_an_admin();
+        let bad = w.say(2, "bad");
+        w.say(2, "fine");
+        w.run(1000);
+        w.groups(&[&[0, 1, 2]]);
+        delete(&mut w, 1, bad);
+        w.run(1000);
+        let bob = w.id(1);
+        match how {
+            "demoted" => w.act(0, Act::Role { who: bob, role: Role::Member }),
+            "removed" => w.remove(0, 1),
+            "left" => w.act(1, Act::Leave),
+            "two at once" => {
+                w.groups(&[&[0, 2]]);
+                w.act(0, Act::Role { who: bob, role: Role::Member });
+                w.run(500);
+                w.groups(&[&[0, 1, 2]]);
+            }
+            _ => {}
+        }
+        w.run(15_000);
+        // Dora hears of it from Alice alone.
+        w.groups(&[&[2, 3]]);
+        w.run(15_000);
+        for i in [0, 2, 3] {
+            assert_eq!(w.texts(i), ["fine"], "{how}: {}", w.pcs[i].name);
+            assert!(!has_text(&w, i, "bad"), "{how}: {}", w.pcs[i].name);
+        }
+        let again = w.pcs[0].store.of_kind(w.pcs[0].room.as_ref().unwrap().n, warble_sync::store::OpKind::Other);
+        let n = again.unwrap().iter().filter(|o| matches!(o.what, Some(What::Delete { .. }))).count();
+        assert_eq!(n, if how == "still" { 1 } else { 2 }, "{how}: once more at most");
+    }
+}
+
+#[test]
+fn whoever_is_no_admin_any_more_deletes_nothing() {
+    let mut w = with_an_admin();
+    let fine = w.say(2, "fine");
+    w.run(1000);
+    // Bob doesn't know yet that he is none.
+    w.groups(&[&[0, 2, 3]]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Member });
+    w.run(1000);
+    delete(&mut w, 1, fine);
+    w.run(500);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(15_000);
+    for i in [0, 2, 3] {
+        assert_eq!(w.texts(i), ["fine"], "{}", w.pcs[i].name);
+    }
+}
+
+#[test]
+fn what_an_admin_deletes_before_others_know_them_as_one() {
+    let mut w = World::room(&["Carol", "Bob", "Alice"]);
+    w.run(12_000);
+    let bad = w.say(2, "bad");
+    w.run(1000);
+    delete(&mut w, 1, bad);
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &["bad"]);
+    let bob = w.id(1);
+    w.act(0, Act::Role { who: bob, role: Role::Admin });
+    w.run(1000);
+    w.agree_on(&[0, 1, 2], &[]);
+}
+
+#[test]
+fn an_edit_goes_with_its_message() {
+    for admin in [false, true] {
+        let mut w = with_an_admin();
+        let first = w.say(2, "one");
+        let edit = What::Edit { of: first, text: "a secret".into() };
+        w.with(2, |r, cx| r.say(cx, &edit)).unwrap();
+        w.say(2, "fine");
+        w.run(1000);
+        assert!(has_text(&w, 1, "a secret"));
+        w.groups(&[&[0, 1, 2]]);
+        delete(&mut w, if admin { 1 } else { 2 }, first);
+        w.run(1000);
+        w.groups(&[&[2, 3], &[0, 1]]);
+        w.run(2000);
+        // An edit that someone made before they heard of it.
+        w.groups(&[&[0, 1, 2, 3]]);
+        w.run(2000);
+        w.agree_on(&[0, 1, 2, 3], &["fine"]);
+        for i in 0..4 {
+            assert!(!has_text(&w, i, "a secret"), "{} keeps the edit", w.pcs[i].name);
+            let p = &w.pcs[i];
+            assert_eq!(p.store.holes(p.room.as_ref().unwrap().n, 10).unwrap(), [], "and asks for nothing");
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_comes_after_the_delete_is_not_kept() {
+    // Alice edits on one PC while she deletes the message on the other.
+    let mut w = World::room(&["Carol", "Alice"]);
+    let laptop = w.pcs[1].other("Alice's laptop");
+    let card = Box::new(laptop.me.card.clone());
+    w.pcs.push(laptop);
+    w.act(1, Act::Device(card));
+    w.learn(2, 1);
+    w.connect(2, 1);
+    w.connect(2, 0);
+    w.run(15_000);
+    let first = w.say(1, "one");
+    w.run(1000);
+    w.groups(&[&[0, 2]]);
+    delete(&mut w, 2, first);
+    w.with(1, |r, cx| r.say(cx, &What::Edit { of: first, text: "a secret".into() })).unwrap();
+    w.run(1000);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    w.agree_on(&[0, 1, 2], &[]);
+    for i in 0..3 {
+        assert!(!has_text(&w, i, "a secret"), "{}", w.pcs[i].name);
+    }
+}
+
+#[test]
+fn a_delete_reaches_those_who_come_or_go_around_it() {
+    let mut w = World::room(&["Carol", "Alice", "Bob"]);
+    w.run(12_000);
+    let old = w.say(1, "old");
+    w.run(500);
+    // Someone gets the history, and it is deleted before they have the keys.
+    w.pcs.push(Pc::new("Dora"));
+    let invite = w.invite(0, true);
+    w.join_with(3, 0, &invite);
+    delete(&mut w, 1, old);
+    w.connect(3, 1);
+    w.run(15_000);
+    w.agree_on(&[0, 1, 2, 3], &[]);
+    // It is deleted right after someone was removed, by one who doesn't know of that yet.
+    let bad = w.say(1, "bad");
+    w.run(1000);
+    w.groups(&[&[0, 2, 3]]);
+    w.remove(0, 2);
+    delete(&mut w, 1, bad);
+    w.run(500);
+    w.groups(&[&[0, 1, 3]]);
+    w.run(15_000);
+    w.agree_on(&[0, 1, 3], &[]);
+}
+
+/// Dora's PC was off when Bob lost his role, and hears of it only after what he has deleted since.
+#[test]
+fn nobody_gets_their_deletes_repeated_who_was_no_admin() {
+    for (removed, leaves, later) in [
+        (false, false, 0),
+        (true, false, 0),
+        (false, true, 0),
+        (true, true, 0),
+        (false, true, 60_000),
+        (true, true, 60_000),
+    ] {
+        let mut w = with_an_admin();
+        let dora = w.id(3);
+        w.act(0, Act::Role { who: dora, role: Role::Admin });
+        w.run(1000);
+        let fine = w.say(2, "fine");
+        w.run(1000);
+        w.groups(&[&[0, 2]]);
+        let bob = w.id(1);
+        if removed {
+            w.remove(0, 1);
+        } else {
+            w.act(0, Act::Role { who: bob, role: Role::Member });
+        }
+        w.run(1000);
+        delete(&mut w, 1, fine);
+        w.groups(&[&[0, 2], &[1, 3]]);
+        w.run(3000);
+        assert!(w.texts(3).is_empty(), "for all that Dora knows, he may");
+        if leaves {
+            w.act(1, Act::Leave);
+            w.run(3000);
+        }
+        w.run(later);
+        w.groups(&[&[0, 2, 3]]);
+        w.run(20_000);
+        for i in [0, 2] {
+            assert_eq!(w.texts(i), ["fine"], "removed {removed}, leaves {leaves}: {}", w.pcs[i].name);
+        }
+    }
+}
+
+/// What has to be done after someone left isn't forgotten when Warble ends before it is done.
+#[test]
+fn what_someone_deleted_who_left_stays_deleted_after_a_restart() {
+    let mut w = with_an_admin();
+    let dora = w.id(3);
+    w.act(0, Act::Role { who: dora, role: Role::Admin });
+    w.run(1000);
+    let bad = w.say(2, "bad");
+    w.run(1000);
+    // Alice is away. Dora hears that Bob left, but meets no other admin until she has started again.
+    w.groups(&[&[0, 1, 3]]);
+    delete(&mut w, 1, bad);
+    w.run(1000);
+    w.groups(&[&[1, 3]]);
+    w.act(1, Act::Leave);
+    w.run(1000);
+    w.groups(&[]);
+    let p = &mut w.pcs[3];
+    let (n, id) = p.room.as_ref().map(|r| (r.n, r.id)).unwrap();
+    p.room = Some(Room::open(Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now }, n, id).unwrap());
+    w.groups(&[&[0, 3]]);
+    w.run(15_000);
+    w.groups(&[&[2, 3]]);
+    w.run(15_000);
+    for i in [0, 2, 3] {
+        assert!(w.texts(i).is_empty(), "{}", w.pcs[i].name);
+        let p = &w.pcs[i];
+        let note = p.store.room_get::<(Vec<Hash>, Vec<Hash>)>(p.room.as_ref().unwrap().n, "settle deletes").unwrap();
+        assert_eq!(note, None, "nothing is left to do");
+    }
+}
+
+/// Dee asks for the keys, and everyone she asks goes away before they can answer. That says nothing about the next one, so
+/// she doesn't wait for minutes when the answer of that one gets lost.
+#[test]
+fn whoever_was_passed_by_asks_again_soon() {
+    let mut w = World::room(&["Ana", "Ben", "Cy", "Dee"]);
+    w.groups(&[&[0, 1, 2]]);
+    for i in 0..50 {
+        w.with(i % 3, |r, cx| r.renew(cx)).unwrap();
+        w.run(200);
+    }
+    w.welcomes = Some((3, Welcomes::Lost));
+    let asks = |w: &mut World| {
+        for _ in 0..3000 {
+            if w.wire.iter().any(|m| m.1 == 3 && matches!(m.3, Msg::Package(_))) {
+                return;
+            }
+            w.run(20);
+        }
+        panic!("she asks nobody");
+    };
+    for i in 0..6 {
+        w.connect(3, i % 3);
+        asks(&mut w);
+        w.cut(3, i % 3);
+        w.run(1000);
+    }
+    w.groups(&[&[0, 1, 2, 3]]);
+    asks(&mut w);
+    w.run(5000);
+    w.welcomes = None;
+    w.run(45_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+#[test]
+fn a_search_goes_by_the_newest_text() {
+    let mut w = World::room(&["Carol", "Alice", "Bob"]);
+    let h = w.say(1, "the dragon sleeps");
+    w.run(1000);
+    w.groups(&[&[0, 1]]);
+    for text in ["the lion sleeps", "the unicorn **sle**eps"] {
+        w.with(1, |r, cx| r.say(cx, &What::Edit { of: h, text: text.into() })).unwrap();
+        w.run(500);
+    }
+    // An edit by someone else counts for nothing.
+    w.with(0, |r, cx| r.say(cx, &What::Edit { of: h, text: "a toad".into() })).unwrap();
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    for p in &w.pcs {
+        let finds = |t: &str| p.store.search(t, None, w.now + 10_000, 10).unwrap().len();
+        assert_eq!(["unicorn sleeps", "lion", "dragon", "toad"].map(finds), [1, 0, 0, 0], "{}", p.name);
+    }
+}
+
+/// The news of a removal gets to people at different moments. Whoever has it first isn't sent the whole list by everyone who
+/// doesn't know yet what they are talking about.
+#[test]
+fn a_removal_sends_only_the_removal() {
+    for slow in 1..6 {
+        let mut w = World::room(&["Ann", "Ben", "Cid", "Dan", "Eve"]);
+        w.slow = slow;
+        w.run(10_000);
+        let before = w.changes;
+        w.remove(0, 4);
+        w.run(10_000);
+        w.agree(&[0, 1, 2, 3]);
+        // One for each of the others, and a few of them may get it twice.
+        assert!(w.changes - before <= 8, "{} changes with {slow}", w.changes - before);
+    }
+}
+
+/// Zoe says something in one half of a room while the other half removes her. The one half keeps it and the other never gets
+/// it, but they don't compare all of their last messages again and again because of that.
+#[test]
+fn a_removal_in_a_split_room_doesnt_leave_them_comparing() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    let zoe = 19;
+    for i in 0..20 {
+        w.say(i, "to all");
+        w.run(500);
+    }
+    let (here, there): (Vec<usize>, Vec<usize>) = ((0..10).collect(), (10..20).collect());
+    w.groups(&[&here, &there]);
+    w.say(zoe, "to one half");
+    w.remove(0, zoe);
+    w.run(10_000);
+    let all: Vec<usize> = (0..zoe).collect();
+    w.groups(&[&all]);
+    w.run(120_000);
+    w.with(0, |r, cx| r.say(cx, &What::text("hello"))).unwrap();
+    w.run(120_000);
+    assert_ne!(w.texts(0), w.texts(10));
+    w.rate = 1 << 30;
+    w.bytes.clear();
+    for i in 0..4 {
+        w.say(i, "more");
+        w.run(35_000);
+    }
+    let sent = w.bytes["History"].1;
+    assert!(sent < 600_000, "{sent} bytes");
+}
+
+#[test]
+fn a_calm_room_sends_little() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.say(0, "hi");
+    w.run(300_000);
+    let before = w.sent;
+    w.run(960_000);
+    // Each tells the two others what is here every four minutes, instead of every 30 seconds.
+    assert!(w.sent - before <= 60, "{} messages", w.sent - before);
+    // Something that got lost on the way still comes soon after it was said.
+    w.say(1, "lost");
+    w.wire.clear();
+    w.run(35_000);
+    w.agree_on(&[0, 1, 2], &["hi", "lost"]);
+}
+
+/// In a big room only some say that they have the newest keys. If hardly anyone is there, it mustn't happen that none of them
+/// does, and that someone who was alone wins over all of them.
+#[test]
+fn few_who_are_there_win_over_one_who_was_cut_off() {
+    let n = 42;
+    let names: Vec<&'static str> = (0..n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+    w.groups(&[]);
+    w.run(2000);
+    // The turns come from the new keys, so these are as unlucky as it gets: none of the few is among the first 32, and the
+    // one who is alone is.
+    let turn = |w: &World, e: Hash, i: usize| {
+        let of = |j: usize| Hash::of("warble note turn", &[&e.0, &w.pcs[j].me.device.0]);
+        (0..n).filter(|j| of(*j) < of(i)).count()
+    };
+    let (mut few, mut alone) = (vec![], None);
+    for i in 1..n {
+        w.with(i, |r, cx| r.renew(cx)).unwrap();
+        let e = w.pcs[i].room.as_ref().unwrap().epoch().unwrap();
+        if turn(&w, e, i) < 32 {
+            alone = alone.or(Some(i));
+        } else if few.is_empty() {
+            few = (i + 1..n).rev().filter(|j| turn(&w, e, *j) >= 32).take(4).collect();
+            few.push(i);
+        }
+        if alone.is_some() && !few.is_empty() {
+            break;
+        }
+    }
+    let alone = alone.unwrap();
+    assert!(few.len() > 2 && !few.contains(&alone));
+    // Not everything comes at once.
+    w.slow = 7;
+    w.groups(&[&few]);
+    w.run(40_000);
+    w.agree(&few);
+    let mut both = few.clone();
+    both.push(alone);
+    w.groups(&[&both]);
+    for _ in 0..200 {
+        w.run(200);
+        let lost = few.iter().find(|i| !w.pcs[**i].room.as_ref().unwrap().is_in());
+        assert!(lost.is_none(), "{lost:?} gave way to someone who was alone");
+    }
+    w.agree(&both);
+}
+
+/// Whoever is in a big room pays little for those who join, and nothing for being there. These limits are what a computer on
+/// an ordinary Wi-Fi bears beside everything else, so a change that needs more needs another idea.
+#[test]
+fn newcomers_cost_a_big_room_little() {
+    let (n, more) = (40, 8);
+    let names: Vec<&'static str> = (0..n + 1 + more).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    (1..n).for_each(|i| (1..i).for_each(|j| w.connect(i, j)));
+    w.run(60_000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+    (w.slow, w.rate) = (1, 2_500_000);
+
+    // How many messages went out for each link and direction, how many of all bytes for each PC, and the most messages that
+    // went out of one of them in a second.
+    let load = |w: &mut World| {
+        let (pcs, loads) = (w.pcs.iter().filter(|p| p.room.is_some()).count(), std::mem::take(&mut w.loads));
+        let all = |at: usize| loads.values().map(|l| l[at]).sum::<usize>();
+        (all(0) as f64 / (pcs * (pcs - 1)) as f64, all(1) / pcs, loads.values().map(|l| l[0]).max().unwrap_or(0))
+    };
+    w.loads.clear();
+    w.run(30_000);
+    let rest = load(&mut w);
+    assert!(rest.0 < 1.5 && rest.1 < 20_000, "{rest:?} while nothing happens");
+
+    let join = |w: &mut World, i: usize| {
+        w.join_with(i, 0, &invite);
+        for j in 1..i {
+            w.connect(i, j);
+            w.run(20);
+        }
+    };
+    join(&mut w, n);
+    w.run(3000);
+    w.agree(&(0..=n).collect::<Vec<_>>());
+    w.run(25_000);
+    let one = load(&mut w);
+    assert!(one.0 < 8.0 && one.1 < 450_000 && one.2 < 4 * n, "{one:?} for one newcomer");
+
+    for i in n + 1..n + 1 + more {
+        join(&mut w, i);
+        w.run(1500);
+    }
+    w.run(4000);
+    w.agree(&(0..n + 1 + more).collect::<Vec<_>>());
+    // They come so fast that one hello does for several of them.
+    let many = load(&mut w);
+    assert!(many.0 < 30.0 && many.1 < 1_700_000 && many.2 < 8 * n, "{many:?} for {more} newcomers");
+}
+
+/// Someone heard that another one joined, but went offline before the keys changed for it. Once back, they don't change the
+/// keys by themselves while nobody is there who could say that the others went on long ago.
+#[test]
+fn whoever_comes_back_first_doesnt_split_the_room() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo"]);
+    w.pcs.push(Pc::new("Dan"));
+    let epoch = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().epoch();
+    let invite = w.invite(0, false);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(2000);
+    let before = epoch(&w, 2);
+    w.join_with(3, 0, &invite);
+    while w.pcs[2].room.as_ref().unwrap().members().list().devices().count() < 4 {
+        w.run(20);
+    }
+    w.groups(&[&[0, 1, 3]]);
+    assert_eq!(epoch(&w, 2), before);
+    w.run(200_000);
+    assert_ne!(epoch(&w, 0), before);
+    assert_eq!(epoch(&w, 2), before, "Cleo changed the keys alone");
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// Each of them joined while only the owner was online, so most of them lack a lot. Then all of them start at once.
+#[test]
+fn a_room_that_never_met_comes_online_at_once() {
+    let n = 24;
+    let names: Vec<&'static str> = (0..n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    for i in 1..n {
+        w.join_with(i, 0, &invite);
+        w.run(1000);
+        w.cut(i, 0);
+    }
+    w.run(20_000);
+    (w.slow, w.rate) = (1, 2_500_000);
+    for i in 0..n {
+        (0..i).for_each(|j| w.connect(i, j));
+        w.run(100);
+    }
+    w.run(25_000);
+    w.agree(&(0..n).collect::<Vec<_>>());
+}
+
+/// The keys of the owner's half change so often that no epoch lasts long there. It still counts as the owner's.
+#[test]
+fn a_busy_half_still_has_its_owner() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan", "Eve"]);
+    w.groups(&[&[0, 1], &[2, 3, 4]]);
+    w.with(2, |r, cx| r.renew(cx)).unwrap();
+    for _ in 0..10 {
+        w.with(0, |r, cx| r.renew(cx)).unwrap();
+        w.run(6000);
+    }
+    w.groups(&[&[0, 1, 2, 3, 4]]);
+    for _ in 0..100 {
+        w.run(200);
+        assert!(w.pcs[0].room.as_ref().unwrap().is_in(), "the owner gave way");
+    }
+    w.agree(&[0, 1, 2, 3, 4]);
+}
+
+/// A room has split, and nothing happens in it. The two halves still find together soon after they meet.
+#[test]
+fn a_calm_room_that_has_split_doesnt_stay_like_that() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dan"]);
+    w.groups(&[&[0, 1], &[2, 3]]);
+    w.with(0, |r, cx| r.renew(cx)).unwrap();
+    w.with(2, |r, cx| r.renew(cx)).unwrap();
+    w.run(1_200_000);
+    let epoch = |w: &World, i: usize| w.pcs[i].room.as_ref().unwrap().epoch();
+    assert_ne!(epoch(&w, 0), epoch(&w, 2));
+    w.groups(&[&[0, 1, 2, 3]]);
+    // Whatever they say at first is lost.
+    w.wire.clear();
+    w.run(75_000);
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// Lets a new person in at the door of `by`, and gives their number, the request for the keys, and the list they got.
+fn at_the_door(w: &mut World, name: &'static str, by: usize) -> (usize, room::Request, Vec<SignedChange>) {
+    w.pcs.push(Pc::new(name));
+    let who = w.pcs.len() - 1;
+    let i = w.invite(by, false);
+    w.let_in(who, by, &i);
+    let (id, now) = (w.pcs[by].room.as_ref().unwrap().id, w.now);
+    let r = room::Request::new(&w.pcs[who].me, id, now).unwrap();
+    let (device, package) = (w.pcs[who].me.device, r.package.clone());
+    let list = w.pcs[by].room.as_ref().unwrap().members().missing(&[]);
+    assert!(w.with(by, |r, cx| r.at_door(cx, device, package)));
+    (who, r, list)
+}
+
+fn keys_for(w: &mut World, by: usize, who: usize) -> Option<room::Keys> {
+    let d = w.pcs[who].me.device;
+    w.pcs[by].events.iter().find_map(|e| if let Event::Keys(to, k) = e { (*to == d).then(|| k.clone()) } else { None })
+}
+
+fn go_in(w: &mut World, who: usize, r: room::Request, list: Vec<SignedChange>) {
+    let p = &mut w.pcs[who];
+    let cx = Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now };
+    p.room = Some(Room::enter(cx, list).unwrap());
+    w.with(who, |room, cx| room.asked_at_door(cx, r));
+}
+
+fn epochs(w: &World, i: usize) -> usize {
+    w.pcs[i].events.iter().filter(|e| **e == Event::Epoch).count()
+}
+
+/// Someone who comes into a room of twenty at the door of one who doesn't change the keys gets them there. They cross only
+/// the line between the two members, and the keys change once, although it takes a while until the list is there.
+#[test]
+fn the_keys_come_through_the_door() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    w.run(5000);
+    let was = epochs(&w, 0);
+    (w.rate, w.bytes) = (1 << 30, BTreeMap::new());
+    let (who, r, list) = at_the_door(&mut w, "Nina", 19);
+    let has = w.pcs[19].room.as_ref().unwrap().members().heads();
+    // The room goes on meanwhile.
+    w.act(0, Act::Set(Setting::Name("while she waits".into())));
+    w.run(3000);
+    let keys = keys_for(&mut w, 19, who).expect("they came to the door");
+    assert_eq!(w.bytes.get("Welcome").map(|b| b.0), Some(1), "nobody else has to carry them: {:?}", w.bytes);
+    assert_eq!(w.bytes.get("Pass").map_or(0, |b| b.0 / 1000), 0);
+    w.run(20_000);
+    go_in(&mut w, who, r, list);
+    let more = w.pcs[19].room.as_ref().unwrap().members().missing(&has);
+    w.with(who, |r, cx| r.learn(cx, more)).unwrap();
+    w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+    assert!(w.with(who, |r, _| r.is_in()), "she can read at once");
+    (0..20).for_each(|i| w.connect(i, who));
+    w.run(20_000);
+    w.agree(&(0..21).collect::<Vec<_>>());
+    assert_eq!(epochs(&w, 0) - was, 1);
+}
+
+/// Their first links stand before the keys have changed. The request from the door still counts, and there is no other.
+#[test]
+fn links_may_come_before_the_keys_from_the_door() {
+    for (door, slow) in [(0, 0), (2, 0), (2, 5)] {
+        let mut w = World::room(&["Ana", "Ben", "Cem"]);
+        w.run(5000);
+        (w.slow, w.rate, w.bytes) = (slow, 1 << 30, BTreeMap::new());
+        let was = epochs(&w, 0);
+        let (who, r, list) = at_the_door(&mut w, "Nina", door);
+        go_in(&mut w, who, r, list);
+        (0..3).for_each(|i| w.connect(i, who));
+        w.run(5000);
+        let keys = keys_for(&mut w, door, who).expect("they came to the door");
+        w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+        w.run(10_000);
+        w.agree(&[0, 1, 2, 3]);
+        assert_eq!(epochs(&w, 0) - was, 1);
+        assert_eq!(w.bytes.get("Welcome").map_or(0, |b| b.0), usize::from(door != 0));
+    }
+}
+
+/// The door closes before the keys are there, so they come over a link. And nobody can ask in the name of someone else.
+#[test]
+fn without_keys_from_the_door() {
+    let mut w = World::room(&["Ana", "Ben", "Cem"]);
+    let (who, r, list) = at_the_door(&mut w, "Nina", 2);
+    let (nina, package) = (w.pcs[who].me.device, r.package.clone());
+    w.with(2, |r, _| r.left_door(&nina));
+    w.run(5000);
+    assert!(keys_for(&mut w, 2, who).is_none());
+    go_in(&mut w, who, r, list);
+    (0..3).for_each(|i| w.connect(i, who));
+    w.with(who, |r, cx| r.from_door(cx, None)).unwrap();
+    w.run(10_000);
+    w.agree(&[0, 1, 2, 3]);
+
+    let (was, ben) = (epochs(&w, 0), w.pcs[1].me.device);
+    assert!(!w.with(2, |r, cx| r.at_door(cx, ben, package)));
+    let own = room::Request::new(&w.pcs[1].me, w.pcs[2].room.as_ref().unwrap().id, w.now).unwrap().package;
+    assert!(!w.with(2, |r, cx| r.at_door(cx, nina, own)));
+    w.run(5000);
+    assert_eq!(epochs(&w, 0), was);
+}
+
+/// Whoever came in at a door and then lost their data isn't taken for someone who got the keys there.
+#[test]
+fn lost_data_after_a_door() {
+    for (door, later) in [(false, 120_000), (true, 5_000), (true, 120_000)] {
+        let mut w = World::room(&["Ana", "Ben", "Cem", "Dan"]);
+        w.run(5000);
+        let who = if door {
+            let (who, r, list) = at_the_door(&mut w, "Nina", 2);
+            go_in(&mut w, who, r, list);
+            w.run(5000);
+            let keys = keys_for(&mut w, 2, who).unwrap();
+            w.with(who, |r, cx| r.from_door(cx, Some(keys))).unwrap();
+            let nina = w.pcs[who].me.device;
+            w.with(2, |r, _| r.left_door(&nina));
+            who
+        } else {
+            w.pcs.push(Pc::new("Nina"));
+            w.join(4, 2);
+            4
+        };
+        (0..4).for_each(|i| w.connect(i, who));
+        w.run(later);
+        // Nina lost her data, and now only Dan reaches her, and only Cem reaches Dan.
+        (0..4).for_each(|i| w.cut(i, who));
+        (0..2).for_each(|i| w.cut(i, 3));
+        w.cut(1, 2);
+        w.run(20_000);
+        let list = w.pcs[3].room.as_ref().unwrap().members().missing(&[]);
+        let p = &mut w.pcs[who];
+        p.store = Store::in_memory().unwrap();
+        let cx = Cx { store: &p.store, me: &p.me, now: w.now, tick: w.now };
+        p.room = Some(Room::enter(cx, list).unwrap());
+        w.connect(3, who);
+        let from = w.now;
+        while !w.with(who, |r, _| r.is_in()) && w.now - from < 600_000 {
+            w.run(500);
+        }
+        let took = w.now - from;
+        assert!(took < 120_000, "at a door: {door}, {later} ms later: it took {took} ms");
+    }
+}
+
+/// Zoe was removed and came back. What she says while one of the others is away has to get to them afterwards.
+#[test]
+fn whoever_was_let_back_in_is_heard_by_those_who_were_away() {
+    let names: Vec<&'static str> = (0..20).map(|i| &*format!("P{i}").leak()).collect();
+    let mut w = World::room(&names);
+    let zoe = 19;
+    for i in 0..20 {
+        w.say(i, "to all");
+        w.run(500);
+    }
+    w.remove(0, zoe);
+    w.run(10_000);
+    w.join(zoe, 0);
+    w.run(5000);
+    w.act(0, Act::LetIn { who: w.id(zoe), yes: true });
+    w.run(60_000);
+    let all: Vec<usize> = (0..20).collect();
+    w.groups(&[&all]);
+    w.run(60_000);
+    let most: Vec<usize> = all.iter().copied().filter(|i| *i != 5).collect();
+    w.groups(&[&most, &[5]]);
+    w.run(5_000);
+    w.say(zoe, "I am back");
+    w.run(60_000);
+    w.groups(&[&all]);
+    w.run(60_000);
+    assert!(w.texts(5).iter().any(|t| t == "I am back"));
+}
+
+/// A room of 30 of whom ten are online, with little room on their lines. Then someone comes in, and `hinder` may change or drop
+/// what is on its way. Gives how long they took, and how many bytes the one who let them in sent them.
+fn comes_into_a_big_room(hinder: impl Fn(&World, usize, usize, Msg) -> Option<Msg>) -> (World, i64, usize) {
+    comes_in_while(hinder, |_| vec![])
+}
+
+/// The same while someone who is there sends more, every 3 s.
+fn comes_in_while(
+    hinder: impl Fn(&World, usize, usize, Msg) -> Option<Msg>,
+    more: impl Fn(i64) -> Vec<Msg>,
+) -> (World, i64, usize) {
+    let (n, here) = (30, 10);
+    let names: Vec<&'static str> = (0..=n).map(|i| &*Box::leak(format!("P{i}").into_boxed_str())).collect();
+    let mut w = World::room(&names[..1]);
+    w.pcs.extend(names[1..].iter().map(|x| Pc::new(x)));
+    let invite = w.invite(0, false);
+    (1..n).for_each(|i| w.join_with(i, 0, &invite));
+    w.run(5000);
+    (here..n).for_each(|i| w.cut(i, 0));
+    (1..here).for_each(|i| (1..i).for_each(|j| w.connect(i, j)));
+    w.run(60_000);
+    (w.slow, w.rate) = (1, 47_000);
+    w.join_with(n, 0, &invite);
+    (1..here).for_each(|i| w.connect(n, i));
+    let (start, mut large) = (w.now, 0);
+    while !w.pcs[n].room.as_ref().unwrap().is_in() {
+        assert!(w.now - start < 120_000, "never got in");
+        // Each is looked at once, when it is about to arrive.
+        let due = w.wire.iter().take_while(|m| m.0 <= w.now).count();
+        let soon: Vec<_> = w.wire.drain(..due).collect();
+        for (at, from, to, m) in soon.into_iter().rev() {
+            if from == 0 && to == n {
+                large += pack(&m).len();
+            }
+            if let Some(m) = hinder(&w, from, to, m) {
+                w.wire.push_front((at, from, to, m));
+            }
+        }
+        if (w.now - start) % 3000 == 1000 {
+            let at = w.now;
+            more(at - start).into_iter().for_each(|m| w.wire.push_front((at, 5, n, m)));
+        }
+        w.run(20);
+    }
+    let took = w.now - start;
+    w.hung = None;
+    w.say(n, "here I am");
+    w.run(40_000);
+    w.agree(&(0..here).chain([n]).collect::<Vec<_>>());
+    assert!(w.texts(3).contains(&"here I am".to_owned()));
+    (w, took, large)
+}
+
+/// The keys of everyone are most of what a newcomer needs, and they come from all who are there.
+#[test]
+fn everyone_helps_a_newcomer_into_a_big_room() {
+    let (_, took, large) = comes_into_a_big_room(|_, _, _, m| Some(m));
+    assert!(took < 14_000 && large < 130_000, "{took} ms, {large} bytes from one of them");
+}
+
+/// Two of them send something else than they were asked for, and one says nothing.
+#[test]
+fn wrong_keys_dont_keep_a_newcomer_out() {
+    let (_, took, _) = comes_into_a_big_room(|_, from, _, m| match m {
+        Msg::Tree(_) if from == 2 || from == 3 => {
+            let mut b = pack(&m);
+            if b.len() > 5000 {
+                let middle = b.len() / 3;
+                b[middle] ^= 1;
+            }
+            unpack(&b).ok()
+        }
+        Msg::Tree(_) if from == 4 && pack(&m).len() > 5000 => None,
+        m => Some(m),
+    });
+    assert!(took < 25_000, "{took} ms");
+}
+
+/// A welcome can name keys that nobody has, or be wrong as a whole. Each one only counts for itself, so the right one gets
+/// there beside them, and hardly later.
+#[test]
+fn welcomes_that_lead_nowhere_hold_up_nobody() {
+    let welcome = |names| {
+        let line = vec![(Hash(random()), vec![])];
+        vec![Msg::Tree(Tree::Welcome { line, bytes: vec![1], names, new: vec![] })]
+    };
+    for names in [0, 1, 2000] {
+        let more = |_| welcome((0..names).map(|_| Hash(random())).collect());
+        let (_, took, _) = comes_in_while(|_, _, _, m| Some(m), more);
+        assert!(took < 16_000, "{took} ms with {names}");
+    }
+    // Here something that is missing comes every now and then, so it looks as if it got on.
+    let all: Vec<Vec<u8>> = (0..40).map(|i| vec![i; 100]).collect();
+    let more = |t: i64| {
+        let new = all[..(t / 3000) as usize + 1].to_vec();
+        let (line, names) = (vec![(Hash(random()), vec![])], all.iter().map(|n| tree::name(n)).collect());
+        vec![Msg::Tree(Tree::Welcome { line, bytes: vec![1], names, new })]
+    };
+    let (_, took, _) = comes_in_while(|_, _, _, m| Some(m), more);
+    assert!(took < 16_000, "{took} ms");
+}
+
+/// Versions from before don't know of it. With them, the keys come with the welcome, as they always did.
+#[test]
+fn older_versions_still_let_newcomers_into_a_big_room() {
+    comes_into_a_big_room(|_, _, _, m| (!matches!(m, Msg::Tree(_))).then_some(m));
+    // Some of them know it, but not the one who lets them in, or the other way round.
+    comes_into_a_big_room(|_, from, to, m| (from % 2 == 1 && to > 1 || !matches!(m, Msg::Tree(_))).then_some(m));
+    comes_into_a_big_room(|_, from, to, m| (from % 2 == 0 && to % 2 == 0 || !matches!(m, Msg::Tree(_))).then_some(m));
+}
+
+/// Whoever let them in goes offline right after that. The others have all the rest.
+#[test]
+fn a_newcomer_gets_in_without_whoever_let_them_in() {
+    let gone = Cell::new(false);
+    let (_, took, _) = comes_into_a_big_room(|_, from, to, m| {
+        let was = gone.get();
+        // The change of the keys has to reach someone.
+        if from == 0 && to == 30 && matches!(m, Msg::Tree(_)) && pack(&m).len() > 5000 {
+            gone.set(true);
+        }
+        (!was || to != 30 && from != 30 || from != 0 && to != 0).then_some(m)
+    });
+    assert!(took < 25_000, "{took} ms");
+}
+
+/// An old copy of Bob's files is put back again and again. Each time it takes a new key, and knows of none of those before.
+/// Devices that are left behind are taken off, but their places only come free for who knows that. So whoever hears of the
+/// new key from the old one adds it once more, unless Bob has taken a device off since.
+#[test]
+fn an_old_copy_goes_on_with_a_new_key_many_times() {
+    for stolen in [false, true] {
+        let mut w = World::room(&["Alice", "Bob"]);
+        let (bob, old) = (w.id(1), w.pcs[1].me.device);
+        let key = Key::from_seed(&w.pcs[1].master.identity());
+        let base = w.pcs[0].room.as_ref().unwrap().members().heads();
+        let off = |c: &DeviceCard, made: i64| Signed::new(&key, Use::Gone, DeviceGone::of(c, made));
+        let has = |w: &World, d: &Hash| {
+            let list = w.pcs[0].room.as_ref().unwrap().list();
+            (list.members[&bob].devices.contains_key(d), list.members[&bob].devices.len())
+        };
+        w.hung = Some(1);
+        let mut cards: Vec<Signed<DeviceCard>> = vec![];
+        for i in 0..14 {
+            w.run(1000);
+            let new = w.pcs[1].other("Bob with a new key").me.card;
+            let change = |w: &World, after: Vec<Hash>, act: Act| {
+                let room = w.pcs[0].room.as_ref().unwrap().members().room();
+                let (epoch, time) = (Hash::ZERO, w.now);
+                let c = Change { room, by: old, after, epoch, time, ahead: 0, past: vec![], salt: random(), act };
+                SignedChange::new(&w.pcs[1].me.key, c)
+            };
+            let adds = change(&w, base.clone(), Act::Device(Box::new(new.clone())));
+            let gone = Act::DeviceGone { card: off(&w.pcs[1].me.card.what, -w.now), last: None };
+            let goes = change(&w, vec![adds.id()], gone);
+            w.with(0, |r, cx| r.receive(cx, old, Msg::Changes(vec![adds, goes].into())).unwrap());
+            let d = new.what.id();
+            if stolen && i == 13 {
+                assert!(!has(&w, &d).0, "whoever has the old key brings nobody in any more");
+                break;
+            }
+            let (is_in, all) = has(&w, &d);
+            assert!(is_in && all <= 9, "{i}: {is_in}, {all} devices");
+            cards.push(new);
+            // The new one sees to it that there is a place for the next.
+            if all >= 9 {
+                let first = cards.remove(0);
+                let card = off(&first.what, -w.now);
+                w.act(0, Act::DeviceGone { card, last: None });
+            }
+            if stolen && i == 12 {
+                let card = off(&cards.pop().unwrap().what, w.now);
+                w.act(0, Act::DeviceGone { card, last: None });
+            }
+        }
+    }
+}
+
+/// Cleo removes Dave and clears what Dave said, while Ana takes away Cleo's rights. Nobody was removed in the end, so what
+/// Dave said is there again for everyone, also for those who heard Cleo first, and after a restart.
+#[test]
+fn what_was_cleared_for_nothing_comes_back() {
+    for restarts in [false, true] {
+        let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+        w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+        let m = w.say(3, "holiday photos");
+        w.say(3, "deleted anyway");
+        w.run(5000);
+        w.groups(&[&[1, 2, 3], &[0]]);
+        w.with(1, |r, cx| r.say(cx, &What::React { of: m, emoji: "x".into(), on: true })).unwrap();
+        w.run(1000);
+        w.remove_and_clear(2, 3);
+        w.act(0, Act::Role { who: w.id(2), role: Role::Member });
+        w.run(5000);
+        assert!(w.texts(1).is_empty() && w.texts(2).is_empty(), "it is gone at once");
+        let copy = Store::in_memory().unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
+        let n = w.pcs[1].room.as_ref().unwrap().n;
+        assert!(copy.is_hidden(n, &m).unwrap() && !copy.is_set_aside(n, &m).unwrap(), "no copy has the text");
+        if restarts {
+            w.with(1, |r, cx| r.read_again(cx)).unwrap();
+        }
+        w.groups(&[&[0, 1, 2, 3]]);
+        w.run(60_000);
+        for i in 0..4 {
+            assert_eq!(w.texts(i), ["holiday photos", "deleted anyway"], "{}", w.pcs[i].name);
+            let r = w.pcs[i].room.as_ref().unwrap();
+            assert_eq!(
+                w.pcs[i].store.about(r.n, &m).unwrap().len(),
+                1,
+                "the reaction as well, restarts {restarts}, {}",
+                w.pcs[i].name
+            );
+        }
+    }
+}
+
+/// Two admins remove Dave at the same time, and one of them clears what he said. That counts, whichever goes first, and
+/// once everyone knows, nothing of it is left.
+#[test]
+fn whoever_clears_is_heard_beside_another_removal() {
+    for (first, second) in [(0, 2), (2, 0)] {
+        for clears in [0, 2] {
+            let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+            w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+            let m = w.say(3, "spam");
+            w.say(1, "hello");
+            w.run(5000);
+            w.groups(&[&[0, 1], &[2, 3]]);
+            for by in [first, second] {
+                if by == clears {
+                    w.remove_and_clear(by, 3)
+                } else {
+                    w.remove(by, 3)
+                }
+                w.run(1500);
+            }
+            w.groups(&[&[0, 1, 2]]);
+            w.run(60_000);
+            w.agree_on(&[0, 1, 2], &["hello"]);
+            for p in &w.pcs[..3] {
+                let n = p.room.as_ref().unwrap().n;
+                assert!(!p.store.is_set_aside(n, &m).unwrap(), "{} still has it", p.name);
+            }
+        }
+    }
+}
+
+/// While someone is away, what was cleared stays hidden, for a month at most.
+#[test]
+fn what_was_cleared_is_wiped_after_a_month() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    let m = w.say(3, "spam");
+    w.run(5000);
+    w.groups(&[&[0, 1, 3]]);
+    w.remove_and_clear(0, 3);
+    w.run(20_000);
+    let kept = |w: &World| w.pcs[1].store.is_set_aside(w.pcs[1].room.as_ref().unwrap().n, &m).unwrap();
+    assert!(w.texts(1).is_empty() && kept(&w), "Cleo doesn't know yet");
+    w.now += 31 * 86_400_000;
+    w.run(5000);
+    assert!(w.texts(1).is_empty() && !kept(&w));
+}
+
+/// What someone deletes by itself while it is hidden stays deleted if the removal comes to nothing.
+#[test]
+fn what_was_deleted_while_it_was_hidden_stays_gone() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.act(0, Act::Role { who: w.id(2), role: Role::Admin });
+    let m = w.say(3, "spam");
+    w.say(3, "not so bad");
+    w.run(5000);
+    w.groups(&[&[1, 2], &[0, 3]]);
+    w.remove_and_clear(2, 3);
+    w.act(0, Act::Role { who: w.id(2), role: Role::Member });
+    w.with(3, |r, cx| r.say(cx, &What::Delete { of: vec![m] })).unwrap();
+    w.run(5000);
+    w.groups(&[&[0, 1, 2, 3]]);
+    w.run(60_000);
+    for i in 0..4 {
+        assert_eq!(w.texts(i), ["not so bad"], "{}", w.pcs[i].name);
+    }
+}
+
+/// Cleo has something by Dave that nobody else got before Dave was removed and cleared. It comes here hidden, and nothing
+/// of it stays either.
+#[test]
+fn what_comes_after_it_was_cleared_is_wiped_too() {
+    let mut w = World::room(&["Ana", "Ben", "Cleo", "Dave"]);
+    w.groups(&[&[2, 3], &[0, 1]]);
+    let m = w.say(3, "spam");
+    w.run(3000);
+    w.say(3, "more spam");
+    w.groups(&[&[0, 3]]);
+    w.run(5000);
+    w.groups(&[&[0, 1]]);
+    w.remove_and_clear(0, 3);
+    w.run(5000);
+    w.groups(&[&[0, 1, 2]]);
+    w.run(60_000);
+    for p in &w.pcs[..3] {
+        let n = p.room.as_ref().unwrap().n;
+        let left = p.store.hidden(n).unwrap().iter().any(|(h, _)| p.store.is_set_aside(n, h).unwrap());
+        assert!(!left && p.store.op(n, &m).unwrap().is_none_or(|o| o.what.is_none()), "{}", p.name);
+    }
+}
+/// Someone came and went while a friend was away, and told nobody but those who let them in what they are called. Whoever
+/// was in the room then learns it, and who comes later doesn't.
+#[test]
+fn the_name_of_someone_who_left_goes_to_those_who_were_there() {
+    for cleared in [false, true] {
+        let mut w = World::room(&["Ana", "Ben"]);
+        w.cut(0, 1);
+        let cy = w.pcs.len();
+        w.pcs.push(Pc::new("Cy"));
+        w.join(cy, 0);
+        w.run(5000);
+        let room = w.pcs[0].room.as_ref().unwrap().id;
+        let named = |w: &World, name: &str, ms: i64| {
+            let profile = Profile { name: name.into(), face: Icon::Letter, nick: false };
+            let me = &w.pcs[cy].me;
+            Signed::new(&me.key, Use::Name, Named { room, by: me.device, at: Moment { ms, tick: 0 }, profile })
+        };
+        let name = named(&w, "Cy", w.now);
+        w.with(0, |r, cx| r.take_names(cx, vec![name.clone()])).unwrap();
+        w.run(1000);
+        if cleared {
+            w.remove_and_clear(0, cy)
+        } else {
+            w.remove(0, cy)
+        }
+        w.cut(0, cy);
+        w.run(5000);
+        w.connect(0, 1);
+        w.run(5000);
+        let dee = w.pcs.len();
+        w.pcs.push(Pc::new("Dee"));
+        w.join(dee, 0);
+        w.run(5000);
+
+        let (ana, ben, late) = (w.pcs[0].me.device, w.pcs[1].me.device, w.pcs[dee].me.device);
+        // What Ana says to someone that she knows, and what they ask her for then.
+        let offer = |w: &mut World, to: usize, d: &Hash| {
+            let known = w.with(0, |r, cx| r.known_names(cx.me, d, false));
+            let lacks = w.with(to, |r, _| r.lacks_names(&known).0);
+            w.with(0, |r, cx| r.names_for(cx.me, d, &lacks.into_iter().collect()))
+        };
+        let names = offer(&mut w, 1, &ben);
+        assert_eq!(names.iter().map(|n| n.what.profile.name.as_str()).collect::<Vec<_>>(), ["Cy"]);
+        w.with(1, |r, cx| r.take_names(cx, names)).unwrap();
+        let both = [(0, ben), (1, ana)].map(|(i, d)| w.with(i, |r, cx| r.known_names(cx.me, &d, false)));
+        assert_eq!(both[0], both[1], "they agree, so neither asks again");
+        assert!(offer(&mut w, 1, &ben).is_empty());
+        assert!(offer(&mut w, dee, &late).is_empty(), "they were gone before");
+
+        // What they call themselves after that is nobody's business here.
+        let later = named(&w, "Somebody else", w.now + 2 * 60 * 60 * 1000);
+        w.with(0, |r, cx| r.take_names(cx, vec![later])).unwrap();
+        assert!(w.with(0, |r, cx| r.known_names(cx.me, &ben, false)).is_empty());
+    }
 }

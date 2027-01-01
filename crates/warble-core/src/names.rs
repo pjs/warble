@@ -143,7 +143,13 @@ impl Node {
         same.into_iter().find(|(w, m, _)| rank(w, m) < mine).map(|(.., n)| clean(&n, 32))
     }
 
-    /// The lines about new names in a part of a chat.
+    /// The names of someone that look like another's, in the rooms you share.
+    pub fn same_names(&self, who: &Hash) -> Vec<String> {
+        let rooms = self.places.values().filter(|p| p.is_room() && self.looks_like(&p.room, who).is_some());
+        rooms.filter_map(|p| Some(plain(&p.room.profile(who)?.name))).collect()
+    }
+
+    /// The lines about new names in a part of a chat. Someone who is blocked could say anything with theirs.
     pub fn name_lines(&self, room: &Hash, part: std::ops::RangeInclusive<i64>) -> Vec<MsgView> {
         let l = self.places[room].room.list();
         let lines = self.names(room).lines.into_iter().filter(|l| part.contains(&l.3));
@@ -152,7 +158,7 @@ impl Node {
             let who = l.now(&who);
             MsgView { notice: Some(Notice::Named { who, old, new }), ..blank(id, who, at) }
         };
-        lines.map(line).collect()
+        lines.filter(|(who, ..)| !self.is_blocked(&l.now(who))).map(line).collect()
     }
 }
 

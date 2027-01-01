@@ -23,7 +23,7 @@ fn both_write_while_the_other_is_off() {
     let [e, f] = all.each_mut().map(|p| {
         p.send(Cmd::MyLink);
         let link = p.hear("the link", |e| match e {
-            Event::DmLink(l) => Some(l.clone()),
+            Event::DmLink(l) => l.clone(),
             _ => None,
         });
         (p.id(), link)

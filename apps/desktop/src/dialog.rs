@@ -4,7 +4,7 @@
 //! The windows that open over the app, and what is filled in on each.
 
 use crate::app::{Act, App, Place};
-use crate::model::{Id, Portrait, Source};
+use crate::model::{Id, Portrait, Secret, SecretWords, Source};
 use crate::t;
 
 /// What the search shows.
@@ -57,7 +57,7 @@ pub struct NewBot {
     pub language: usize,
     pub rooms: Vec<Id>,
     /// What the other computer has to be told.
-    pub code: String,
+    pub code: Secret,
     /// The computer that used the code, and what it is.
     pub host: String,
     pub host_about: String,
@@ -79,7 +79,9 @@ pub enum Dlg {
         face: Portrait,
         step: u8,
     },
+    /// It keeps what it shows, because it stays until the room can be opened.
     Waiting {
+        id: Id,
         room: String,
         names: Vec<String>,
         admin: bool,
@@ -123,7 +125,7 @@ pub enum Dlg {
     Hand {
         room: Id,
         who: Option<Id>,
-        words: Option<Vec<String>>,
+        words: Option<SecretWords>,
         /// The words were the wrong ones.
         bad: bool,
     },
@@ -178,8 +180,8 @@ pub enum Dlg {
     /// The step is 0 for the words, 1 for the check, and 2 for the lock.
     Recovery {
         step: u8,
-        words: [String; 3],
-        pass: String,
+        words: [Secret; 3],
+        pass: Secret,
         back: Option<Box<Dlg>>,
     },
     /// The step is 0 for the code, 1 for the digits, and 2 if they were wrong.
@@ -192,12 +194,12 @@ pub enum Dlg {
         id: Id,
     },
     Reset {
-        words: Vec<String>,
+        words: SecretWords,
     },
     Address,
     Export {
         history: bool,
-        pass: Option<String>,
+        pass: Option<Secret>,
         see: bool,
     },
     Import {
@@ -205,13 +207,13 @@ pub enum Dlg {
         size: u64,
         saved: String,
         locked: bool,
-        pass: String,
+        pass: Secret,
         bad: bool,
     },
     /// Asks for the passphrase where the system has no prompt of its own.
     Lock {
         why: String,
-        pass: String,
+        pass: Secret,
         bad: bool,
         then: Act,
         back: Option<Box<Dlg>>,
@@ -278,7 +280,7 @@ impl Dlg {
     }
 
     pub fn recovery(back: Option<Self>) -> Self {
-        Self::Recovery { step: 0, words: Default::default(), pass: String::new(), back: back.map(Box::new) }
+        Self::Recovery { step: 0, words: Default::default(), pass: Secret::default(), back: back.map(Box::new) }
     }
 
     pub fn link() -> Self {
@@ -422,6 +424,16 @@ impl App {
         }
         if matches!(self.dlg, Some(Dlg::JoinAs { .. })) {
             self.send(crate::cmd::Cmd::HoldInvite(None));
+        }
+        // However it's closed, whoever waits at the other end hears that nothing comes of it.
+        match &self.dlg {
+            Some(Dlg::LinkDevice { .. } | Dlg::NewBot(NewBot { step: 2, .. })) => {
+                self.send(crate::cmd::Cmd::StopLinking);
+            }
+            Some(Dlg::NewBot(NewBot { step: 3, .. })) => {
+                self.send(crate::cmd::Cmd::AllowBot(false));
+            }
+            _ => {}
         }
         self.dlg = None;
     }

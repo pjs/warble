@@ -45,6 +45,7 @@ impl App {
             sound,
             watched_by: Vec::new(),
             far: false,
+            unfit: false,
             small: false,
             video: None,
             still: s.still,
@@ -55,6 +56,11 @@ impl App {
         } else {
             self.share = Some(Share { stream, asking: self.core.is_some() });
         }
+    }
+
+    pub fn set_opacity(&mut self, who: &Id, percent: u32) {
+        self.opacity = percent;
+        self.pop(who).opacity = percent;
     }
 
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
@@ -120,6 +126,7 @@ impl App {
 
     pub fn set_stream_volume(&mut self, who: &Id, to: u32) {
         self.stream_volumes.insert(who.clone(), to);
+        self.send(Cmd::StreamVolume { who: who.clone(), percent: to });
         self.tune(who);
     }
 
@@ -141,7 +148,7 @@ impl App {
     pub fn pop(&mut self, who: &Id) -> &mut Pop {
         let at = self.pops.iter().position(|(u, _)| u == who).unwrap_or_else(|| {
             let place = (0..).find(|n| self.pops.iter().all(|(_, p)| p.place != *n)).unwrap_or(0);
-            self.pops.push((who.clone(), Pop { opacity: 100, through: false, place }));
+            self.pops.push((who.clone(), Pop { opacity: self.opacity, through: false, place }));
             self.pops.len() - 1
         });
         &mut self.pops[at].1
@@ -263,6 +270,13 @@ impl App {
 
     pub fn sidebar_width(&self) -> f32 {
         if self.rail || self.narrow { 52.0 } else { 264.0 }
+    }
+
+    /// How much of the window the sidebar takes away from what is beside it. What comes over that stands in its middle.
+    pub fn covered(&self) -> f32 {
+        let over = self.dlg.is_some() || self.full.is_some() || self.tube.as_ref().is_some_and(|t| t.full);
+        let whole = over || self.view == crate::app::View::Setup;
+        if whole { 0.0 } else { self.sidebar_width() }
     }
 
     pub fn toggle_rail(&mut self) {

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use unicode_segmentation::UnicodeSegmentation;
 use warble_ui::{El, Painter, Rect};
 
 use super::tags::{Body, Element, div, i as bold, span};
@@ -47,9 +48,12 @@ pub fn icon_named(name: &str) -> Option<&'static str> {
     LINES.with(|l| l.get_key_value(name).map(|(k, _)| *k))
 }
 
-/// The letter a name starts with.
+/// The letter a name starts with, with its accents, or the whole emoji.
 pub fn initial(name: &str) -> String {
-    name.trim().chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
+    let Some(first) = name.trim().graphemes(true).next() else { return "?".into() };
+    let large = first.to_uppercase();
+    // A few letters, such as ß, have no large one and would turn into two.
+    if large.chars().count() == first.chars().count() { large } else { first.into() }
 }
 
 /// A room is a plain line icon, so the colour in the app belongs to people.
@@ -257,7 +261,7 @@ impl Meter {
 pub fn wave(a: &App, name: &'static str, size: f32) -> El<App> {
     let talk = a.anyone_talking();
     let bands = if talk { a.bands } else { [0.0; 5] };
-    let calm = a.prefs.calm;
+    let calm = a.calm();
     let moving = talk || METER.with_borrow(|m| m.get(name).is_some_and(|m| m.heights.iter().any(|h| *h > 0.9)));
     let draw = move |p: &mut Painter| {
         let (bars, heavy) = bars(size);

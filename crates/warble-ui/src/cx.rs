@@ -40,6 +40,7 @@ pub enum Key {
     Tab,
     Backspace,
     Delete,
+    Insert,
     Up,
     Down,
     Left,
@@ -118,7 +119,8 @@ pub enum Ask {
     /// Moves the focus this many buttons on in the menu that is open.
     Step(i32),
     Copy(String),
-    /// The same, but it stays out of the clipboard's history and isn't handed to other devices.
+    /// The same, but it stays out of the clipboard's history and isn't handed to other devices. After two minutes it is
+    /// taken off the clipboard again, unless something else is there by then.
     CopySecret(String),
     /// Puts a picture on the clipboard.
     CopyPicture(crate::Picture),
@@ -163,7 +165,7 @@ pub struct Cx {
     /// What a screen reader calls it, for a click or a menu.
     pub name: String,
     /// That element and everything around it, by class.
-    pub boxes: Vec<(Vec<Atom>, Rect)>,
+    pub boxes: Vec<(Rc<[Atom]>, Rect)>,
     /// The name of the window it is in, and how large that is.
     pub win: Rc<str>,
     pub window: Point,
@@ -195,6 +197,8 @@ pub struct Cx {
     pub asks: Vec<Ask>,
     /// Lets the event go on to the elements around this one.
     pub pass: bool,
+    /// Nothing that shows is different after this, so the screen doesn't have to be described again.
+    pub same: bool,
 }
 
 impl Cx {

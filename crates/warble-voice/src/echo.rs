@@ -5,7 +5,7 @@
 //!
 //! What takes the echo out has to guess what is echo and what is the voice. With a headset there is none, but it needs a
 //! while to notice, and until then, and at times after, it swallows words that are said while someone else talks. So its
-//! work is left out as soon as it is certain that nothing comes back.
+//! work is left out as soon as it is certain that nothing comes back, and before that as long as nothing points to an echo.
 //!
 //! Two things tell. The first is the pauses of the voice: if the speakers were loud a moment ago and the microphone hears
 //! no more than its own hiss, then there is no way from the one to the other that takes this long. The second is what the
@@ -72,6 +72,10 @@ pub struct Echo {
     /// There was an echo before, so the pauses alone don't prove that there is none.
     was: bool,
     none: bool,
+    /// Something points to an echo, though it isn't certain yet.
+    maybe: bool,
+    /// The speakers have played something.
+    plays: bool,
 }
 
 impl Default for Echo {
@@ -87,6 +91,8 @@ impl Default for Echo {
             alike: Alike::new(),
             was: false,
             none: false,
+            maybe: false,
+            plays: false,
         }
     }
 }
@@ -97,6 +103,12 @@ impl Echo {
         self.none
     }
 
+    /// What the microphone hears can stay as it is: nothing comes back, or nothing has pointed to it so far. An echo does
+    /// that within a tenth of a second or two, and until it is certain that there is none, words would go missing.
+    pub fn is_clean(&self) -> bool {
+        self.none || self.plays && !self.was && !self.maybe
+    }
+
     /// Something else plays from now on, so what was found out doesn't hold any more.
     pub fn start_over(&mut self) {
         *self = Self { hiss: self.hiss, ..Self::default() };
@@ -104,7 +116,9 @@ impl Echo {
 
     /// The speakers play a unit.
     pub fn plays(&mut self, unit: &[f32]) {
-        self.playing.0 += self.powers[0].of(unit);
+        let loud = self.powers[0].of(unit);
+        self.plays |= loud > LOUD;
+        self.playing.0 += loud;
         self.playing.1 += 1;
         self.alike.played.extend(unit);
     }
@@ -119,6 +133,7 @@ impl Echo {
         } else if self.alike.is_nowhere() {
             self.none = true;
         }
+        self.maybe = self.alike.may_be_there(self.maybe);
         self.hearing.0 += self.powers[1].of(unit);
         self.hearing.1 += 1;
         if self.hearing.1 < WINDOW {
@@ -346,6 +361,12 @@ impl Alike {
             let (times, least) = ((f.count[0] * SHARE).max(TIMES), f.chance[0] * SURE * SURE);
             f.hits.iter().zip(&f.sums[0]).any(|(h, s)| *h >= times && s.norm_sqr() > least)
         })
+    }
+
+    /// It points to an echo. Once it does, that holds until it's clearly less.
+    fn may_be_there(&self, was: bool) -> bool {
+        let least = if was { MAYBE } else { SURE };
+        self.found.iter().any(|f| Self::best(f, 0) > least)
     }
 
     /// Nothing has pointed to it for at least a second.

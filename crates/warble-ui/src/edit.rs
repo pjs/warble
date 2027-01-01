@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::Zeroize;
 
 use crate::text::Layout;
 
@@ -23,6 +24,16 @@ pub enum Step {
     All,
 }
 
+/// What someone goes on doing. All of it is one step to undo.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Run {
+    #[default]
+    Nothing,
+    Typing,
+    /// Deleting, backwards or not, as a key that is held down does.
+    Deleting(bool),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Edit {
     pub text: String,
@@ -35,16 +46,32 @@ pub struct Edit {
     /// When the caret last moved, so it doesn't blink while typing.
     pub touched: f64,
     goal: Option<f32>,
+    /// The caret is at the end of a line that goes on below, and not at the start of the next.
+    late: bool,
+    /// The word that a double click picked, while the mouse is still down.
+    word: Option<Range<usize>>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
-    typing: bool,
+    run: Run,
     /// The app hasn't seen the last change yet.
     fresh: bool,
 }
 
+/// A field that goes takes what was typed in it along, because that can be a passphrase.
+impl Drop for Edit {
+    fn drop(&mut self) {
+        self.text.zeroize();
+        self.pending.zeroize();
+        self.undo.iter_mut().chain(&mut self.redo).for_each(|(t, _)| t.zeroize());
+    }
+}
+
 impl Edit {
     pub fn new(text: &str) -> Self {
-        Self { text: text.to_owned(), caret: text.len(), anchor: text.len(), ..Self::default() }
+        let mut e = Self::default();
+        text.clone_into(&mut e.text);
+        (e.caret, e.anchor) = (text.len(), text.len());
+        e
     }
 
     /// Takes over a value the app set. That can be undone, unless it is only what the app made of something typed just now.
@@ -52,12 +79,12 @@ impl Edit {
         let typed = std::mem::take(&mut self.fresh);
         if self.text != text {
             if !typed && !secret {
-                self.save(false);
+                self.save(Run::Nothing);
             }
             text.clone_into(&mut self.text);
             self.caret = text.len();
             self.anchor = text.len();
-            self.typing = false;
+            self.run = Run::Nothing;
         }
     }
 
@@ -78,22 +105,45 @@ impl Edit {
         &self.text[self.range()]
     }
 
-    fn save(&mut self, typing: bool) {
-        if !(typing && self.typing) {
+    /// The text as it shows, with what an input method puts together in the place of whatever is picked.
+    pub fn shown(&self) -> String {
+        let mut t = self.text.clone();
+        if !self.pending.is_empty() {
+            t.replace_range(self.range(), &self.pending);
+        }
+        t
+    }
+
+    /// Where the caret shows: the line, and how far along it.
+    pub fn place(&self, lines: &Layout) -> (usize, f32) {
+        if !self.pending.is_empty() {
+            lines.caret(self.range().start + self.pending.len())
+        } else if self.late {
+            lines.caret_late(self.caret)
+        } else {
+            lines.caret(self.caret)
+        }
+    }
+
+    fn save(&mut self, run: Run) {
+        if run == Run::Nothing || run != self.run {
             self.undo.push((self.text.clone(), self.caret));
             if self.undo.len() > 200 {
                 self.undo.remove(0);
             }
         }
         self.redo.clear();
-        self.typing = typing;
-        self.goal = None;
+        self.run = run;
+        (self.goal, self.late) = (None, false);
     }
 
     /// Puts text in place of whatever is picked.
     pub fn insert(&mut self, new: &str, multiline: bool, max: Option<usize>) -> bool {
-        let clean: String = new.replace("\r\n", "\n").replace('\r', "\n");
-        let clean = if multiline { clean } else { clean.replace('\n', " ") };
+        // Word and PDFs end some lines and pages with other signs than the usual one.
+        let ends = |c| matches!(c, '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        let clean: String = new.replace("\r\n", "\n").replace(ends, "\n");
+        // A line that was copied whole, such as a passphrase from a note, often brings its end along.
+        let clean = if multiline { clean } else { clean.trim_matches('\n').replace('\n', " ") };
         let mut clean: String = clean.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
         if let Some(max) = max {
             let room = max.saturating_sub(self.text.chars().count() - self.picked().chars().count());
@@ -104,7 +154,7 @@ impl Edit {
         }
         let typing =
             clean.graphemes(true).count() == 1 && !clean.contains(char::is_whitespace) && self.caret == self.anchor;
-        self.save(typing);
+        self.save(if typing { Run::Typing } else { Run::Nothing });
         self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), &clean);
@@ -114,13 +164,14 @@ impl Edit {
     }
 
     pub fn delete(&mut self, back: bool, step: Step) -> bool {
-        if self.caret == self.anchor {
+        let alone = self.caret == self.anchor;
+        if alone {
             self.anchor = if back { self.before(self.caret, step) } else { self.after(self.caret, step) };
             if self.anchor == self.caret {
                 return false;
             }
         }
-        self.save(false);
+        self.save(if alone { Run::Deleting(back) } else { Run::Nothing });
         self.fresh = true;
         let r = self.range();
         self.text.replace_range(r.clone(), "");
@@ -135,7 +186,7 @@ impl Edit {
         to.push((std::mem::replace(&mut self.text, text), self.caret));
         self.caret = caret.min(self.text.len());
         self.anchor = self.caret;
-        self.typing = false;
+        self.run = Run::Nothing;
         self.fresh = true;
         true
     }
@@ -186,21 +237,40 @@ impl Edit {
         if !keep {
             self.anchor = self.caret;
         }
-        self.goal = None;
-        self.typing = false;
+        (self.goal, self.late) = (None, false);
+        self.run = Run::Nothing;
+    }
+
+    /// Goes to the start or the end of the line that the caret is in, as it shows.
+    pub fn edge(&mut self, back: bool, keep: bool, lines: &Layout) {
+        let (i, _) = self.place(lines);
+        let Some(l) = lines.lines.get(i) else { return self.walk(back, Step::Line, keep) };
+        let end = l.range.end.min(self.text.len());
+        self.go(if back { l.range.start } else { end }, keep);
+        self.late = !back && lines.lines.get(i + 1).is_some_and(|n| n.range.start == end);
+    }
+
+    /// Goes up or down by this many lines, and no further than the first or the last one.
+    pub fn leap(&mut self, up: bool, by: usize, keep: bool, lines: &Layout) {
+        for _ in 0..by.max(1) {
+            if !self.climb(up, keep, lines) {
+                return self.walk(up, Step::All, keep);
+            }
+        }
     }
 
     /// Moves the caret up or down a line. Returns `false` when there is no line that way.
     pub fn climb(&mut self, up: bool, keep: bool, lines: &Layout) -> bool {
-        let (line, x) = lines.caret(self.caret);
+        let (line, x) = self.place(lines);
         let goal = *self.goal.get_or_insert(x);
         let to = if up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < lines.lines.len()) };
         let Some(to) = to else { return false };
         self.caret = lines.hit_line(&lines.lines[to], goal).min(self.text.len());
+        self.late = false;
         if !keep {
             self.anchor = self.caret;
         }
-        self.typing = false;
+        self.run = Run::Nothing;
         true
     }
 
@@ -213,18 +283,37 @@ impl Edit {
         if !keep {
             self.anchor = self.caret;
         }
-        self.goal = None;
-        self.typing = false;
+        (self.goal, self.late) = (None, false);
+        self.run = Run::Nothing;
+    }
+
+    fn word_at(&self, at: usize) -> Option<Range<usize>> {
+        let word = self.text.split_word_bound_indices().find(|(i, w)| at >= *i && at < i + w.len());
+        word.map(|(i, w)| i..i + w.len())
     }
 
     /// Picks the word at a place, as a double click does.
     pub fn pick_word(&mut self, at: usize) {
-        let word = self.text.split_word_bound_indices().find(|(i, w)| at >= *i && at < i + w.len());
-        if let Some((i, w)) = word {
-            (self.anchor, self.caret) = (i, i + w.len());
-        } else {
-            self.go(at, false);
+        self.go(at, false);
+        self.word = self.word_at(at);
+        if let Some(w) = self.word.clone() {
+            (self.anchor, self.caret) = (w.start, w.end);
         }
+    }
+
+    /// Goes on picking word by word, as the mouse does when it moves after a double click.
+    pub fn pick_words(&mut self, at: usize) {
+        let Some(first) = self.word.clone() else { return self.go(at, true) };
+        let to = self.word_at(at).unwrap_or(at..at);
+        (self.anchor, self.caret) =
+            if at < first.start { (first.end, to.start) } else { (first.start, to.end.max(first.end)) };
+        (self.goal, self.late) = (None, false);
+    }
+
+    /// Picks everything up to the next break, as a triple click does.
+    pub fn pick_line(&mut self, at: usize) {
+        self.go(at, false);
+        (self.anchor, self.caret) = (self.before(self.caret, Step::Line), self.after(self.caret, Step::Line));
     }
 
     pub fn pick_all(&mut self) {
@@ -253,6 +342,33 @@ mod tests {
     }
 
     #[test]
+    fn brings_back_all_that_a_held_key_deleted() {
+        let long = "word ".repeat(200);
+        for back in [true, false] {
+            let mut e = Edit::new(&long);
+            e.go(if back { long.len() } else { 0 }, false);
+            while e.delete(back, Step::Letter) {}
+            assert_eq!(e.text, "");
+            assert!(e.undo());
+            assert_eq!(e.text, long);
+            assert!(!e.undo());
+        }
+        // Moving the caret, typing, and deleting the other way each begin a new step.
+        let mut e = Edit::new("one two");
+        e.delete(true, Step::Letter);
+        e.insert("x", false, None);
+        e.delete(true, Step::Letter);
+        e.walk(true, Step::Word, false);
+        e.delete(true, Step::Letter);
+        e.delete(false, Step::Letter);
+        let mut was = vec![];
+        while e.undo() {
+            was.push(e.text.clone());
+        }
+        assert_eq!(was, ["onetw", "one tw", "one twx", "one tw", "one two"]);
+    }
+
+    #[test]
     fn undoes_what_the_app_did() {
         let mut e = Edit::new("two words");
         e.sync("**two words**", false);
@@ -275,7 +391,8 @@ mod tests {
 
     #[test]
     fn stops_blinking() {
-        let mut e = Edit { touched: 5.0, ..Edit::default() };
+        let mut e = Edit::default();
+        e.touched = 5.0;
         let (mut now, mut shown) = (5.0, vec![]);
         while let (on, Some(next)) = e.blinks(now) {
             shown.push(on);
@@ -297,6 +414,20 @@ mod tests {
         assert_eq!(e.text, "n👩‍🚀");
         e.insert("a\nb", false, None);
         assert_eq!(e.text, "na b👩‍🚀");
+    }
+
+    #[test]
+    fn keeps_lines_apart() {
+        let text = "one\r\ntwo\rthree\u{b}four\u{c}five\u{85}six\u{2028}seven\u{2029}eight\r\n";
+        let mut e = Edit::default();
+        e.insert(text, true, None);
+        assert_eq!(e.text, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
+        // In a field with one line, the end of a line that was copied whole doesn't count.
+        let mut e = Edit::default();
+        e.insert(text, false, None);
+        assert_eq!(e.text, "one two three four five six seven eight");
+        let mut e = Edit::default();
+        assert!(!e.insert("\r\n", false, None));
     }
 
     #[test]

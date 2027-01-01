@@ -25,6 +25,11 @@ path = "src/bin/look.rs"
 required-features = ["demo"]
 
 [[bin]]
+name = "pace"
+path = "src/bin/pace.rs"
+required-features = ["demo"]
+
+[[bin]]
 name = "warble-console"
 path = "src/bin/console.rs"
 
@@ -45,7 +50,7 @@ keyring = "4.2"
 log = "0.4"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 qrcodegen = "1.8"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
 rfd = "0.18"
 raw-window-handle = "0.6"
 rqrr = "0.11"
@@ -71,10 +76,13 @@ warble-voice = { path = "../../crates/warble-voice" }
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 tokio = { version = "1", features = ["net", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", features = ["blocking"] }
+libc = "0.2"
+rustix = { version = "1.1", features = ["process"] }
 x11rb = "0.14"
 zbus = "5"
 
@@ -91,8 +99,13 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "UI_Notifications",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -102,15 +115,17 @@ windows-version = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
-libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", features = ["CFDate", "CFDictionary", "CFString", "CFURL", "CFUserNotification"] }
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 security-framework = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
+sha2 = "0.11"
+zip = { version = "8", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

@@ -707,3 +707,51 @@ fn someone_keeps_it_to_themselves() {
         goes_well(&w.sum(&format!("number {bad} keeps it"), 20.0), 25.0);
     }
 }
+
+/// Someone watches and says anything about anyone, all the time.
+#[test]
+fn someone_tells_lies_about_everyone() {
+    let mut all = vec![];
+    for what in ["whole pictures", "nothing comes", "late", "lost", "silent", "full", "no way", "all of it"] {
+        let mut w = World::new(vec![line(20_000, 100_000); 11], 0);
+        w.show(0, 1..=10, 0);
+        w.run(10.0);
+        for t in 0..800u32 {
+            w.run(0.05);
+            // It takes a while until nobody gets anything from them any more.
+            if t == 400 {
+                w.again();
+            }
+            let (now, me, all) = (w.time(), tag(&who(5)), what == "all of it");
+            let s = &mut w.shows[0].spread;
+            if all || what == "whole pictures" {
+                (0..10).for_each(|_| s.broken(&me, now));
+            }
+            if all || what == "nothing comes" {
+                [None, Some(0), Some(u32::MAX), Some(t * 50)].into_iter().for_each(|at| s.nothing(&me, at, now));
+            }
+            for other in (0..=10).map(|i| tag(&who(i))).chain([[7; 8]]) {
+                if all || what == "late" {
+                    s.late(Some(&me), &other, false, Some(false), now);
+                }
+                if all || what == "lost" {
+                    s.late(Some(&me), &other, true, Some(true), now);
+                }
+                if all || what == "silent" {
+                    s.late(Some(&me), &other, true, None, now);
+                    s.silent_from(&me, &other, now);
+                }
+                if all || what == "full" {
+                    s.refused(&me, &other, now);
+                }
+                if all || what == "no way" {
+                    s.no_way(&me, &other, now);
+                }
+            }
+        }
+        // What they see is their own doing.
+        w.people[5].gone = true;
+        all.push(w.sum(what, 20.0));
+    }
+    all.iter().for_each(|s| goes_well(s, 5.0));
+}

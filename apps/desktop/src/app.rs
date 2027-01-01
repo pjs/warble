@@ -40,6 +40,9 @@ pub fn commit() -> String {
 
 pub type Act = Handler<App>;
 
+/// A chat, a message in it, and which of its files.
+pub type FileAt = (Id, Id, usize);
+
 pub fn act(f: impl Fn(&mut App, &mut Cx) + 'static) -> Act {
     Rc::new(f)
 }
@@ -234,7 +237,7 @@ pub enum Choose {
     },
     Export {
         history: bool,
-        pass: Option<String>,
+        pass: Option<crate::model::Secret>,
     },
 }
 
@@ -253,6 +256,8 @@ pub struct Update {
     pub again: bool,
     /// There is a newer version that isn't here yet.
     pub newer: Option<String>,
+    /// Whether the newer one opens what this one saved, if that is known.
+    pub keeps: Option<bool>,
     /// It is on its way.
     pub coming: bool,
     /// Why it can't be. If there is nothing here either, this copy doesn't put new versions in place by itself.
@@ -264,8 +269,14 @@ pub struct Update {
     pub checking: bool,
     /// The last check didn't work out, for example because there is no internet.
     pub failed: bool,
+    /// That was because of this computer's clock.
+    pub clock: bool,
+    /// The last check that worked was days ago.
+    pub old: bool,
     /// It hasn't found out yet whether there is a newer one.
     pub unsure: bool,
+    /// The newest one, if this system is too old for it.
+    pub above: Option<warble_update::Above>,
     /// A friend who already has a newer one, and which.
     pub seen: Option<(String, String)>,
 }
@@ -427,6 +438,8 @@ pub struct Toast {
     pub bad: bool,
     pub until: Option<f64>,
     pub button: Option<(String, Act)>,
+    /// It says why you aren't in this room.
+    pub not_in: Option<Id>,
 }
 
 /// The shortcuts that a desktop gives out itself, as on Wayland.
@@ -445,6 +458,8 @@ pub struct Prefs {
     pub theme: Theme,
     pub contrast: bool,
     pub calm: bool,
+    /// Someone has chosen that, so the system's setting doesn't count any more.
+    pub calm_set: bool,
     pub large: bool,
     pub mic: String,
     pub speakers: String,
@@ -516,6 +531,7 @@ impl Default for Prefs {
             theme: Theme::System,
             contrast: false,
             calm: false,
+            calm_set: false,
             large: false,
             mic: String::new(),
             speakers: String::new(),
@@ -571,10 +587,14 @@ pub struct App {
     pub os: Os,
     /// The system is set to dark.
     pub dark_system: bool,
+    /// The system is set to less motion.
+    pub calm_system: bool,
     /// Where the desktop puts the buttons of a window, on Linux.
     pub buttons: Buttons,
     pub maximized: bool,
     pub size: (f32, f32),
+    /// The core has told of everything that is stored here.
+    pub told: bool,
     pub now: f64,
     pub prefs: Prefs,
 
@@ -595,7 +615,10 @@ pub struct App {
     pub mic_blocked: bool,
     /// The system keeps Warble off the local network.
     pub lan_blocked: bool,
-    /// The system shows no notifications of Warble, because it was told so. Only a Mac says that.
+    /// This computer has no password store, so the key to what is saved here is in a file beside it.
+    pub key_in_file: bool,
+    /// The system shows no notifications of Warble, because it was told so on a Mac, or because this desktop has
+    /// nothing that could.
     pub notes_blocked: bool,
     /// You talk while you are muted.
     pub talking_muted: bool,
@@ -642,6 +665,10 @@ pub struct App {
     pub menu: Option<Menu>,
     pub(crate) menus: u32,
     pub toasts: Vec<Toast>,
+    /// The note that the mouse or the keyboard is at. It stays until they leave it.
+    pub held: Option<u32>,
+    /// Where the notices that are there now begin, from the left edge. They keep that place until the last one is gone.
+    pub notices_from: Option<f32>,
     pub(crate) toast: u32,
     pub note: String,
     pub update: Update,
@@ -659,6 +686,8 @@ pub struct App {
     pub dlg: Option<Dlg>,
     /// Where a chat goes once that is loaded: to one message, or to its end.
     pub seek: Option<(Id, Option<Id>)>,
+    /// The keyboard goes there as well.
+    pub seek_keys: bool,
     /// A message that was jumped to, and until when it is lit.
     pub hit: Option<(Id, f64)>,
     /// The very tall messages that show in full.
@@ -679,6 +708,12 @@ pub struct App {
     pub below: u32,
     /// The first new message is out of sight over the top.
     pub above: bool,
+    /// The files in messages that are close to what is on the screen. Only their pictures are opened.
+    pub near: HashSet<FileAt>,
+    /// More of them came close.
+    pub nearer: bool,
+    /// How many pixels wide one point is.
+    pub fine: f32,
     pub files_over: bool,
     /// Text in the message box is selected.
     pub sel: bool,
@@ -720,6 +755,8 @@ pub struct App {
     /// A window can ask to stay above others.
     pub tops: bool,
     pub my_link: String,
+    /// It can't be made yet without showing your address.
+    pub link_waits: bool,
     pub camera: Option<Arc<dyn Video>>,
     /// Why the camera shows nothing.
     pub no_camera: Option<NoCamera>,
@@ -728,15 +765,19 @@ pub struct App {
     /// A game fills the screen while it rings, and the card lies on top of that.
     pub over_game: bool,
     /// Your 24 words, only while they are on the screen.
-    pub seed: Vec<String>,
+    pub seed: crate::model::SecretWords,
     /// The words are locked on this computer.
     pub locked: bool,
     /// The system has no lock of its own for them that works here, so it takes a passphrase.
     pub no_lock: bool,
+    /// The graphics card may be used for streams, but it doesn't work.
+    pub card_fails: bool,
+    /// Whether the mouse pointer is in the stream can't be changed before the next one.
+    pub pointer_waits: bool,
     /// The system was asked to lock them and didn't.
     pub lock_failed: bool,
     /// What another device has to type to link.
-    pub link_words: Vec<String>,
+    pub link_words: crate::model::SecretWords,
     pub link_minutes: u32,
     pub devices: Vec<Device>,
     /// How big the history would be in a backup.
@@ -744,7 +785,8 @@ pub struct App {
     pub quit: bool,
     /// It starts anew once it has ended.
     pub again: bool,
-    pub waiting: Option<Waiting>,
+    /// In the order in which the invites were used.
+    pub waiting: Vec<Waiting>,
     pub mics: Vec<String>,
     pub speakers: Vec<String>,
     /// How loud the mic is.
@@ -757,6 +799,8 @@ pub struct App {
     pub mic_since: f64,
     /// The sidebar was folded or unfolded by hand, so what is in it slides in.
     pub slid: bool,
+    /// The messages that are too far away to be seen, with how tall they are. Only their place is kept.
+    pub away: HashMap<Id, f32>,
     /// How wide the chat is.
     pub chat_width: f32,
     pub pops: Vec<(Id, Pop)>,
@@ -781,6 +825,8 @@ pub struct App {
     pub drop_stream: Option<Id>,
     pub watch_quality: HashMap<Id, String>,
     pub stream_volumes: HashMap<Id, u32>,
+    /// How see-through the next pop-out is, in percent: as much as the last one that was changed.
+    pub opacity: u32,
     pub bots: Vec<MyBot>,
     /// The bot that holds your messages while you are away.
     pub holder: Option<Id>,
@@ -837,9 +883,11 @@ impl Default for App {
         Self {
             os: Os::here(),
             dark_system: false,
+            calm_system: false,
             buttons: Buttons::default(),
             maximized: false,
             size: (1200.0, 800.0),
+            told: false,
             now: 0.0,
             prefs: Prefs::default(),
             people,
@@ -856,6 +904,7 @@ impl Default for App {
             mute_before: false,
             mic_blocked: false,
             lan_blocked: false,
+            key_in_file: false,
             notes_blocked: false,
             talking_muted: false,
             slow: false,
@@ -887,6 +936,8 @@ impl Default for App {
             menu: None,
             menus: 0,
             toasts: Vec::new(),
+            held: None,
+            notices_from: None,
             toast: 0,
             note: String::new(),
             update: Update::default(),
@@ -898,6 +949,7 @@ impl Default for App {
             asks: Vec::new(),
             dlg: None,
             seek: None,
+            seek_keys: false,
             hit: None,
             unfolded: HashSet::new(),
             hover: None,
@@ -909,6 +961,9 @@ impl Default for App {
             far: 0,
             below: 0,
             above: false,
+            near: HashSet::new(),
+            nearer: false,
+            fine: 1.0,
             files_over: false,
             sel: false,
             tools: false,
@@ -933,21 +988,24 @@ impl Default for App {
             desk_keys: None,
             tops: true,
             my_link: String::new(),
+            link_waits: false,
             camera: None,
             no_camera: None,
             ringing: None,
             over_game: false,
-            seed: Vec::new(),
+            seed: crate::model::SecretWords::default(),
             locked: false,
             no_lock: false,
+            card_fails: false,
+            pointer_waits: false,
             lock_failed: false,
-            link_words: Vec::new(),
+            link_words: crate::model::SecretWords::default(),
             link_minutes: 10,
             devices: Vec::new(),
             history_size: 0,
             quit: false,
             again: false,
-            waiting: None,
+            waiting: vec![],
             mics: Vec::new(),
             speakers: Vec::new(),
             mic_level: 0.0,
@@ -955,6 +1013,7 @@ impl Default for App {
             mic_heard: false,
             mic_since: 0.0,
             slid: false,
+            away: HashMap::new(),
             chat_width: 0.0,
             pops: Vec::new(),
             full: None,
@@ -970,6 +1029,7 @@ impl Default for App {
             drop_stream: None,
             watch_quality: HashMap::new(),
             stream_volumes: HashMap::new(),
+            opacity: 100,
             bots: Vec::new(),
             holder: None,
             bots_folder: String::new(),
@@ -1149,12 +1209,12 @@ impl App {
 
     /// Whether you were in this room before and wait to be let in again.
     pub fn comes_back(&self, room: &str) -> bool {
-        self.waiting.as_ref().is_some_and(|w| *w.id == *room) && self.room(room).is_some_and(|r| r.out.is_some())
+        self.waits_for(room).is_some() && self.room(room).is_some_and(|r| r.out.is_some())
     }
 
-    /// The room you wait for, unless it has a line of its own already.
-    pub fn waits_for(&self) -> Option<&Waiting> {
-        self.waiting.as_ref().filter(|w| !self.comes_back(&w.id))
+    /// The rooms you wait for, apart from those that have a line of their own already.
+    pub fn waits_in_line(&self) -> impl Iterator<Item = &Waiting> {
+        self.waiting.iter().filter(|w| !self.comes_back(&w.id))
     }
 
     pub fn anyone_talking(&self) -> bool {
@@ -1210,6 +1270,11 @@ impl App {
     /// Whether the system can lock the identity by itself: with Windows Hello, or with Touch ID.
     pub fn has_lock(&self) -> bool {
         self.os != Os::Linux && !self.no_lock
+    }
+
+    /// Whether nothing moves that doesn't have to.
+    pub fn calm(&self) -> bool {
+        self.prefs.calm || !self.prefs.calm_set && self.calm_system
     }
 
     pub fn dark(&self) -> bool {
@@ -1280,6 +1345,7 @@ impl App {
             bad: false,
             until,
             button: None,
+            not_in: None,
         };
         self.toasts.push(t);
         let last = self.toasts.len() - 1;
@@ -1294,6 +1360,17 @@ impl App {
         t
     }
 
+    /// Says why you aren't in a room. It stays, because you may have waited for long and be somewhere else by now.
+    pub fn didnt_join(&mut self, room: &Id, why: String) {
+        let t = self.toast(why);
+        (t.icon, t.until, t.not_in) = (Some("link"), None, Some(room.clone()));
+    }
+
+    /// Once the next try begins or you are in, what was wrong with this room before says nothing any more.
+    pub fn joins_anew(&mut self, room: &Id) {
+        self.toasts.retain(|t| t.not_in.as_ref() != Some(room));
+    }
+
     /// Says why something didn't work. When the same is in the way of one thing after the other, that is said once.
     pub fn didnt_work(&mut self, why: String) {
         let until = Some(self.now + 8.0);
@@ -1303,6 +1380,16 @@ impl App {
                 self.fault(why);
             }
         }
+    }
+
+    /// Notes go away by themselves, but not while someone is at one of them, such as on the way to its button.
+    pub fn old_toasts(&mut self) -> bool {
+        let (now, held, had) = (self.now, self.held, self.toasts.len());
+        for t in self.toasts.iter_mut().filter(|t| Some(t.id) == held) {
+            t.until = t.until.map(|t| t.max(now + 2.0));
+        }
+        self.toasts.retain(|t| t.until.is_none_or(|t| t > now));
+        self.toasts.len() != had
     }
 
     pub fn untoast(&mut self, id: u32) {
@@ -1324,6 +1411,7 @@ impl App {
             self.panel = !self.one && self.panel && self.watch.iter().any(|u| !self.popped(u));
         }
         if *id != self.cur {
+            self.near.clear();
             (self.shown, self.seek) = (SHOWN, None);
             (self.far, self.below, self.above) = (0, 0, false);
             // Whoever comes back to the chat that is left here wants to see its end, not where a jump had led.
@@ -1345,9 +1433,20 @@ impl App {
             (c.unread, c.at) = (0, 0);
         }
         if self.dlg.is_none() {
-            self.asks.push(Ask::Focus("composer".into(), false));
+            // Whoever was changing a message goes on with that.
+            let edits = self.chats.get(id).is_some_and(|c| c.edit.is_some());
+            self.asks.push(Ask::Focus(if edits { "edit" } else { "composer" }.into(), false));
         }
         self.left_menu();
+    }
+
+    /// A file of a message comes close to what is on the screen, or goes away from there.
+    pub fn close_by(&mut self, at: FileAt, close: bool) {
+        if close {
+            self.nearer |= self.near.insert(at);
+        } else {
+            self.near.remove(&at);
+        }
     }
 
     /// In a narrow window the sidebar opens over the chat, and closes once something is picked.
@@ -1389,6 +1488,22 @@ impl App {
 
     /// Follows the size of the window: folds the sidebar when it gets narrow, and lets chat and streams take turns.
     pub fn fit(&mut self, size: (f32, f32)) {
+        let was = self.narrow;
+        self.arrange(size);
+        // What stands there doesn't jump when something else opens or closes, unless the window itself has another shape.
+        if was != self.narrow || self.toasts.is_empty() && self.ringing.is_none() {
+            self.notices_from = None;
+        }
+        if !self.toasts.is_empty() || self.ringing.is_some() {
+            self.notices_from.get_or_insert(self.covered());
+        }
+    }
+
+    fn arrange(&mut self, size: (f32, f32)) {
+        // What a menu belongs to goes somewhere else with the edges of the window.
+        if size != self.size && self.menu.as_ref().is_some_and(|m| &*m.win == "main") {
+            self.menu = None;
+        }
         self.size = size;
         if self.view == View::Setup {
             return;

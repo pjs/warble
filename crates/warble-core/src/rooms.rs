@@ -6,20 +6,21 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use tracing::debug;
 use warble_crypto::Hash;
 use warble_crypto::hybrid::Use;
 use warble_crypto::identity::Master;
 use warble_sync::cards::{DeviceCard, DeviceGone, Signed};
 use warble_sync::log::{FileRef, Profile, What};
-use warble_sync::members::{Act, Icon, Kind, Reset, Role, Setting, handing, resetting};
-use warble_sync::room::{Room, RoomError};
+use warble_sync::members::{Act, DEVICES, Icon, Kind, List, Reset, Role, Setting, Settings, handing, resetting};
+use warble_sync::room::{Cx, Room, RoomError};
 
 use crate::account::{self, Account, Kept, Secrets};
 use crate::api::{Cmd, Event, InviteView, Opens, Pick, Put, RoomSet, RoomView};
 use crate::bots::TURNS;
 use crate::node::{End, Leaves, Node, OUT, PAGE, Place, clock, cx};
 use crate::own::{CODE_SAVED, FORMER};
-use crate::people::{by_name, clean};
+use crate::people::{by_name, clean, room_name};
 use crate::wire::Want;
 use crate::{Fail, Res, files};
 
@@ -31,6 +32,7 @@ const LAST_WORDS: Duration = Duration::from_secs(10);
 impl Node {
     pub fn command(&mut self, c: Cmd) -> Res {
         match c {
+            Cmd::Still(s) => self.still = Some(s),
             // These only make sense while nobody is signed in.
             Cmd::Finish { .. } | Cmd::Recover(_) | Cmd::LinkHere(_) => {
                 return Err("someone is signed in already".into());
@@ -79,15 +81,17 @@ impl Node {
                 }
                 self.keep(&format!("room/{}", id.hex()), Some(&true))?;
                 self.greet(&id)?;
-                self.tell(Event::Joining(crate::api::Joining::In(id)));
+                self.tell(Event::Joining(id, crate::api::Joining::In(id)));
             }
             Cmd::ReadInvite(text) => self.read_invite(&text),
             Cmd::HoldInvite(link) => crate::doors::hold_invite(&self.store, link)?,
             Cmd::Join { link, name } => self.join(&link, name)?,
-            Cmd::StopJoining => self.stop_joining(),
+            Cmd::LookIn(link) => self.look_in(crate::links::RoomLink::read(&link).ok_or("that is not an invite link")?),
+            Cmd::StopJoining(room) => self.stop_joining(&room),
             Cmd::LeaveRoom { room, delete } => self.leave_room(&room, delete)?,
             Cmd::DeleteRoom(room) => {
-                let (id, at) = (self.chat_room(&room).ok_or("there is no such room")?, self.now);
+                let id = self.chat_room(&room).ok_or("there is no such room")?;
+                let at = self.left_at(&id).max(self.now);
                 self.keep(&format!("left/{}", id.hex()), Some(&at))?;
                 self.drop_place(&id)?;
             }
@@ -152,7 +156,13 @@ impl Node {
                 self.act(&room, Act::LetIn { who, yes })?;
             }
             Cmd::Remove { room, who, since } => {
-                let last = self.places.get(&room).map(|p| p.room.last_of(&who)).unwrap_or_default();
+                // Someone else may have removed them a moment ago. What they said goes all the same.
+                if let Some(s) = since
+                    && self.clear_left(&room, &who, s)?
+                {
+                    return Ok(());
+                }
+                let last = self.places.get(&room).map(|p| p.room.last_of(&self.me, &who)).unwrap_or_default();
                 self.act(&room, Act::Remove { who, last, since })?;
                 if let Some(p) = self.places.get_mut(&room) {
                     p.flooder = None;
@@ -167,7 +177,19 @@ impl Node {
                 self.act(&room, Act::Emoji { name: clean(&name, 32), file })?;
             }
             Cmd::DeleteEmoji { room, name } => {
-                self.act(&room, Act::NoEmoji(name))?;
+                let was = self.list(&room).and_then(|l| Some(l.emoji.get(&name)?.0.clone()));
+                self.act(&room, Act::NoEmoji(name.clone()))?;
+                self.emoji_gone.extend(was.map(|f| (room, name, f)));
+                // No more than that can be offered on the screen at once.
+                while self.emoji_gone.len() > 3 {
+                    self.emoji_gone.pop_front();
+                }
+            }
+            Cmd::RestoreEmoji { room, name } => {
+                let at = self.emoji_gone.iter().rposition(|(r, n, _)| *r == room && *n == name);
+                if let Some((_, _, file)) = at.and_then(|i| self.emoji_gone.remove(i)) {
+                    self.act(&room, Act::Emoji { name, file })?;
+                }
             }
             Cmd::SafetyNumber(who) => self.safety_number(&who),
             Cmd::TestRelay(url) => self.test_relay(url),
@@ -195,27 +217,32 @@ impl Node {
             Cmd::Verified { who, yes } => {
                 self.keep(&format!("verified/{}", who.hex()), yes.then_some(&true))?;
             }
+            Cmd::SameName(who) => {
+                let names = self.same_names(&who);
+                self.keep(&format!("same/{}", who.hex()), Some(&names))?;
+            }
+            Cmd::StreamVolume { who, percent } => {
+                self.store.set(&format!("stream {}", who.hex()), &percent.min(100))?;
+                self.dirty.people.insert(who);
+            }
             Cmd::Volume { who, percent } => {
                 self.store.set(&format!("volume {}", who.hex()), &percent.min(200))?;
                 self.hub.volume(&who, percent.min(200));
                 self.dirty.people.insert(who);
             }
             Cmd::Hush { who, yes } => {
-                self.store.set(&format!("hush {}", who.hex()), &yes)?;
-                self.hub.hush(&who, yes || self.is_blocked(&who));
-                self.dirty.people.insert(who);
+                self.choose("hush", &who, yes)?;
             }
             Cmd::QuietBot { who, yes } => {
-                self.store.set(&format!("quiet {}", who.hex()), &yes)?;
-                self.dirty.people.insert(who);
+                self.choose("quiet", &who, yes)?;
             }
             Cmd::HoldMessages(bot) => self.keep("holds", bot.as_ref())?,
 
             Cmd::Say { chat, .. } if self.is_let_in(&chat) => self.unsent.push((Instant::now(), c)),
-            Cmd::Say { chat, text, re, files } => {
+            Cmd::Say { chat, text, re, files, post } => {
                 // What was written before comes first.
                 self.say_unsent();
-                self.post(&chat, text, re, files)?;
+                self.post(&chat, text, re, files, Some(post))?;
             }
             Cmd::Edit { chat, msg, text } => self.edit(&chat, &msg, text)?,
             Cmd::Delete { chat, msg } => {
@@ -231,11 +258,10 @@ impl Node {
                 self.say(&room, &What::Preview { of: msg, preview })?;
             }
             Cmd::Look(chat) => self.look(chat)?,
+            Cmd::Stay(chat) => self.stay(chat)?,
             Cmd::Draft { chat, text, re } => {
-                // It is still in the box. With every letter comes another one, so nobody has to hear of each that fails.
-                if let Err(e) = self.store.set_draft(&chat, &text, re.as_ref()) {
-                    tracing::warn!("what is in the message box isn't kept: {e}");
-                }
+                self.unkept.insert(chat, (text, re));
+                self.keep_drafts();
             }
             Cmd::Older(chat) => {
                 if let Some(id) = self.chat_room(&chat) {
@@ -311,6 +337,11 @@ impl Node {
             Cmd::Bots(b) => self.bot_command(b)?,
 
             Cmd::Woke => {
+                self.here_since = self.now;
+                if let Some(room) = self.looking {
+                    let read = self.read_to(&room);
+                    self.places.get_mut(&room).into_iter().for_each(|p| p.read = read);
+                }
                 let net = self.net.clone();
                 tokio::spawn(async move { net.wake().await });
             }
@@ -322,6 +353,7 @@ impl Node {
                 self.calls.over = None;
                 self.store.set("helps", &h)?;
                 self.beat_soon();
+                self.set_routes();
             }
             Cmd::Door(t) => self.on_knock(*t),
             Cmd::Stop => self.end = Some(End::Stop),
@@ -330,7 +362,7 @@ impl Node {
     }
 
     pub fn is_hushed(&self, who: &Hash) -> bool {
-        self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false)
+        self.chosen("hush", who)
     }
 
     fn set_icon(&mut self, room: &Hash, p: Pick) -> Res {
@@ -352,6 +384,7 @@ impl Node {
         let id = *room;
         self.act(room, Act::Leave)?;
         self.give_up_on(room);
+        self.stop_looking(room);
         if delete {
             // The others have to hear of it before the room is gone from here.
             let jobs = self.jobs.clone();
@@ -362,7 +395,9 @@ impl Node {
                     if n.places.get(&id).is_none_or(|p| p.room.is_member(&n.me)) {
                         return;
                     }
-                    let at = n.now;
+                    // By the clock of someone whose is ahead, that can be later than now, and nobody lets this person in again
+                    // with a request from before.
+                    let at = n.left_at(&id).max(n.now);
                     let _ = n.keep(&format!("left/{}", id.hex()), Some(&at));
                     let _ = n.drop_place(&id);
                 });
@@ -383,6 +418,7 @@ impl Node {
     /// Where this person has a say over messages, everything the removed ones may still pass on is off by now.
     pub fn after_removal(&mut self, room: &Hash, who: &[Hash]) -> Res {
         self.calls.drop_people(room, who);
+        self.hush_removed(room, who)?;
         self.dirty.doors = true;
         if let Some(p) = self.places.get_mut(room) {
             p.flood.retain(|w, _| !who.contains(w));
@@ -409,7 +445,7 @@ impl Node {
         let live = live.filter(|(_, i)| !(i.card.once && i.used > 0));
         Some(RoomView {
             id: *id,
-            settings: l.settings.clone(),
+            settings: Settings { name: room_name(l), ..l.settings.clone() },
             since: match l.members.get(&self.me.id) {
                 Some(m) => m.joined.ms,
                 None => l.gone.get(&self.me.id).map_or(0, |g| g.at),
@@ -431,10 +467,10 @@ impl Node {
                     by: i.by,
                     until: i.card.until,
                     history: i.card.history,
-                    used: i.used,
+                    used: i.joined,
                 })
                 .collect(),
-            code: p.room.code(),
+            code: if self.brief { None } else { p.room.code() },
             ready: p.room.is_in(),
         })
     }
@@ -472,6 +508,23 @@ impl Node {
         Ok(Signed::new(&s.key(), Use::Gone, DeviceGone::of(&card, self.now)))
     }
 
+    /// Deletes what those of them who are gone already said in a room. Returns whether that was all of them, so that nobody is
+    /// left to be removed.
+    fn clear_left(&mut self, room: &Hash, who: &[Hash], since: i64) -> Res<bool> {
+        self.wake(room)?;
+        let cx = cx!(self);
+        let Some(p) = self.places.get(room) else { return Ok(false) };
+        let mut all = vec![];
+        for w in who {
+            all.extend(p.room.left_by(cx, w, since)?);
+        }
+        let nobody = !who.iter().any(|w| p.room.list().members.contains_key(w));
+        for of in all.chunks(1000) {
+            self.say(room, &What::Delete { of: of.to_vec() })?;
+        }
+        Ok(nobody && !all.is_empty())
+    }
+
     /// Takes one of this person's devices out of every place.
     pub fn take_out(&mut self, d: &Hash, card: Signed<DeviceGone>) -> Res {
         // This person's own list comes first, because it decides about all others. After a recovery the lost device was
@@ -488,7 +541,7 @@ impl Node {
         done
     }
 
-    fn new_address(&mut self) -> Res {
+    pub fn new_address(&mut self) -> Res {
         let s = self.secrets()?;
         let secret: [u8; 32] = warble_crypto::random();
         let mut card = self.me.card.what.clone();
@@ -569,6 +622,7 @@ impl Node {
         let mut bots: HashSet<Hash> = self.places.values().flat_map(|p| p.room.list().with_bots(&self.me.id)).collect();
         bots.extend(self.bot_cards().iter().map(|c| c.person));
         let former = self.formers_with(true, |k| k.person != self.me.id && !bots.contains(&k.person));
+        let byes = self.noted_byes();
         // Either all of it happens or nothing does. With half of it, this person would be out of their own rooms.
         let done = self.store.together(|| {
             for (id, p) in &mut self.places {
@@ -592,6 +646,9 @@ impl Node {
             }
             self.store.set("me again", &mine)?;
             self.store.set(FORMER, &former)?;
+            // What the old identity asked for or said goodbye to isn't for the new one to go on with.
+            self.store.unset(crate::doors::DOUBTED)?;
+            byes.iter().try_for_each(|k| self.store.unset(k))?;
             Ok::<_, Fail>(self.store.set("begin again", &true)?)
         });
         if let Err(e) = done {
@@ -625,6 +682,7 @@ impl Node {
         let mut account = Account::new(self.me.person.clone(), &s.key(), self.account.copy.clone(), self.now);
         (account.own, account.bot) = (self.account.own, self.account.bot);
         let gone = Signed::new(&s.key(), Use::Gone, DeviceGone::of(&old, -self.now));
+        let me = account.me()?;
         // First of all the new key is kept. From here on the old one may go, also from this person's own list.
         self.store.together(|| {
             account.save(&self.store)?;
@@ -633,12 +691,46 @@ impl Node {
         })?;
         self.moved_on = true;
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let _ = self.act(&id, Act::Device(Box::new(account.card.clone())));
+            let new = Act::Device(Box::new(account.card.clone()));
+            let full = self.act(&id, new.clone()).is_err();
             // Others may have more from the old key than this device does, and all of that still counts.
-            let _ = self.act(&id, Act::DeviceGone { card: gone.clone(), last: None });
+            let went = self.act(&id, Act::DeviceGone { card: gone.clone(), last: None }).is_ok();
+            // Where the old key took the last place, the new one comes in by itself once that is free.
+            if let (true, Some(p)) = (full && went, self.places.get_mut(&id)) {
+                let _ = p.room.act(Cx { me: &me, ..cx!(self) }, new);
+            }
         }
         self.again_soon();
         Ok(())
+    }
+
+    /// Keeps a place free for a new key in rooms where this person has almost as many devices as they can. A computer that is
+    /// set back to the same state again and again leaves a device behind each time, and the old state can't know of those. So
+    /// this is up to the new one, as long as it is there. Devices left behind aren't on this person's own list, as nobody is
+    /// left who could tell it of them. The oldest goes, and if it turns up after all, it takes a new key as well.
+    pub fn keep_a_place(&mut self) {
+        let (me, who) = (self.me.device, self.me.id);
+        let many = |l: &List| l.members.get(&who).is_some_and(|m| m.devices.len() + 1 >= DEVICES);
+        let full: Vec<Hash> = self.places.iter().filter(|(_, p)| many(p.room.list())).map(|(id, _)| *id).collect();
+        if full.is_empty() || self.moved_on {
+            return;
+        }
+        let (Ok(s), Some(mine)) = (self.secrets(), self.places.get(&self.account.own)) else { return };
+        // Another device of this person may know of one that isn't on the list here yet.
+        let own: HashSet<Hash> =
+            mine.room.list().members.get(&who).map(|m| m.devices.keys().copied().collect()).unwrap_or_default();
+        if !own.contains(&me) || mine.room.hears_more() || own.iter().any(|d| *d != me && self.net.link(d).is_none()) {
+            return;
+        }
+        for id in full {
+            let all = &self.places[&id].room.list().members[&who].devices;
+            let left = all.iter().filter(|(d, _)| !own.contains(*d) && self.net.link(d).is_none());
+            let Some(c) = left.min_by_key(|(d, c)| (c.made, **d)).map(|(_, c)| c.clone()) else { continue };
+            let card = Signed::new(&s.key(), Use::Gone, DeviceGone::of(&c, -self.now));
+            if let Err(e) = self.act(&id, Act::DeviceGone { card, last: None }) {
+                debug!("a device that was left behind stays: {e}");
+            }
+        }
     }
 
     /// What stays when this person is signed out.
@@ -653,10 +745,14 @@ impl Node {
         }
         let files = self.store.files()?;
         self.store.clear(self.stays())?;
+        crate::away::clear(&self.dir);
         self.end = Some(End::Out);
-        // Without the keys nobody can read the files any more, but they needn't lie around either.
-        for f in files {
-            self.forget_file(&f.file.id)?;
+        // Without the keys nobody can read the files any more, but they needn't lie around either. If the folder was
+        // replaced meanwhile, what is there now belongs to someone else.
+        if self.is_in_place() {
+            for f in files {
+                self.forget_file(&f.file.id)?;
+            }
         }
         if let Err(e) = self.store.shrink() {
             tracing::warn!("the database stays as large as it was: {e}");
@@ -697,6 +793,9 @@ impl Node {
         }
         if all || !some.is_empty() {
             self.note_again(true);
+        }
+        if let Err(e) = self.old_byes() {
+            tracing::warn!("who was in rooms that were left stays noted: {e}");
         }
         if let Err(e) = self.forget_ways_back() {
             tracing::warn!("old addresses stay for now: {e}");

@@ -9,14 +9,18 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _, Size as _, VLBytes};
 use openmls::prelude::{
     BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
-    Extensions, GroupContext, GroupId, KeyPackage, KeyPackageIn, LeafNodeIndex, LeafNodeLifetimePolicy,
-    LeafNodeParameters, Lifetime, Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn,
-    MlsMessageIn, PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType,
-    ProtocolMessage, ProtocolVersion, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
+    Extensions, GroupContext, GroupId, KeyPackage, LeafNodeIndex, LeafNodeLifetimePolicy, LeafNodeParameters, Lifetime,
+    Member, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn,
+    PURE_CIPHERTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, Proposal, ProposalOrRefType, ProtocolMessage,
+    ProtocolVersion, RatchetTreeIn, RequiredCapabilitiesExtension, Sender, SenderRatchetConfiguration, StagedCommit,
     StagedWelcome, UnknownExtension, WireFormatPolicy,
 };
 use openmls_basic_credential::SignatureKeyPair;
@@ -48,12 +52,32 @@ fn failed(e: impl fmt::Debug) -> Error {
 struct Provider {
     crypto: CryptoProvider,
     storage: Storage,
+    /// How often the random generator started anew.
+    #[cfg(test)]
+    seeds: u32,
 }
 
 impl Provider {
     fn new(values: State) -> Self {
         let crypto = CryptoProvider::new().expect("the system's random generator works");
-        Self { crypto, storage: Storage::new(values) }
+        Self {
+            crypto,
+            storage: Storage::new(values),
+            #[cfg(test)]
+            seeds: 0,
+        }
+    }
+
+    /// Starts the random generator anew from the system's. It lives in this program's memory, so when a virtual machine goes
+    /// on twice from one saved state, both would draw the same numbers from it and seal different messages under the same key
+    /// and nonce. The system's own generator hears of such a start.
+    fn reseed(&mut self) -> Result<()> {
+        self.crypto = CryptoProvider::new().map_err(failed)?;
+        #[cfg(test)]
+        {
+            self.seeds += 1;
+        }
+        Ok(())
     }
 }
 
@@ -155,10 +179,18 @@ fn capabilities() -> Capabilities {
     )
 }
 
-/// Three months, and an hour before now for clocks that run fast.
+/// Three months, and an hour before now. A computer whose clock lost the time may think that it is 1970, where there is no
+/// hour before. MLS wants one in every package, but [`ANY_TIME`] says why nobody checks it.
 fn lifetime() -> Lifetime {
-    Lifetime::new(60 * 60 * 24 * 84)
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Lifetime::init(now.saturating_sub(60 * 60), now.saturating_add(60 * 60 * 24 * 84))
 }
+
+/// Nobody's clock decides who gets the keys. Someone whose clock is a few hours ahead of the one who lets them in could never
+/// read anything otherwise. A room has a check of its own: it only takes a package that the device signed a few minutes ago, by
+/// what is known of that device's clock. A call doesn't look at the age. An old package there gives nobody a key, because the
+/// private half of it is gone.
+const ANY_TIME: LeafNodeLifetimePolicy = LeafNodeLifetimePolicy::Skip;
 
 /// Every device in a room has to understand the fingerprint.
 fn required() -> RequiredCapabilitiesExtension {
@@ -185,10 +217,14 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn new(me: &MemberKey) -> Result<Self> {
+        Self::lasting(me, lifetime())
+    }
+
+    fn lasting(me: &MemberKey, lifetime: Lifetime) -> Result<Self> {
         let p = Provider::new(State::new());
         let bundle = KeyPackage::builder()
             .leaf_node_capabilities(capabilities())
-            .key_package_lifetime(lifetime())
+            .key_package_lifetime(lifetime)
             .build(SUITE, &p, &me.pair.signer(&p.crypto), me.credential())
             .map_err(failed)?;
         let package = openmls::prelude::MlsMessageOut::from(bundle.key_package().clone());
@@ -224,7 +260,7 @@ fn read_package(package: &[u8]) -> Result<KeyPackage> {
     let m = MlsMessageIn::tls_deserialize_exact(package).map_err(|_| Error::Damaged)?;
     let MlsMessageBodyIn::KeyPackage(p) = m.extract() else { return Err(Error::Damaged) };
     let crypto = CryptoProvider::new().map_err(failed)?;
-    let p = KeyPackageIn::validate(p, &crypto, ProtocolVersion::Mls10).map_err(failed)?;
+    let p = p.validate_with_lifetime_policy(&crypto, ProtocolVersion::Mls10, ANY_TIME).map_err(failed)?;
     if p.ciphersuite() != SUITE {
         return Err(Error::Refused("another cipher suite"));
     }
@@ -266,25 +302,41 @@ pub struct Staged {
 
 /// What is about to be on disk.
 enum Next {
-    All(State),
+    All(Prints),
     /// Nothing but the message secrets has changed.
-    Secrets(Vec<u8>),
+    Secrets,
 }
+
+/// Enough to tell whether a value is still the same. The values of a big room take megabytes, so they aren't kept twice.
+/// For the message secrets there is `None` once they change, because with each message they are others again.
+type Prints = HashMap<Vec<u8>, Option<(usize, u64)>>;
 
 pub struct Group {
     provider: Provider,
     group: MlsGroup,
     /// What is on disk.
-    saved: State,
+    saved: Prints,
+    /// Makes the prints. Nobody else knows its key, so nobody can come up with two values that have the same one.
+    print: RandomState,
     /// What [`Group::changes`] handed out, until it is on disk as well.
     next: Option<Next>,
     epoch: Hash,
+    /// Everyone in the group, each with its place, once someone has asked. It stays the same for a whole epoch.
+    members: OnceLock<Vec<(u32, Hash)>>,
     let_in: Option<Hash>,
+}
+
+fn prints(by: &RandomState, state: &State) -> Prints {
+    state.iter().map(|(k, v)| (k.clone(), Some((v.len(), by.hash_one(v.as_slice()))))).collect()
 }
 
 impl Group {
     /// Starts a group with only this device in it.
     pub fn create(me: &MemberKey, id: &[u8], fingerprint: Option<&Hash>) -> Result<Self> {
+        // OpenMLS ends the program there.
+        if SystemTime::now() < UNIX_EPOCH {
+            return Err(Error::Refused("the clock of this computer is before 1970"));
+        }
         let provider = Provider::new(State::new());
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
@@ -311,6 +363,19 @@ impl Group {
         devices: &dyn Devices,
         check: impl FnOnce(&[Hash], Option<Hash>) -> Result<()>,
     ) -> Result<Self> {
+        Self::join_with(id, ticket, welcome, None, devices, check)
+    }
+
+    /// The same with a welcome that came without the group's public keys, and with those from [`Group::tree`]. The welcome
+    /// has a hash of them all, so it doesn't matter who they are from.
+    pub fn join_with(
+        id: &[u8],
+        ticket: Ticket,
+        welcome: &[u8],
+        tree: Option<&[Arc<[u8]>]>,
+        devices: &dyn Devices,
+        check: impl FnOnce(&[Hash], Option<Hash>) -> Result<()>,
+    ) -> Result<Self> {
         let provider = Provider::new(ticket.state);
         let config = MlsGroupJoinConfig::builder()
             .wire_format_policy(wire())
@@ -320,11 +385,15 @@ impl Group {
             .build();
         let m = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|_| Error::Damaged)?;
         let MlsMessageBodyIn::Welcome(w) = m.extract() else { return Err(Error::Damaged) };
-        let staged = StagedWelcome::build_from_welcome(&provider, &config, w)
+        let mut b = StagedWelcome::build_from_welcome(&provider, &config, w)
             .map_err(failed)?
-            .leaf_node_lifetime_policy(LeafNodeLifetimePolicy::Skip)
-            .build()
-            .map_err(failed)?;
+            .leaf_node_lifetime_policy(ANY_TIME);
+        if let Some(t) = tree {
+            let all = t.iter().flat_map(|n| if n.is_empty() { &[0][..] } else { n }).copied().collect::<Vec<u8>>();
+            let all = VLBytes::new(all).tls_serialize_detached().map_err(failed)?;
+            b = b.with_ratchet_tree(RatchetTreeIn::tls_deserialize_exact(all).map_err(|_| Error::Damaged)?);
+        }
+        let staged = b.build().map_err(failed)?;
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
         }
@@ -344,15 +413,25 @@ impl Group {
 
     /// Opens a group from what was saved.
     pub fn load(id: &[u8], state: State) -> Result<Self> {
-        let provider = Provider::new(state.clone());
+        let provider = Provider::new(state);
         let group = MlsGroup::load(&provider.storage, &GroupId::from_slice(id)).map_err(failed)?;
         let mut g = Self::wrap(provider, group.ok_or(Error::Damaged)?)?;
-        g.saved = state;
+        g.saved = g.provider.storage.with(|s| prints(&g.print, s));
         Ok(g)
     }
 
     fn wrap(provider: Provider, group: MlsGroup) -> Result<Self> {
-        let mut g = Self { provider, group, saved: State::new(), next: None, epoch: Hash::ZERO, let_in: None };
+        let (saved, print) = (Prints::new(), RandomState::new());
+        let mut g = Self {
+            provider,
+            group,
+            saved,
+            print,
+            next: None,
+            epoch: Hash::ZERO,
+            members: OnceLock::new(),
+            let_in: None,
+        };
         g.epoch = g.name()?;
         Ok(g)
     }
@@ -393,17 +472,17 @@ impl Group {
         self.sure()?;
         if self.provider.storage.only_secrets() {
             let Some(now) = self.provider.storage.secrets() else { return Ok(vec![]) };
-            let same = self.saved.get(SECRETS) == Some(&now);
-            let out = if same { vec![] } else { vec![(SECRETS.to_vec(), Some(now.clone()))] };
-            self.next = Some(Next::Secrets(now));
-            return Ok(out);
+            self.next = Some(Next::Secrets);
+            let new = self.provider.storage.new_secrets();
+            return Ok(if new { vec![(SECRETS.to_vec(), Some(now))] } else { vec![] });
         }
-        let now = self.state();
-        let mut out: Vec<_> = now
-            .iter()
-            .filter(|(k, v)| self.saved.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), Some(v.clone())))
-            .collect();
+        self.provider.storage.new_secrets();
+        let (now, mut out) = self.provider.storage.with(|s| {
+            let now = prints(&self.print, s);
+            let new = s.iter().filter(|(k, _)| self.saved.get(*k).copied().flatten() != now[*k]);
+            let out: Vec<_> = new.map(|(k, v)| (k.clone(), Some(v.clone()))).collect();
+            (now, out)
+        });
         out.extend(self.saved.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
         self.next = Some(Next::All(now));
         Ok(out)
@@ -412,9 +491,12 @@ impl Group {
     /// Everything from [`Group::changes`] is on disk.
     pub fn saved(&mut self) {
         match self.next.take() {
-            Some(Next::All(s)) => self.saved = s,
-            Some(Next::Secrets(s)) => {
-                self.saved.insert(SECRETS.to_vec(), s);
+            Some(Next::All(s)) => {
+                self.saved = s;
+                self.provider.storage.tidy();
+            }
+            Some(Next::Secrets) => {
+                self.saved.insert(SECRETS.to_vec(), None);
             }
             None => {}
         }
@@ -426,14 +508,21 @@ impl Group {
     }
 
     /// Says what is on disk already, so that [`Group::changes`] gives the difference to it.
-    pub fn assume_saved(&mut self, state: State) {
+    pub fn assume_saved(&mut self, state: &State) {
         self.provider.storage.touch();
-        self.saved = state;
+        self.saved = prints(&self.print, state);
     }
 
     /// Everyone in the group, each with its place.
-    pub fn members(&self) -> Vec<(u32, Hash)> {
-        self.group.members().filter_map(|m| Some((m.index.u32(), device(&m)?))).collect()
+    pub fn members(&self) -> &[(u32, Hash)] {
+        self.members.get_or_init(|| self.group.members().filter_map(|m| Some((m.index.u32(), device(&m)?))).collect())
+    }
+
+    /// Whether someone was let in with exactly this package and hasn't changed their keys since.
+    pub fn answered(&self, package: &[u8]) -> bool {
+        let Ok(p) = read_package(package) else { return false };
+        let Ok(key) = p.leaf_node().encryption_key().tls_serialize_detached() else { return false };
+        self.group.members().any(|m| key.ends_with(&m.encryption_key))
     }
 
     /// This device's own place.
@@ -465,21 +554,36 @@ impl Group {
         self.change_with(me, add, remove, fingerprint, true)
     }
 
-    /// Lets devices in and leaves this device's own keys as they are.
-    pub fn let_more_in(&mut self, me: &MemberKey, add: &[Vec<u8>]) -> Result<Made> {
-        self.change_with(me, add, &[], self.fingerprint().as_ref(), false)
-    }
-
-    fn change_with(
+    /// The same, and says whether the welcome comes with the public keys of everyone in the group. They are nearly all of
+    /// it. Without them, whoever it is for needs them from [`Group::tree`].
+    pub fn change_with(
         &mut self,
         me: &MemberKey,
         add: &[Vec<u8>],
         remove: &[Hash],
         fingerprint: Option<&Hash>,
+        whole: bool,
+    ) -> Result<Made> {
+        self.make(me, add, remove, fingerprint, whole, true)
+    }
+
+    /// Lets devices in and leaves this device's own keys as they are.
+    pub fn let_more_in(&mut self, me: &MemberKey, add: &[Vec<u8>]) -> Result<Made> {
+        self.make(me, add, &[], self.fingerprint().as_ref(), true, false)
+    }
+
+    fn make(
+        &mut self,
+        me: &MemberKey,
+        add: &[Vec<u8>],
+        remove: &[Hash],
+        fingerprint: Option<&Hash>,
+        whole: bool,
         renew: bool,
     ) -> Result<Made> {
         self.sure()?;
         self.drop_change()?;
+        self.provider.reseed()?;
         let adds = add.iter().map(|p| read_package(p)).collect::<Result<Vec<_>>>()?;
         let removes: Vec<_> = remove.iter().filter_map(|d| self.place(d)).collect();
         let context = (fingerprint.copied() != self.fingerprint()).then(|| context(fingerprint));
@@ -492,6 +596,7 @@ impl Group {
             .commit_builder()
             .consume_proposal_store(false)
             .force_self_update(renew)
+            .leaf_node_lifetime_policy(ANY_TIME)
             .leaf_node_parameters(own.build())
             .propose_adds(adds)
             .propose_removals(removes);
@@ -501,6 +606,8 @@ impl Group {
         let bundle = b
             .load_psks(&p.storage)
             .map_err(failed)?
+            .use_ratchet_tree_extension(whole)
+            .create_group_info(true)
             .build(&p.crypto, &p.crypto, &me.pair.signer(&p.crypto), |_| true)
             .map_err(failed)?
             .stage_commit(p)
@@ -512,8 +619,23 @@ impl Group {
         })
     }
 
+    /// The public keys of the group, one piece for each place in its tree. Empty places are empty.
+    pub fn tree(&self) -> Result<Vec<Vec<u8>>> {
+        let tree = RatchetTreeIn::from(self.group.export_ratchet_tree());
+        let all = VLBytes::tls_deserialize_exact(tree.tls_serialize_detached().map_err(failed)?).map_err(failed)?;
+        let (mut rest, mut nodes, mut out) = (all.as_slice(), tree.nodes(), vec![]);
+        while let Some(full) = rest.first() {
+            let len = 1 + if *full == 0 { 0 } else { nodes.next().ok_or(Error::Damaged)?.tls_serialized_len() };
+            let (one, more) = rest.split_at_checked(len).ok_or(Error::Damaged)?;
+            out.push(if *full == 0 { vec![] } else { one.to_vec() });
+            rest = more;
+        }
+        Ok(out)
+    }
+
     /// Makes the change from [`Group::change`] count.
     pub fn keep(&mut self) -> Result<()> {
+        self.members.take();
         self.group.merge_pending_commit(&self.provider).map_err(failed)?;
         self.epoch = self.name()?;
         Ok(())
@@ -528,8 +650,7 @@ impl Group {
     pub fn read_commit(&mut self, commit: &[u8], devices: &dyn Devices) -> Result<Staged> {
         self.sure()?;
         let m = self.protocol(commit)?;
-        let skip = LeafNodeLifetimePolicy::Skip;
-        let m = self.group.process_message_with_lifetime_policy(&self.provider, m, skip).map_err(failed)?;
+        let m = self.group.process_message_with_lifetime_policy(&self.provider, m, ANY_TIME).map_err(failed)?;
         let Sender::Member(by) = *m.sender() else {
             return Err(Error::Refused("a change from outside the group"));
         };
@@ -579,6 +700,7 @@ impl Group {
     }
 
     pub fn apply(&mut self, staged: Staged) -> Result<()> {
+        self.members.take();
         self.drop_change()?;
         self.group.merge_staged_commit(&self.provider, *staged.commit).map_err(failed)?;
         if self.is_member() {
@@ -590,6 +712,7 @@ impl Group {
     /// Encrypts a message for everyone in the group. `about` goes along readable but can't be changed.
     pub fn seal(&mut self, me: &MemberKey, about: &[u8], text: &[u8]) -> Result<Vec<u8>> {
         self.sure()?;
+        self.provider.reseed()?;
         let p = &self.provider;
         self.group.set_aad(about.to_vec());
         let m = self.group.create_message(p, &me.pair.signer(&p.crypto), text).map_err(failed)?;
@@ -670,6 +793,8 @@ fn read_context(e: &Extensions<GroupContext>) -> Result<Option<Hash>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use openmls::prelude::{MlsMessageOut, PreSharedKeyId, PreSharedKeyProposal, Psk, ReInitProposal};
     use openmls::schedule::psk::ExternalPsk;
 
@@ -713,6 +838,21 @@ mod tests {
         (g.unwrap(), made.commit)
     }
 
+    /// See [`Provider::reseed`].
+    #[test]
+    fn each_seal_and_each_change_starts_the_random_generator_anew() {
+        let ([a], _) = pcs();
+        let mut g = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        for i in 0..3 {
+            let was = g.provider.seeds;
+            g.seal(&a.key, b"", b"hello").unwrap();
+            assert_eq!(g.provider.seeds, was + 1);
+            g.change(&a.key, &[], &[], Some(&list(i + 2))).unwrap();
+            assert_eq!(g.provider.seeds, was + 2);
+            g.keep().unwrap();
+        }
+    }
+
     #[test]
     fn a_room_of_three() {
         let ([a, b, c], devices) = pcs();
@@ -748,6 +888,31 @@ mod tests {
         assert!(gb.open(&m).is_err());
     }
 
+    /// Someone copied B's keys. They can follow as long as only the others change theirs, and no longer once B does.
+    #[test]
+    fn stolen_keys_are_worth_nothing_after_new_ones() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        let mut stolen = Group::load(b"room", gb.state()).unwrap();
+        let made = ga.change(&a.key, &[], &[], Some(&list(2))).unwrap();
+        ga.keep().unwrap();
+        for g in [&mut gb, &mut stolen] {
+            let staged = g.read_commit(&made.commit, &devices).unwrap();
+            g.apply(staged).unwrap();
+        }
+        let m = ga.seal(&a.key, b"", b"one").unwrap();
+        assert_eq!(stolen.open(&m).unwrap().text, b"one");
+        let made = gb.change(&b.key, &[], &[], Some(&list(2))).unwrap();
+        gb.keep().unwrap();
+        let staged = ga.read_commit(&made.commit, &devices).unwrap();
+        ga.apply(staged).unwrap();
+        assert!(stolen.read_commit(&made.commit, &devices).is_err());
+        let m = ga.seal(&a.key, b"", b"two").unwrap();
+        assert_eq!(gb.open(&m).unwrap().text, b"two");
+        assert!(stolen.open(&m).is_err());
+    }
+
     /// In a call, those who come in are most of what changes, and nobody is to wait for them.
     #[test]
     fn letting_in_is_small_and_taking_out_still_works() {
@@ -777,6 +942,26 @@ mod tests {
         let m = groups[3].seal(&all[3].key, b"", b"secret").unwrap();
         for (i, g) in groups.iter_mut().enumerate().filter(|(n, _)| *n != 3) {
             assert_eq!(g.open(&m).is_ok(), i != 7, "{i}");
+        }
+    }
+
+    #[test]
+    fn the_clock_does_not_keep_anyone_out() {
+        let ([a, b, c, d], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let now = lifetime().not_before() + 60 * 60;
+        let year = 60 * 60 * 24 * 365;
+        // Three hours ahead, two years ahead and two years behind.
+        for (n, (who, from)) in
+            [(&b, now + 60 * 60 * 3), (&c, now + 2 * year), (&d, now - 2 * year)].into_iter().enumerate()
+        {
+            let print = list(n as u8 + 2);
+            let t = Ticket::lasting(&who.key, Lifetime::init(from, from + 60 * 60 * 24 * 84)).unwrap();
+            assert_eq!(package_device(t.package(), &devices).unwrap(), who.id);
+            let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&print)).unwrap();
+            ga.keep().unwrap();
+            let g = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(())).unwrap();
+            assert_eq!(g.epoch(), ga.epoch());
         }
     }
 
@@ -826,7 +1011,8 @@ mod tests {
             let changes = g.changes().unwrap();
             assert!(matches!(&changes[..], [(k, Some(_))] if k == SECRETS));
             g.saved();
-            assert_eq!(g.saved, g.state());
+            let there: HashSet<Vec<u8>> = g.state().into_keys().collect();
+            assert_eq!(g.saved.keys().cloned().collect::<HashSet<_>>(), there);
         }
     }
 
@@ -1029,5 +1215,39 @@ mod tests {
         let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&list(2))).unwrap();
         let r = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(()));
         assert_eq!(r.err(), Some(Error::Refused("another group")));
+    }
+
+    /// A welcome can come without the public keys of the group, and they can come from anyone who is in it.
+    #[test]
+    fn the_tree_can_come_on_its_own() {
+        let ([a, b, c, d], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        let (_, commit) = add(&mut ga, &a, &c, list(3), &devices);
+        let staged = gb.read_commit(&commit, &devices).unwrap();
+        gb.apply(staged).unwrap();
+        let old: Arc<[u8]> = ga.tree().unwrap()[0].clone().into();
+        let t = Ticket::new(&d.key).unwrap();
+        let made = ga.change_with(&a.key, &[t.package().to_vec()], &[c.id], Some(&list(4)), false).unwrap();
+        ga.keep().unwrap();
+        let staged = gb.read_commit(&made.commit, &devices).unwrap();
+        gb.apply(staged).unwrap();
+        let (tree, welcome) = (gb.tree().unwrap(), made.welcome.unwrap());
+        assert_eq!(tree, ga.tree().unwrap());
+        assert!(welcome.len() < 12_000, "{}", welcome.len());
+        let tree: Vec<Arc<[u8]>> = tree.into_iter().map(Arc::from).collect();
+        let join = |tree| Group::join_with(b"room", t.clone(), &welcome, tree, &devices, |_, _| Ok(()));
+        assert!(join(None).is_err());
+        // Anything that isn't right is noticed, also if it is a key that was there before.
+        let mut wrong = tree.clone();
+        wrong[0] = old;
+        assert!(join(Some(&wrong)).is_err());
+        let mut less = tree.clone();
+        less.pop();
+        assert!(join(Some(&less)).is_err());
+        let mut gd = join(Some(&tree)).unwrap();
+        assert_eq!(gd.epoch(), ga.epoch());
+        let m = gd.seal(&d.key, b"", b"hello").unwrap();
+        assert_eq!(gb.open(&m).unwrap().text, b"hello");
     }
 }

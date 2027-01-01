@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::picture::Slot;
-use crate::share::{Line, News, Quality, Share};
+use crate::share::{Curtain, Line, News, Quality, Share};
 use crate::{Res, Shot, sys};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -63,6 +63,8 @@ pub struct What<'a> {
     pub sound: bool,
     /// Whether the mouse pointer is in the picture.
     pub cursor: bool,
+    /// Keeps what nobody else may see out of it, from the first picture on.
+    pub curtain: &'a Curtain,
 }
 
 /// Whether this computer lets Warble see the screen. Asks for it where the system wants to be asked.
@@ -74,7 +76,7 @@ impl Share {
     /// Shares something from the list. It waits while the system lets the person pick.
     pub fn start(w: What, line: Arc<dyn Line>, sound: Arc<dyn warble_voice::Line>, news: Sender<News>) -> Res<Self> {
         let slot = Arc::new(Slot::default());
-        let mut share = Self::new(slot.clone(), w.kind == Kind::Game, w.quality, line, news)?;
+        let mut share = Self::new(slot.clone(), w.kind == Kind::Game, w.quality, w.curtain.clone(), line, news)?;
         share.set(w.quality, w.sound);
         let hear = share.hear(sound);
         share.keep(sys::start(&w, slot, hear)?);

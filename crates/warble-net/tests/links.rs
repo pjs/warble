@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Incoming, Lead, MemberRelay, Net, Options, Peer, Talk, Way};
+use warble_net::{Event, Here, Incoming, Lead, Link, MemberRelay, Net, Options, Peer, Talk, Way};
 
 struct Dev {
     net: Net,
@@ -23,7 +23,8 @@ async fn dev() -> Dev {
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
     let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
-    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
+    let peer =
+        Peer { device, key: key.public().clone(), address, dial: true, close: true, public: true, seen: 0, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
@@ -89,6 +90,38 @@ async fn two_devices_talk() {
     // One goes offline, and the other notices.
     b.net.stop().await;
     a.next("end", |e| matches!(e, Event::Down(_, true)).then_some(())).await;
+}
+
+/// Packets wait in one queue, whoever sent them. One who sends without end doesn't keep the others from being heard.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_leaves_room_for_others() {
+    let (mut me, mut bad, mut good) = (dev().await, dev().await, dev().await);
+    me.net.set_peers(vec![bad.peer.clone(), good.peer.clone()]);
+    for d in [&mut bad, &mut good] {
+        d.net.set_peers(vec![me.peer.clone()]);
+        d.net.hint(&me.peer.device, me.here());
+        me.next("link", up).await;
+    }
+    let links = [bad.next("link", up).await, good.next("link", up).await];
+    // Nobody takes them out for a while. That has to be as long everywhere, and a short break lasts five times as long on
+    // Windows.
+    let send = async |link: &Link, what: &'static [u8], all: u128, over: u128| {
+        let (began, mut sent) = (std::time::Instant::now(), 0);
+        while sent < all {
+            while sent < all && sent <= began.elapsed().as_millis() * all / over {
+                link.packet(Bytes::from_static(what));
+                sent += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    };
+    send(&links[0], b"junk", 10_000, 600).await;
+    send(&links[1], b"voice", 100, 300).await;
+    let (mut junk, mut voice) = (0, 0);
+    while let Ok(Some((_, b))) = timeout(Duration::from_millis(300), me.inc.packets.recv()).await {
+        *if b == "voice" { &mut voice } else { &mut junk } += 1;
+    }
+    assert!(junk > 2000 && voice >= 95, "{junk} and {voice}");
 }
 
 /// What a router made of this device's address, only the others can tell.

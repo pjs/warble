@@ -6,7 +6,7 @@
 use warble_core::is_blank;
 use warble_ui::Cx;
 
-use crate::app::{App, Place, act, dm};
+use crate::app::{App, Place, Waiting, act, dm};
 use crate::cmd::{Cmd, Picked, RoomSet};
 use crate::dialog::{Dlg, Door, since};
 use crate::links::{self, Kind};
@@ -103,6 +103,8 @@ impl App {
             let id = id.clone();
             self.shut();
             self.send(Cmd::HoldInvite(None));
+            // Both sides may have a new address by now. Then the invite is the only way to find each other.
+            self.send(Cmd::LookIn(door.link));
             return self.go(&id);
         }
         // After signing in with nothing but the recovery code, nobody knows yet what you are called.
@@ -121,9 +123,32 @@ impl App {
     }
 
     /// Shows who has to let you into the room you wait for.
-    pub fn ask_waiting(&mut self, c: &mut Cx) {
-        let Some(w) = self.waiting.clone() else { return };
-        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin });
+    pub fn ask_waiting(&mut self, c: &mut Cx, room: &Id) {
+        let Some(w) = self.waits_for(room).cloned() else { return };
+        self.ask(c, Dlg::Waiting { id: w.id, room: w.room, names: w.names, admin: w.admin });
+    }
+
+    /// A room that you have used an invite to and are not in yet.
+    pub fn waits_for(&self, room: &str) -> Option<&Waiting> {
+        self.waiting.iter().find(|w| *w.id == *room)
+    }
+
+    pub fn waits_for_mut(&mut self, room: &str) -> Option<&mut Waiting> {
+        self.waiting.iter_mut().find(|w| *w.id == *room)
+    }
+
+    /// Whether the dialog in front is about the invite to this room.
+    pub fn shows_invite_to(&self, room: &str) -> bool {
+        match &self.dlg {
+            Some(Dlg::JoinAs { step: 1, door, .. }) => *door.id == *room,
+            Some(Dlg::Waiting { id, .. }) => **id == *room,
+            _ => false,
+        }
+    }
+
+    pub fn stop_waiting(&mut self, room: &Id) {
+        self.waiting.retain(|w| w.id != *room);
+        self.send(Cmd::StopJoining(room.clone()));
     }
 
     // ---- invites ----
@@ -145,11 +170,21 @@ impl App {
     }
 
     pub fn turn_off_invite(&mut self, room: &Id, invite: &Id) {
-        if let Some(l) = self.invites.get_mut(room) {
-            l.retain(|i| i.id != *invite);
-        }
-        self.invite_links.retain(|(r, _), _| r != room);
+        let all = self.invites.entry(room.clone()).or_default();
+        let own = all.iter().any(|i| i.id == *invite && &*i.by == ME);
+        all.retain(|i| i.id != *invite);
+        let left: Vec<bool> = all.iter().filter(|i| &*i.by == ME).map(|i| i.history).collect();
         self.send(Cmd::TurnOff { room: room.clone(), invite: invite.clone() });
+        if own {
+            // Nobody knows here which of them the link belongs to. If one is left, the dialog gets a link that works.
+            self.invite_links.retain(|(r, _), _| r != room);
+            if let Some(Dlg::Invite { room: r, history, .. }) = &self.dlg
+                && r == room
+                && left.contains(history)
+            {
+                self.send(Cmd::Invite { room: room.clone(), history: *history });
+            }
+        }
         self.toast(t!("Invite turned off"));
     }
 
@@ -167,7 +202,7 @@ impl App {
     pub fn keep_out(&mut self, room: &Id, who: &Id) {
         self.take_knock(room, who);
         self.send(Cmd::LetIn { room: room.clone(), who: who.clone(), yes: false });
-        self.toast(t!("{name} wasn’t let in", name = self.name(who)));
+        self.toast(t!("{name} wasn’t let in", name = self.name_in(who, room)));
     }
 
     fn take_knock(&mut self, room: &Id, who: &Id) -> Id {
@@ -349,12 +384,12 @@ impl App {
         if let Some(Notice::Joined { open, .. }) = self.chat_mut(room).msg_mut(msg).and_then(|m| m.notice.as_mut()) {
             *open = true;
         }
-        self.toast(t!("{name} can now read earlier messages", name = self.name(who)));
+        self.toast(t!("{name} can now read earlier messages", name = self.name_in(who, room)));
     }
 
     pub fn hand_over(&mut self) {
         let Some(Dlg::Hand { room, who: Some(who), words: Some(words), .. }) = self.dlg.clone() else { return };
-        if !self.send(Cmd::HandOver { room, who, words: words.join(" ") }) {
+        if !self.send(Cmd::HandOver { room, who, words: words.join(" ").into() }) {
             self.offered(true);
         }
     }
@@ -369,7 +404,7 @@ impl App {
                 r.offered = Some(who.clone());
             }
             self.shut();
-            self.toast(t!("{name} has to accept first", name = self.name(&who)));
+            self.toast(t!("{name} has to accept first", name = self.name_in(&who, &room)));
         }
     }
 
@@ -398,7 +433,7 @@ impl App {
             self.notice(room, Notice::Owner { who: ME.into() });
         }
         if !yes {
-            self.toast(t!("{name} is still the owner", name = self.name(&was)));
+            self.toast(t!("{name} is still the owner", name = self.name_in(&was, room)));
         }
     }
 
@@ -476,7 +511,7 @@ impl App {
         let Some(r) = self.room(&room) else { return };
         // Its own name may also change by nothing but large and small letters.
         let others = r.sides().filter(|s| Some(*s) != side.as_ref());
-        if name.is_empty() || others.into_iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+        if name.is_empty() || others.into_iter().any(|s| s.to_lowercase() == name.to_lowercase()) {
             return;
         }
         self.shut();
@@ -511,10 +546,24 @@ impl App {
     }
 
     pub fn delete_emoji(&mut self, room: &Id, name: &str) {
-        if let Some(r) = self.room_mut(room) {
-            r.emoji.retain(|e| e.name != name);
-        }
+        let Some(r) = self.room_mut(room) else { return };
+        let Some(i) = r.emoji.iter().position(|e| e.name == name) else { return };
+        let gone = r.emoji.remove(i);
         self.send(Cmd::DeleteEmoji { room: room.clone(), name: name.to_owned() });
+        let room = room.clone();
+        let t = self.toast(t!("{name} deleted", name = format!(":{name}:")));
+        t.icon = Some("trash-2");
+        t.button = Some((t!("Undo"), act(move |a, _| a.restore_emoji(&room, i, &gone))));
+    }
+
+    /// Brings back a picture that was deleted just now, unless another one has its name by now.
+    fn restore_emoji(&mut self, room: &Id, at: usize, e: &Emoji) {
+        let Some(r) = self.room_mut(room) else { return };
+        if r.emoji.iter().any(|x| x.name == e.name) {
+            return;
+        }
+        r.emoji.insert(at.min(r.emoji.len()), e.clone());
+        self.send(Cmd::RestoreEmoji { room: room.clone(), name: e.name.clone() });
     }
 
     // ---- calls ----
@@ -572,7 +621,7 @@ impl App {
         } else {
             v.side.to_string()
         };
-        let t = self.toast(t!("{name} moved you to {place}", name = self.name(by), place = to));
+        let t = self.toast(t!("{name} moved you to {place}", name = self.name_in(by, &v.room), place = to));
         t.icon = Some("move-right");
         t.until = None;
         t.button = Some((t!("Go back"), act(move |a, _| a.join(&v.room, &"".into()))));

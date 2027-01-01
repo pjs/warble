@@ -54,7 +54,7 @@ pub fn fill(text: &str, own: &[String]) -> String {
         }
         for (r, piece) in crate::format::pieces(part, &[]) {
             let part = &part[r];
-            if i % 2 == 1 || matches!(piece, Piece::Code | Piece::Link) {
+            if i % 2 == 1 || matches!(piece, Piece::Code | Piece::LongCode | Piece::Link) {
                 out.push_str(part);
                 continue;
             }

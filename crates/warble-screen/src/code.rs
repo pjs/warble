@@ -62,6 +62,10 @@ pub trait Encode: Send {
 pub trait Decode: Send {
     /// Takes a frame in. Nothing comes out while it waits for more.
     fn decode(&mut self, b: &[u8], to: &mut Picture) -> Res<bool>;
+    /// Whether a frame was so wrong that the decoder stopped for good. Whoever sent it is to send another format.
+    fn is_stopped(&self) -> bool {
+        false
+    }
 }
 
 /// How much of the data that H.264 needs is enough for the same picture.
@@ -91,7 +95,10 @@ pub fn encoder(plan: Plan, plays: Plays, safe: bool) -> Res<Box<dyn Encode>> {
         if has_card() && !safe && !is_broken(codec) {
             let plan = Plan { kbps: rate(codec, plan.kbps), ..plan };
             match card(plan, codec).and_then(|e| prove(e, plan)) {
-                Ok(e) => return Ok(e),
+                Ok(e) => {
+                    INSTEAD.store(false, Relaxed);
+                    return Ok(e);
+                }
                 Err(e) => {
                     let name = if codec == AV1 { "AV1" } else { "H.264" };
                     tracing::info!("the graphics card can't make {name}: {e}");
@@ -100,6 +107,7 @@ pub fn encoder(plan: Plan, plays: Plays, safe: bool) -> Res<Box<dyn Encode>> {
             }
         }
     }
+    INSTEAD.store(has_card(), Relaxed);
     Ok(Box::new(Encoder::new(plan)?))
 }
 
@@ -123,6 +131,14 @@ pub fn is_broken(codec: u8) -> bool {
 
 pub fn broke(codec: u8) {
     BROKEN.fetch_or(1 << codec, Relaxed);
+}
+
+/// The last encoder is one on the processor, although the graphics card was allowed.
+static INSTEAD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the graphics card may be used but has turned out not to work, so that the processor does it.
+pub fn card_fails() -> bool {
+    has_card() && INSTEAD.load(Relaxed)
 }
 
 /// Drivers differ a lot, so an encoder has to show that every Warble can read what it makes.
@@ -347,11 +363,26 @@ pub const MOST: (c_int, c_int) = (4096, 2304);
 
 impl Decode for Decoder {
     fn decode(&mut self, b: &[u8], to: &mut Picture) -> Res<bool> {
+        let len = c_int::try_from(b.len()).map_err(|_| "a frame is too big")?;
+        self.take(to, |it, planes, about| Ok(call!(it, DecodeFrameNoDelay, b.as_ptr(), len, planes, about)))
+    }
+}
+
+impl Decoder {
+    /// Gives the next picture that is still inside, once there are no more frames. Pictures that others were made from
+    /// can come out late.
+    pub fn flush(&mut self, to: &mut Picture) -> Res<bool> {
+        self.take(to, |it, planes, about| Ok(call!(it, FlushFrame, planes, about)))
+    }
+
+    fn take(
+        &mut self,
+        to: &mut Picture,
+        work: impl FnOnce(*mut h264::ISVCDecoder, *mut *mut u8, *mut h264::SBufferInfo) -> Res<h264::DECODING_STATE>,
+    ) -> Res<bool> {
         let mut planes = [ptr::null_mut::<u8>(); 3];
         let mut about = h264::SBufferInfo::default();
-        let len = c_int::try_from(b.len()).map_err(|_| "a frame is too big")?;
-        let r = call!(self.it, DecodeFrameNoDelay, b.as_ptr(), len, planes.as_mut_ptr(), &mut about);
-        ok("decode", r)?;
+        ok("decode", work(self.it, planes.as_mut_ptr(), &mut about)?)?;
         if about.iBufferStatus != 1 || planes.iter().any(|p| p.is_null()) {
             return Ok(false);
         }
@@ -477,5 +508,77 @@ mod tests {
             b[i] ^= 0x55;
             let _ = d.decode(&b, &mut q);
         }
+    }
+}
+
+#[cfg(test)]
+mod sizes {
+    use super::*;
+
+    /// Writes numbers the way H.264 does.
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn put(mut self, n: u32, len: u32) -> Self {
+            self.0.extend((0..len).rev().map(|i| n >> i & 1 == 1));
+            self
+        }
+        fn ue(self, n: u32) -> Self {
+            let len = 32 - (n + 1).leading_zeros();
+            self.put(0, len - 1).put(n + 1, len)
+        }
+        fn nal(mut self, kind: u8) -> Vec<u8> {
+            self = self.put(1, 1);
+            let mut out = vec![0, 0, 0, 1, kind];
+            for b in self.0.chunks(8) {
+                let b = b.iter().enumerate().fold(0, |n, (i, b)| n | u8::from(*b) << (7 - i));
+                if b < 4 && out.ends_with(&[0, 0]) && out.len() > 5 {
+                    out.push(3);
+                }
+                out.push(b);
+            }
+            out
+        }
+    }
+
+    /// A whole picture without a change in it that says it is this many blocks of 16 wide and high, with `refs` to keep.
+    fn claims(w: u32, h: u32, refs: u32) -> Vec<u8> {
+        let sps = Bits::default().put(66, 8).put(0, 8).put(52, 8).ue(0).ue(0).ue(2).ue(refs).put(0, 1);
+        let sps = sps.ue(w - 1).ue(h - 1).put(1, 1).put(1, 1).put(0, 1).put(0, 1).nal(0x67);
+        let pps = Bits::default().ue(0).ue(0).put(0, 1).put(0, 1).ue(0).ue(0).ue(0).put(0, 1).put(0, 2);
+        let pps = pps.ue(0).ue(0).ue(0).put(0, 3).nal(0x68);
+        // The first block is grey, and the rest is missing.
+        let slice = Bits::default().ue(0).ue(7).ue(0).put(0, 4).ue(0).put(0, 2).ue(0).ue(3).ue(0).ue(0).put(1, 1);
+        [sps, pps, slice.nal(0x65)].concat()
+    }
+
+    /// Nobody gets a picture of any size they like, nor the memory for one.
+    #[test]
+    fn sizes_that_nobody_sends() {
+        let size = |w, h, refs| {
+            let (mut d, mut q) = (Decoder::new().unwrap(), Picture::default());
+            d.decode(&claims(w, h, refs), &mut q).map(|yes| yes.then_some((q.width, q.height)))
+        };
+        // The smallest there is.
+        assert_eq!(size(1, 1, 1), Ok(Some((16, 16))));
+        // The rest of it is missing.
+        assert_eq!(size(20, 12, 1), Ok(None));
+        // The largest that is taken has as much in it as `MOST`, and with one more it is refused before it costs anything.
+        assert_eq!(size(256, 144, 1), Ok(None));
+        for (w, h) in [(257, 144), (1000, 1000), (65_536, 65_536), (1 << 20, 1)] {
+            assert!(size(w, h, 1).is_err(), "{w} by {h}");
+        }
+    }
+
+    #[test]
+    fn only_pictures_of_a_usual_size_are_copied() {
+        let b = [9u8; 64];
+        let take = |w, h| unsafe { copy((w, h), [b.as_ptr(); 3], [i32::MAX as isize; 3]) };
+        for (w, h) in [(0, 0), (1, 1), (1, 2), (-2, 2), (4098, 2), (16_000, 16_000), (4096, 4096), (i32::MAX, 2)] {
+            assert!(take(w, h).is_err(), "{w} by {h}");
+        }
+        let p = unsafe { copy((3, 2), [b.as_ptr(); 3], [4, 2, 2]) }.unwrap();
+        assert_eq!((p.width, p.height, p.planes[0].len()), (2, 2, 4));
     }
 }

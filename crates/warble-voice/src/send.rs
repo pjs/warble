@@ -24,8 +24,9 @@ pub trait Line: Send + Sync {
     /// Which levels someone needs right now.
     fn wanted(&self, kind: Kind) -> [bool; 3];
     fn send(&self, kind: Kind, level: Level, seq: u32, packet: &[u8]);
-    /// How loud someone is to be here, where 1 changes nothing.
-    fn gain(&self, from: &From, kind: Kind) -> f32;
+    /// How loud someone is to be here, where 1 changes nothing. The sound card asks, so it must not wait for anything:
+    /// without an answer, it stays as it was.
+    fn gain(&self, from: &From, kind: Kind) -> Option<f32>;
 }
 
 struct One {

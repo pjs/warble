@@ -24,6 +24,9 @@ pub struct Badge {
     pub key: Public,
 }
 
+/// Where the account is in the database.
+pub const NAME: &str = "account";
+
 /// What this device knows of itself. It needs no lock.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -169,11 +172,11 @@ impl Account {
     }
 
     pub fn load(store: &Store) -> Res<Option<Self>> {
-        Ok(store.get("account")?)
+        Ok(store.get(NAME)?)
     }
 
     pub fn save(&self, store: &Store) -> Res {
-        Ok(store.set("account", self)?)
+        Ok(store.set(NAME, self)?)
     }
 }
 

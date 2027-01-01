@@ -14,3 +14,4 @@ mod pieces;
 pub mod plain;
 pub mod room;
 pub mod store;
+pub mod tree;

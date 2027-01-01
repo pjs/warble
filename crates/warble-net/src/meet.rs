@@ -17,7 +17,7 @@
 //! someone is in.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,41 +25,104 @@ use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
 use iroh::endpoint::{Connection, IncomingAddr};
 use iroh::{Endpoint, EndpointAddr, PublicKey, TransportAddr};
-use n0_mainline::{Dht, MutableItem};
+use n0_mainline::MutableItem;
+use netdev::ipnet::Ipv4Net;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
-use warble_crypto::{derive, pack, random, seal, unpack_open};
+use warble_crypto::{derive, pack, random, seal, unpack_open, unpack_start};
 
+use crate::dht::{Dht, Turn};
 use crate::names::{Names, Pair, put};
 use crate::{DOOR, Lead};
 
 /// How often a door looks for notes while someone may come at any moment, and for how long it goes on like that.
 const OFTEN: Duration = Duration::from_secs(4);
 const BUSY: Duration = Duration::from_secs(15 * 60);
-/// How often it looks at other times. Each look costs about 13 kB, so this is about 19 MB a day.
-const SELDOM: Duration = Duration::from_secs(60);
+/// For this long someone may be waiting for a link that was just made.
+const NEW: Duration = Duration::from_secs(2 * 60);
+/// How often it looks after that. Many read a message hours later and click then, and whoever knocks for the first time
+/// stays for 18 seconds. A look asks the same few nodes each time, which is about 2 kB.
+const LATER: Duration = Duration::from_secs(12);
 /// How long after a note the next one is left. Someone else may have replaced it in the meantime.
 const AGAIN: Duration = Duration::from_secs(3);
+/// The same after the first few. The door isn't looking often then.
+const AGAIN_LATER: Duration = Duration::from_secs(9);
+const FEW: usize = 5;
 /// How long a door calls someone. They leave another note if they are still there after that.
 const CALL: Duration = Duration::from_secs(12);
 /// How many are called at once.
 const AT_ONCE: usize = 8;
 /// How many addresses are in a note at most, so that nobody can make a door call half the internet.
 const MOST: usize = 4;
+/// So many addresses on the own network come after those.
+const MOST_NEAR: usize = 2;
 /// All notes are this long, whatever is in them.
 const LENGTH: usize = 160;
 const ABOUT: &[u8] = b"warble note at a door";
-/// How long the nodes of the DHT have to say where they see this device.
+/// How many nodes of the DHT are asked where they see this device, and how long they have to say it.
+const ASKED: usize = 8;
 const ASK: Duration = Duration::from_millis(1000);
 
-/// Whether an address may be in a note. Those on the same network find each other in another way, and nobody listens on
-/// the ports of well-known services, which a door must not be made to call.
-fn is_good(a: &SocketAddr) -> bool {
+/// Whether an address may be in the first part of a note, where only those are that count everywhere. Nobody listens on the
+/// ports of well-known services, which a door must not be made to call.
+pub(crate) fn is_good(a: &SocketAddr) -> bool {
     let ip = a.ip().to_canonical();
     a.port() >= 1024 && !ip.is_unspecified() && !ip.is_multicast() && (crate::only_dht() || !crate::is_private(ip))
+}
+
+/// Whether an address may be in a note as one on the own network. Only those behind the same router get to see it, and most
+/// routers don't lead them back to each other at the address that both are seen at. The firewall of Windows lets nobody
+/// in who wasn't called, so the door has to be the one that calls.
+fn is_near(a: &SocketAddrV4) -> bool {
+    a.port() >= 1024 && a.ip().is_private()
+}
+
+/// The own networks, with what must not be called there: this device and the router.
+fn networks() -> Vec<(Ipv4Net, Vec<Ipv4Addr>)> {
+    let cards = netdev::get_interfaces();
+    let mut never: Vec<Ipv4Addr> = cards.iter().flat_map(|i| i.gateway.iter().flat_map(|g| g.ipv4.clone())).collect();
+    never.extend(cards.iter().flat_map(|i| i.ipv4.iter().map(Ipv4Net::addr)));
+    cards.iter().flat_map(|i| &i.ipv4).map(|n| (*n, never.clone())).collect()
+}
+
+/// Whether two devices that others see at these addresses are at the same place. With IPv6 each has an address of its own, but
+/// they begin with the same.
+fn is_same_place(a: &IpAddr, b: &IpAddr) -> bool {
+    match (a.to_canonical(), b.to_canonical()) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
+        (a, b) => a == b,
+    }
+}
+
+/// How likely it is that others on the same network find this device at an address, the most likely first. Computers often
+/// have more networks than that, for programs that run in one of their own, and those lead nowhere.
+fn by_card(ip: Ipv4Addr, cards: &[netdev::Interface]) -> u8 {
+    match cards.iter().find(|c| c.ipv4.iter().any(|n| n.addr() == ip)) {
+        Some(c) if c.default => 0,
+        Some(c) if c.gateway.is_some() => 1,
+        _ => 2,
+    }
+}
+
+/// Whether a door may call an address on its own network that is in a note. In a large network, being in the same one says
+/// little.
+fn may_call(a: &SocketAddrV4, networks: &[(Ipv4Net, Vec<Ipv4Addr>)]) -> bool {
+    is_near(a)
+        && networks.iter().any(|(n, never)| {
+            let ip = a.ip();
+            n.prefix_len() >= 16 && n.contains(ip) && *ip != n.network() && *ip != n.broadcast() && !never.contains(ip)
+        })
+}
+
+/// What a note says.
+#[derive(Debug, Eq, PartialEq)]
+struct Note {
+    visitor: [u8; 32],
+    at: Vec<SocketAddr>,
+    near: Vec<SocketAddrV4>,
 }
 
 /// Where the notes for a door are on a day.
@@ -83,8 +146,17 @@ impl Place {
     }
 
     /// A note from someone with this secret half of a key, which they use only for this door.
-    fn write(&self, visitor: &[u8; 32], door: &[u8; 32], seq: i64, at: &[SocketAddr]) -> Option<MutableItem> {
-        let at = pack(&at.iter().take(MOST).collect::<Vec<_>>());
+    fn write(
+        &self,
+        visitor: &[u8; 32],
+        door: &[u8; 32],
+        seq: i64,
+        at: &[SocketAddr],
+        near: &[SocketAddrV4],
+    ) -> Option<MutableItem> {
+        let mut at = pack(&at.iter().take(MOST).collect::<Vec<_>>());
+        // Older doors read only what comes before this.
+        at.extend(pack(&near.iter().take(MOST_NEAR).collect::<Vec<_>>()));
         let mut plain = crate::address_of(visitor).to_vec();
         plain.push(u8::try_from(at.len()).ok()?);
         plain.extend(at);
@@ -97,16 +169,19 @@ impl Place {
     }
 
     /// Who left a note, and where they are. Only the door's own secret half opens it.
-    fn read(&self, door: &[u8; 32], note: &[u8]) -> Option<([u8; 32], Vec<SocketAddr>)> {
+    fn read(&self, door: &[u8; 32], note: &[u8]) -> Option<Note> {
         let whole = seal::open(&self.cover, ABOUT, note).ok()?;
         let (once, inner) = whole.split_first_chunk::<32>()?;
         let plain = seal::open(&Pair::new(door, once)?.with(&self.word).note(), ABOUT, inner).ok()?;
         let (visitor, rest) = plain.split_first_chunk::<32>()?;
         let (n, rest) = rest.split_first()?;
-        let mut at: Vec<SocketAddr> = unpack_open(rest.get(..usize::from(*n))?).ok()?;
+        let (mut at, more): (Vec<SocketAddr>, _) = unpack_start(rest.get(..usize::from(*n))?).ok()?;
         at.retain(is_good);
         at.truncate(MOST);
-        Some((*visitor, at)).filter(|(_, at)| !at.is_empty())
+        let mut near: Vec<SocketAddrV4> = unpack_open(more).unwrap_or_default();
+        near.retain(is_near);
+        near.truncate(MOST_NEAR);
+        Some(Note { visitor: *visitor, at, near }).filter(|n| !n.at.is_empty())
     }
 }
 
@@ -120,30 +195,39 @@ pub(crate) fn port(ep: &Endpoint) -> u16 {
 /// Where others see this device, if the DHT has told it. Most routers keep the port, and whether this one does shows at
 /// the port that the DHT itself uses. For the others, `asked` is what came out for this very port.
 pub(crate) async fn outer(dht: &Dht, port: u16, asked: Option<SocketAddrV4>) -> Option<SocketAddr> {
-    let i = dht.info().await.ok()?;
-    let seen = i.public_address()?;
-    let at = if seen.port() == i.local_addr().port() {
-        SocketAddrV4::new(*seen.ip(), port)
-    } else {
-        asked.filter(|a| a.ip() == seen.ip())?
-    };
+    let (own, seen) = dht.seen().await?;
+    let at =
+        if seen.port() == own { SocketAddrV4::new(*seen.ip(), port) } else { asked.filter(|a| a.ip() == seen.ip())? };
     Some(SocketAddr::V4(at)).filter(is_good)
+}
+
+/// Whether the router keeps the port, as most do. This waits a moment for the answer if the DHT was only just found.
+pub(crate) async fn keeps_port(dht: &Dht) -> bool {
+    for _ in 0..20 {
+        if let Some((own, seen)) = dht.seen().await {
+            return own == seen.port();
+        }
+        tokio::time::sleep(ASK / 20).await;
+    }
+    false
 }
 
 /// Finds a free port and asks a few nodes of the DHT where they see it. An endpoint that takes the port right after this
 /// is seen there, too, unless the router uses another one for everyone it talks to.
 pub(crate) async fn ask(dht: &Dht) -> Option<(u16, SocketAddrV4)> {
-    let nodes: Vec<SocketAddr> = dht.to_bootstrap().await.ok()?.iter().filter_map(|a| a.parse().ok()).collect();
+    let nodes: Vec<SocketAddr> = dht.nodes().into_iter().map(SocketAddr::V4).collect();
     #[cfg(feature = "pretend")]
     let nodes = crate::pretend::only_ours(nodes);
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
     let port = s.local_addr().ok()?.port();
     let id: [u8; 20] = random();
     let turn: [u8; 4] = random();
+    let most = nodes.len().min(ASKED);
     let ping = [b"d1:ad2:id20:", &id[..], b"e1:q4:ping2:roi1e1:t4:", &turn, b"1:y1:qe"].concat();
     let from = u32::from_be_bytes(random()) as usize;
     let mut asked = HashSet::new();
-    for n in nodes.iter().cycle().skip(from % nodes.len().max(1)).take(nodes.len().min(12)) {
+    for n in nodes.iter().cycle().skip(from % nodes.len().max(1)).take(most) {
+        dht.may_send().await;
         if s.send_to(&ping, n).await.is_ok() {
             asked.insert(*n);
         }
@@ -182,15 +266,17 @@ fn seen_at(answer: &[u8], turn: &[u8; 4]) -> Option<SocketAddrV4> {
 
 // ---- those who come ----
 
-/// Leaves notes at a door that say where this endpoint is, for as long as this runs.
+/// Leaves notes at a door that say where this endpoint is, for as long as this runs. `there` is where the door is, as far as
+/// that is known.
 pub(crate) async fn leave_notes(
     names: &Names,
     visitor: &[u8; 32],
     lead: &Lead,
     ep: &Endpoint,
     asked: Option<SocketAddrV4>,
+    there: &[SocketAddr],
 ) {
-    let mut seq = 0;
+    let (mut seq, mut left) = (0, 0);
     loop {
         let mut wait = Duration::from_millis(500);
         if let Some(dht) = names.dht()
@@ -198,16 +284,38 @@ pub(crate) async fn leave_notes(
         {
             let mut at: Vec<SocketAddr> = outer(&dht, port(ep), asked).await.into_iter().collect();
             at.extend(asked.map(SocketAddr::V4));
-            at.extend(ep.addr().ip_addrs());
+            if at.is_empty() {
+                // Nothing says yet which port it is. Many routers keep the number, and the address alone already tells the
+                // door whether this is someone on its own network.
+                let ip = dht.seen().await.map(|(_, a)| *a.ip());
+                at.extend(ip.map(|ip| SocketAddr::from((ip, port(ep)))));
+            }
+            // Nobody at another place has to know the addresses on this network.
+            let mine = ep.addr();
+            let seen_at = || at.iter().copied().chain(mine.ip_addrs().copied()).filter(is_good);
+            let same = seen_at().any(|a| there.iter().any(|t| is_same_place(&t.ip(), &a.ip())));
+            let mut near: Vec<SocketAddrV4> = mine
+                .ip_addrs()
+                .filter_map(|a| if let SocketAddr::V4(a) = a { Some(*a).filter(|a| same && is_near(a)) } else { None })
+                .collect();
+            if near.len() > MOST_NEAR {
+                let cards = netdev::get_interfaces();
+                near.sort_by_cached_key(|a| by_card(*a.ip(), &cards));
+            }
+            at.extend(mine.ip_addrs());
             let mut seen = HashSet::new();
             at.retain(|a| is_good(a) && seen.insert(*a));
             if !at.is_empty() {
                 let place = Place::new(lead, day);
                 seq = (names.now().as_micros() as i64).max(seq + 1);
-                let done = put(&dht, &place.name(), seq, |seq| place.write(visitor, &lead.door, seq, &at)).await;
+                let done =
+                    put(&dht, Turn::Now, &place.name(), seq, |seq| place.write(visitor, &lead.door, seq, &at, &near))
+                        .await;
                 debug!("a note at a door: {}", done.is_some());
                 // Two who come at once must not go on taking turns at the same pace.
-                wait = AGAIN + Duration::from_millis(u64::from(random::<1>()[0]) * 6);
+                left += 1;
+                wait = if left < FEW { AGAIN } else { AGAIN_LATER };
+                wait += Duration::from_millis(u64::from(random::<1>()[0]) * 6);
             }
         }
         tokio::time::sleep(wait).await;
@@ -237,22 +345,31 @@ pub(crate) async fn called_by(ep: &Endpoint, door: PublicKey) -> Connection {
 
 // ---- the door ----
 
-/// Until when someone may come at any moment.
+/// Since when someone may come at any moment.
 #[derive(Clone, Default)]
 pub(crate) struct Soon(Arc<(Mutex<Option<Instant>>, Notify)>);
 
 impl Soon {
-    pub fn expect(&self) {
-        self.go_on();
+    /// Someone got the link this long ago.
+    pub fn expect(&self, ago: Duration) {
+        let mut since = self.0.0.lock().expect("nobody panics here");
+        // A computer that was just started has no moment that long ago. It is too long then.
+        *since = (*since).max(Instant::now().checked_sub(ago));
+        drop(since);
         self.0.1.notify_one();
     }
 
-    fn go_on(&self) {
-        *self.0.0.lock().expect("nobody panics here") = Some(Instant::now() + BUSY);
+    /// Whether the link was made just now, so that someone may be waiting for it.
+    pub fn is_new(&self) -> bool {
+        self.0.0.lock().expect("nobody panics here").is_some_and(|t| t.elapsed() < NEW)
     }
 
-    fn is_now(&self) -> bool {
-        self.0.0.lock().expect("nobody panics here").is_some_and(|t| t > Instant::now())
+    /// How often to look for notes.
+    fn pace(&self) -> Duration {
+        match self.0.0.lock().expect("nobody panics here").map(|t| t.elapsed()) {
+            Some(t) if t < BUSY => OFTEN,
+            _ => LATER,
+        }
     }
 }
 
@@ -291,11 +408,12 @@ impl Lookout {
                     }
                     told = at;
                 }
+                let turn = if soon.pace() == OFTEN { Turn::LookNow } else { Turn::Look };
                 for day in names.today() {
                     let place = Place::new(&Lead { door, word }, day);
-                    let Ok(mut all) = dht.get_mutable(&place.name(), None, None).await else { continue };
+                    let Some(mut all) = dht.get(&place.name(), turn).await else { continue };
                     while let Some(i) = all.next().await {
-                        let Some((who, at)) = place.read(&secret, i.value()) else { continue };
+                        let Some(Note { visitor: who, at, near }) = place.read(&secret, i.value()) else { continue };
                         let is_new = seen.get(&who).is_none_or(|s| *s < i.seq());
                         if !is_new || busy.contains(&who) || busy.len() >= AT_ONCE {
                             continue;
@@ -309,29 +427,43 @@ impl Lookout {
                         if crate::pretend::is_apart() {
                             continue;
                         }
-                        debug!("someone at a door is called");
+                        let here = [told.map(|a| a.ip()), asked.map(|a| (*a.ip()).into())];
+                        let mut near = near;
+                        if !near.is_empty() {
+                            let mine: Vec<_> = ep.addr().ip_addrs().filter(|a| is_good(a)).map(|a| a.ip()).collect();
+                            let mut here = here.into_iter().flatten().chain(mine);
+                            let same = here.any(|h| at.iter().any(|a| is_same_place(&h, &a.ip())));
+                            let networks = if same { networks() } else { vec![] };
+                            near.retain(|a| may_call(a, &networks));
+                        }
+                        debug!("someone at a door is called, at {} addresses on the own network", near.len());
                         busy.insert(who);
-                        let (ep, to, soon) = (ep.clone(), to.clone(), soon.clone());
+                        let (ep, to) = (ep.clone(), to.clone());
                         calls.spawn(async move {
-                            let at = EndpointAddr::from_parts(id, at.into_iter().map(TransportAddr::Ip));
+                            let over = tokio::time::sleep(CALL);
+                            let guesses = !near.is_empty();
+                            let at = at.into_iter().chain(near.into_iter().map(SocketAddr::V4));
+                            let at = EndpointAddr::from_parts(id, at.map(TransportAddr::Ip));
                             // Even if nothing comes of this, their router lets them in now.
-                            if let Ok(Ok(c)) = timeout(CALL, ep.connect(at, DOOR)).await {
-                                // A note alone can come from anyone with the link, and must not keep the door busy.
-                                soon.go_on();
+                            let r = timeout(CALL, ep.connect(at, DOOR)).await;
+                            match &r {
+                                Ok(Ok(_)) => debug!("whoever left a note answers"),
+                                Ok(Err(e)) => debug!("whoever left a note can't be reached: {e}"),
+                                Err(_) => debug!("whoever left a note didn't answer in time"),
+                            }
+                            if let Ok(Ok(c)) = r {
                                 tokio::spawn(crate::door::greet(async { Ok(c) }, door, to));
+                            } else if guesses {
+                                // When the next call comes must not say whether anyone was there.
+                                over.await;
                             }
                             who
                         });
                     }
                 }
             }
-            let wait = if names.dht().is_none() {
-                Duration::from_millis(500)
-            } else if soon.is_now() {
-                OFTEN
-            } else {
-                SELDOM
-            };
+            debug!("looked for notes at a door for {:?}", begun.elapsed());
+            let wait = if names.dht().is_none() { Duration::from_millis(500) } else { soon.pace() };
             let wait = tokio::time::sleep(wait.saturating_sub(begun.elapsed()));
             tokio::pin!(wait);
             loop {
@@ -359,9 +491,10 @@ mod tests {
         let lead = Lead { door: key, word: random() };
         let place = Place::new(&lead, 20_000);
         let at: Vec<SocketAddr> = ["198.51.100.7:4000", "[2001:db8::7]:4001"].map(|a| a.parse().unwrap()).into();
-        let note = place.write(&visitor, &key, 5, &at).unwrap();
+        let near: Vec<SocketAddrV4> = vec!["192.168.1.20:4000".parse().unwrap()];
+        let note = place.write(&visitor, &key, 5, &at, &near).unwrap();
         assert_eq!(*note.key(), place.name());
-        assert_eq!(place.read(&door, note.value()), Some((who, at.clone())));
+        assert_eq!(place.read(&door, note.value()), Some(Note { visitor: who, at: at.clone(), near: near.clone() }));
         // Someone else with the link finds it, and learns nothing but that it is there.
         assert_eq!(place.read(&other, note.value()), None);
         let whole = seal::open(&place.cover, ABOUT, note.value()).unwrap();
@@ -379,11 +512,12 @@ mod tests {
         assert!(!note.value().windows(32).any(|w| w == who || w == key));
         // The length says nothing, and more than a few addresses don't get in.
         let much: Vec<SocketAddr> = (0..100).map(|n| ([198, 51, 100, n], 4000).into()).collect();
-        let long = place.write(&visitor, &key, 5, &much).unwrap();
+        let long = place.write(&visitor, &key, 5, &much, &[]).unwrap();
         assert_eq!(long.value().len(), note.value().len());
-        assert_eq!(place.read(&door, long.value()).unwrap().1, much[..MOST]);
+        assert_eq!(place.read(&door, long.value()).unwrap().at, much[..MOST]);
         let six = vec![SocketAddr::from(([0xffff; 8], 65535)); MOST];
-        assert_eq!(place.write(&visitor, &key, 5, &six).unwrap().value().len(), note.value().len());
+        let near = [SocketAddrV4::new([255; 4].into(), 65535); 3];
+        assert_eq!(place.write(&visitor, &key, 5, &six, &near).unwrap().value().len(), note.value().len());
     }
 
     #[test]
@@ -394,11 +528,66 @@ mod tests {
         let bad = ["192.168.1.1:4000", "127.0.0.1:4000", "198.51.100.7:53", "224.0.0.1:4000", "[::ffff:10.0.0.1]:4000"];
         for a in bad.map(|a| a.parse::<SocketAddr>().unwrap()) {
             assert!(!is_good(&a), "{a}");
-            assert_eq!(place.read(&door, place.write(&visitor, &key, 1, &[a]).unwrap().value()), None);
+            assert_eq!(place.read(&door, place.write(&visitor, &key, 1, &[a], &[]).unwrap().value()), None);
         }
         for junk in [&[][..], &[0; 12], &[7; 400]] {
             assert_eq!(place.read(&door, junk), None);
         }
+    }
+
+    #[test]
+    fn a_door_looks_more_often_while_a_link_is_new() {
+        let s = Soon::default();
+        assert_eq!(s.pace(), LATER);
+        s.expect(Duration::from_secs(60 * 60));
+        assert_eq!(s.pace(), LATER);
+        s.expect(Duration::ZERO);
+        assert_eq!(s.pace(), OFTEN);
+        s.expect(Duration::from_secs(60 * 60));
+        assert_eq!(s.pace(), OFTEN, "an older link takes nothing away from a newer one");
+    }
+
+    #[test]
+    fn devices_at_the_same_place_know_it() {
+        let same = |a: &str, b: &str| is_same_place(&a.parse().unwrap(), &b.parse().unwrap());
+        assert!(same("203.0.113.7", "203.0.113.7") && same("::ffff:203.0.113.7", "203.0.113.7"));
+        assert!(!same("203.0.113.7", "203.0.113.8"));
+        assert!(same("2001:db8:1:1::5", "2001:db8:1:1:aaaa::9") && !same("2001:db8:1:1::5", "2001:db8:1:2::5"));
+        assert!(!same("2001:db8::1", "203.0.113.7"));
+    }
+
+    #[test]
+    fn a_door_calls_only_others_on_its_own_network() {
+        let net = |n: &str| (n.parse::<Ipv4Net>().unwrap(), vec![[192, 168, 1, 1].into(), [192, 168, 1, 7].into()]);
+        let may = |a: &str, nets: &[_]| may_call(&a.parse().unwrap(), nets);
+        let home = [net("192.168.1.7/24")];
+        assert!(may("192.168.1.20:4000", &home));
+        // Neither this device nor the router, nobody in another network, no well-known service, and nobody outside.
+        for a in ["192.168.1.7:4000", "192.168.1.1:4000", "192.168.1.255:4000", "192.168.1.0:4000", "192.168.2.20:4000"]
+        {
+            assert!(!may(a, &home), "{a}");
+        }
+        for a in ["192.168.1.20:443", "127.0.0.1:4000", "198.51.100.7:4000", "169.254.1.1:4000"] {
+            assert!(!may(a, &[net("192.168.1.7/24"), net("127.0.0.1/16"), net("198.51.100.9/24")]), "{a}");
+        }
+        assert!(!may("10.200.3.4:4000", &[net("10.1.2.3/8")]), "that network is too large");
+        assert!(!may("192.168.1.20:4000", &[]));
+    }
+
+    #[test]
+    fn the_card_that_others_are_on_comes_first() {
+        let card = |ip: &str, gateway: bool, default: bool| {
+            let mut c = netdev::Interface::dummy();
+            (c.ipv4, c.default) = (vec![ip.parse().unwrap()], default);
+            c.gateway = gateway.then(netdev::NetworkDevice::new);
+            c
+        };
+        let cards =
+            [card("10.0.75.1/24", false, false), card("10.8.0.2/24", true, true), card("192.168.1.7/24", true, false)];
+        let mut all: Vec<Ipv4Addr> =
+            [[172, 17, 0, 1], [10, 0, 75, 1], [192, 168, 1, 7], [10, 8, 0, 2]].map(Into::into).into();
+        all.sort_by_key(|a| by_card(*a, &cards));
+        assert_eq!(all[..2], [Ipv4Addr::new(10, 8, 0, 2), Ipv4Addr::new(192, 168, 1, 7)]);
     }
 
     #[test]
@@ -415,8 +604,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_dht_says_where_a_port_is() {
         let net = n0_mainline::Testnet::new(10).await.unwrap();
-        let dht = Dht::builder().port(0).bootstrap(&net.bootstrap).build().unwrap();
-        dht.bootstrapped().await.unwrap();
+        let dht = Dht::free(net.bootstrap.clone());
+        while dht.nodes().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let (port, at) = ask(&dht).await.expect("an answer");
         assert_eq!((port, *at.ip()), (at.port(), Ipv4Addr::LOCALHOST));
         // It is free again.

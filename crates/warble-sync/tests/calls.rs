@@ -141,6 +141,18 @@ impl World {
         }
     }
 
+    /// All lines work again, and new links begin over those that were cut.
+    fn back(&mut self) {
+        for (a, b) in std::mem::take(&mut self.cut) {
+            for (i, j) in [(a, b), (b, a)] {
+                let device = self.pcs[j].device;
+                if let Some(c) = &mut self.calls[i] {
+                    c.linked(&device);
+                }
+            }
+        }
+    }
+
     fn run(&mut self, ms: i64) {
         let end = self.now + ms;
         while self.now < end {
@@ -666,6 +678,113 @@ fn a_clock_that_is_set_forward_puts_nobody_out() {
     }
 }
 
+/// The line of one of them is dead for some seconds. However long that takes, everyone hears everyone soon after, even if
+/// the links don't come back at the same moment.
+#[test]
+fn a_line_that_was_dead_for_a_while() {
+    let mut all = vec![];
+    for long in (6000..17_000).step_by(500) {
+        for who in [0, 2] {
+            for later in [0, 400, 1000] {
+                let mut w = World::new(3);
+                w.start(0);
+                w.join(1, 0);
+                w.join(2, 0);
+                w.run(20_000 + long % 1500);
+                let others: Vec<usize> = (0..3).filter(|i| *i != who).collect();
+                let cut = |i: usize| (who.min(i), who.max(i));
+                w.cut = others.iter().map(|i| cut(*i)).collect();
+                w.run(long);
+                w.cut = [cut(others[0])].into();
+                w.back();
+                w.cut = [cut(others[1])].into();
+                w.run(later);
+                w.back();
+                let took = w.time_to_settle(&[0, 1, 2], "after a dead line");
+                all.push((took, long, who, later));
+            }
+        }
+    }
+    all.sort_unstable();
+    all.reverse();
+    println!("{:?}", &all[..40]);
+    assert!(all[0].0 < 3000);
+}
+
+/// Someone is let in, but the answer goes over a link that is dead already. They get it as soon as there is a new one.
+#[test]
+fn an_answer_that_was_lost_comes_over_the_next_link() {
+    for lost in [200, 1000, 2500, 5200, 5400, 5600] {
+        let mut w = World::new(4);
+        w.start(0);
+        w.join(1, 0);
+        w.join(2, 0);
+        w.run(20_000);
+        w.join(3, 0);
+        let start = w.now;
+        while w.now - start < lost {
+            w.run(20);
+            w.wire.retain(|(_, _, to, _, m)| *to != 3 || !matches!(m, CallMsg::Welcome { .. }));
+        }
+        for i in 0..3 {
+            w.cut.insert((i, 3));
+        }
+        w.back();
+        let took = w.time_to_agree(&[0, 1, 2, 3]);
+        assert!(took < 600, "after {lost} ms: {took} ms");
+    }
+}
+
+/// A link alone keeps nobody in who says nothing, however often it begins.
+#[test]
+fn a_link_is_no_sign_of_life() {
+    let mut w = World::new(3);
+    w.start(0);
+    w.join(1, 0);
+    w.join(2, 0);
+    w.run(20_000);
+    w.hung.insert(2);
+    let device = w.pcs[2].device;
+    for _ in 0..14 {
+        for i in [0, 1] {
+            w.calls[i].as_mut().unwrap().linked(&device);
+        }
+        w.run(1000);
+    }
+    w.agree(&[0, 1]);
+}
+
+/// Someone is removed from the room while their line is dead. They don't get back into the keys when it works again, whether
+/// they know of it or not.
+#[test]
+fn nobody_who_was_removed_comes_back_with_their_line() {
+    for knows in [false, true] {
+        for long in (6000..16_000).step_by(1000) {
+            let mut w = World::new(3);
+            w.start(0);
+            w.join(1, 0);
+            w.join(2, 0);
+            w.run(20_000);
+            w.cut = [(0, 2), (1, 2)].into();
+            w.run(long / 2);
+            if !knows {
+                w.behind.insert(2, w.list.clone());
+            }
+            let removed = w.pcs[2].id;
+            w.list.members.remove(&removed);
+            w.run(long / 2);
+            w.back();
+            w.run(1500);
+            for _ in 0..100 {
+                w.agree(&[0, 1]);
+                let key = *w.calls[0].as_ref().unwrap().media().unwrap().1.key;
+                assert!(!w.knows[2].contains(&key), "back after {long} ms");
+                w.run(200);
+            }
+        }
+    }
+}
+
 /// A PC sleeps for a while in a call. The others go on without it, and it comes back in by itself.
 #[test]
 fn someone_who_slept_comes_back() {
@@ -681,6 +800,37 @@ fn someone_who_slept_comes_back() {
             w.calls[who] = call;
             let took = w.time_to_agree(&[0, 1, 2]);
             assert!(took < 6000, "{who} after {long} ms: {took} ms");
+        }
+    }
+}
+
+/// Those who went on hear each other all the while. They don't leave their keys for those of whoever slept, who still thinks
+/// that everyone is in there.
+#[test]
+fn nobody_else_notices_when_someone_wakes() {
+    for long in [12_000, 25_000, 600_000] {
+        for who in [0, 2, 4] {
+            let mut w = World::new(5);
+            w.start(0);
+            for i in 1..5 {
+                w.join(i, 0);
+                w.run(500);
+            }
+            w.run(20_000);
+            let others: Vec<usize> = (0..5).filter(|i| *i != who).collect();
+            let call = w.calls[who].take();
+            w.run(long);
+            w.calls[who] = call;
+            let start = w.now;
+            while w.now - start < 20_000 {
+                w.run(100);
+                if w.now - start >= 3000 {
+                    w.agree(&[0, 1, 2, 3, 4]);
+                }
+                for i in &others {
+                    assert!(w.calls[*i].as_ref().unwrap().is_in(), "{who} after {long} ms puts {i} out");
+                }
+            }
         }
     }
 }
@@ -779,6 +929,28 @@ fn someone_is_removed_while_they_come_in() {
             assert!(took < 7000, "{took} ms when it was {after} ms after they asked, two: {two}");
         }
     }
+}
+
+/// Whoever lets others into the call is removed from the room at that moment. Some have the answer already, and to others it
+/// never comes. They don't wait for it, but ask the others.
+#[test]
+fn whoever_lets_them_in_is_removed() {
+    let mut worst = 0;
+    for after in (0..400).step_by(20) {
+        let mut w = World::new(5);
+        w.slow[4] = 100;
+        w.start(0);
+        (1..5).for_each(|i| w.join(i, 0));
+        w.run(after);
+        let id = w.pcs[0].id;
+        w.list.members.remove(&id);
+        w.calls[0] = None;
+        w.cut.extend((1..5).map(|i| (0, i)));
+        let took = w.time_to_agree(&[1, 2, 3, 4]);
+        println!("{took} ms when it was {after} ms after they asked");
+        worst = worst.max(took);
+    }
+    assert!(worst < 3500, "{worst} ms");
 }
 
 /// Someone is removed from the room while they are in the call, and the keys change before the others hear of the removal.
@@ -1149,5 +1321,52 @@ fn a_goodbye_from_before_takes_nobody_out() {
         let took = w.time_to_settle(all, "");
         println!("took {took} ms");
         assert!(took < 4000, "it took {took} ms");
+    }
+}
+
+/// Someone in the room makes up people who are about to let others in. Whoever waits doesn't ask anew for each of them.
+#[test]
+fn false_promises_keep_nobody_out() {
+    let mut w = World::new(4);
+    w.start(0);
+    (1..3).for_each(|i| w.join(i, 0));
+    w.run(8000);
+    w.slow[3] = 150;
+    w.join(3, 0);
+    let (to, from) = (w.pcs[3].device, w.pcs[1].device);
+    for n in 0..100u32 {
+        let mut c = w.calls[3].take().unwrap();
+        let by = Hash::of("nobody", &[&n.to_le_bytes()]);
+        c.receive(w.cx(3), &from, CallMsg::Soon { by, count: 5, adds: vec![to], takes: 0 }).unwrap();
+        w.calls[3] = Some(c);
+        w.run(20);
+    }
+    w.agree(&[0, 1, 2, 3]);
+}
+
+/// Whoever let everyone in is removed, and two of the others open the call anew at the same moment. Everyone goes to the
+/// same one of the two.
+#[test]
+fn two_that_open_it_anew_become_one() {
+    for _ in 0..5 {
+        // The one with the slow line is the first to open it, and the next one doesn't hear of that in time.
+        let mut w = loop {
+            let w = World::new(5);
+            let mut order: Vec<usize> = (1..5).collect();
+            order.sort_by_key(|i| w.pcs[*i].device);
+            if order[..2] == [4, 2] {
+                break w;
+            }
+        };
+        w.slow[4] = 100;
+        w.start(0);
+        (1..5).for_each(|i| w.join(i, 0));
+        let id = w.pcs[0].id;
+        w.list.members.remove(&id);
+        w.calls[0] = None;
+        w.cut.extend((1..5).map(|i| (0, i)));
+        let took = w.time_to_agree(&[1, 2, 3, 4]);
+        println!("took {took}");
+        assert!(took < 4000, "{took} ms");
     }
 }

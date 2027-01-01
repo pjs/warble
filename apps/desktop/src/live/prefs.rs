@@ -42,8 +42,6 @@ pub struct Kept {
     pub deaf: bool,
     /// How see-through a pop-out is, in percent.
     pub opacity: u32,
-    /// How loud the streams of people are.
-    pub streams: BTreeMap<String, u32>,
     /// Where files were saved to.
     pub saved: BTreeMap<String, PathBuf>,
     /// The bots' folder, if it is another one than usual.
@@ -84,6 +82,12 @@ impl Kept {
             log::warn!("the settings start anew");
         }
         Self { before: last.is_some(), ..last.unwrap_or_default() }
+    }
+
+    /// Writes them twice, so that the ones before don't keep either what was just taken out.
+    pub fn save_both(&mut self, dir: &Path) {
+        self.save(dir);
+        self.save(dir);
     }
 
     /// Writes a new file first, so that a crash never leaves half of one behind.
@@ -140,8 +144,10 @@ mod tests {
         k.prefs.theme = Theme::Dark;
         k.prefs.keys[0].1 = "F8".into();
         k.saved.insert("ab".into(), "/tmp/x".into());
+        (k.mute, k.deaf) = (true, true);
         k.save(&dir);
         let l = Kept::load(&dir);
+        assert!(l.mute && l.deaf, "nobody is heard who was muted before");
         assert_eq!(l.prefs, k.prefs);
         assert_eq!(l.saved, k.saved);
         // A file from another version may lack things or have too many.
@@ -162,6 +168,12 @@ mod tests {
         l.save(&dir);
         std::fs::write(dir.join(NAME), "").unwrap();
         assert_eq!(Kept::load(&dir).prefs, k.prefs);
+        // What is to be forgotten is in neither of them.
+        k.saved.clear();
+        k.save_both(&dir);
+        for f in [NAME, LAST] {
+            assert!(!std::fs::read_to_string(dir.join(f)).unwrap().contains("/tmp/x"), "{f}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

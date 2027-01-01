@@ -79,12 +79,31 @@ let mine = "";
 /** Whether it is from the nightly, which has links of its own and is on GitHub's list of releases. */
 let dev = false;
 
+/**
+ * The link in an address, without what chat and mail apps put into it or behind it: a full stop, a bracket, a tracker, or
+ * marks that nobody sees. Some also write its signs as %XX, or two dashes as a long one.
+ */
+function tidy(hash) {
+  let text = hash;
+  try {
+    text = decodeURIComponent(hash);
+  } catch {
+    // It has a % of its own.
+  }
+  text = text
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\u2014/g, "--")
+    .replace(/[\u2010\u2011\u2212]/g, "-");
+  const m = /^#+\/?(dev\/)?(room|dm)\/([\w-]{8,8000})/i.exec(text);
+  return m ? `#${(m[1] || "").toLowerCase()}${m[2].toLowerCase()}/${m[3]}` : "";
+}
+
 function show() {
-  const invite = /^#(dev\/)?(room|dm)\/([\w-]{8,8000})\/?$/;
+  const invite = /^#(dev\/)?(room|dm)\/([\w-]{8,8000})$/;
   // Once it is out of the address, the tab still knows it, so that the page can be loaded again. That goes for every place
   // on the page that a link leads to as well.
-  const here = invite.test(location.hash);
-  const hash = here ? location.hash : history.state?.invite || mine;
+  const here = tidy(location.hash);
+  const hash = here || history.state?.invite || mine;
   const m = invite.exec(hash);
   if (!m) return;
   const [, nightly, kind, code] = m;

@@ -3,7 +3,7 @@
 
 //! What the core says, one thing at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use warble_core::api::{self, Event, Joining, Linking};
 use warble_core::bots::Tell;
@@ -14,6 +14,7 @@ use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
+use super::ids::Ids;
 use super::{Join, Live, door};
 
 use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
@@ -47,6 +48,12 @@ fn plain(why: &str) -> String {
     } else {
         t!("That didn’t work")
     }
+}
+
+/// The same as a second line, which stays empty if it would say nothing.
+fn reason(why: &str) -> String {
+    let known = plain(why);
+    if known == t!("That didn’t work") { String::new() } else { format!("{known}.") }
 }
 
 /// Why a bot doesn't run. What its own files are to blame for is told as it comes, in the words of whatever read them.
@@ -101,6 +108,7 @@ impl Live {
                 self.fresh(a);
             }
             Event::TakenOff => self.said.taken_off = true,
+            Event::WasReset => self.said.was_reset = true,
             Event::CantOpen(_) => {
                 let until = Some(a.now + 20.0);
                 let pc = a.os.pc();
@@ -131,6 +139,11 @@ impl Live {
                     self.said.cant_save = Some(note.id);
                 }
             }
+            Event::Loaded => {
+                a.told = true;
+                // The first picture follows right after this, and is to have the chat in it.
+                self.land(a);
+            }
             Event::Me(v) => {
                 self.signed(true);
                 self.on_me(a, &v);
@@ -150,9 +163,10 @@ impl Live {
                 super::feed::online(a, yes);
             }
             Event::Chat(v) => self.on_chat(a, *v),
+            Event::Heads(all) => self.on_heads(a, all),
             Event::Requests(l) => self.on_requests(a, l),
             Event::Words(w) => {
-                a.seed = w.into_iter().map(str::to_owned).collect();
+                a.seed = w.into_iter().map(str::to_owned).collect::<Vec<_>>().into();
                 if std::mem::take(&mut self.renewing) {
                     a.toast(t!("Your identity was reset")).icon = Some("shield-check");
                     a.wishes.push(act(|a, c| a.ask(c, Dlg::recovery(None))));
@@ -178,7 +192,7 @@ impl Live {
                 match r {
                     Ok(i) => {
                         let d = door(&link, &i);
-                        self.join = Some(Join { link, nick: None, info: Some(i) });
+                        self.opened = Some((link, i));
                         a.wishes.push(act(move |a, c| a.at_door(c, d.clone())));
                     }
                     Err(why) => {
@@ -194,28 +208,33 @@ impl Live {
             }
             Event::Invited(l) => self.link = self.link.take().or(Some(l)),
             Event::DmInfo(r) => self.on_dm_info(a, r),
-            Event::Joining(j) => self.on_joining(a, j),
+            Event::Joining(room, j) => self.on_joining(a, room, j),
+            Event::OtherVersion(room) => {
+                let room = a.room(&self.ids.chat(&room)).map(|r| r.name.clone()).unwrap_or_default();
+                let t = a.toast(t!(
+                    "Someone tried to join {room} with another version of Warble. Update Warble on both computers.",
+                    room = room
+                ));
+                (t.icon, t.until) = (Some("triangle-alert"), None);
+            }
             Event::InviteLink { room, link, history, .. } => {
                 let key = (self.ids.chat(&room), history);
                 self.invites.remove(&key);
                 a.invite_links.insert(key, link);
             }
-            Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => {
-                if let Some(l) = self.said.posts.get_mut(&self.ids.chat(&chat)) {
-                    // Of a very long text, only the start is in the message.
-                    let start = text.trim_end_matches('…').trim();
-                    if let Some(i) = l.iter().position(|(t, _)| t.trim_start().starts_with(start)) {
-                        l.remove(i);
-                    }
+            Event::DmLink(l) => {
+                a.link_waits = l.is_none();
+                a.my_link = l.unwrap_or_default();
+            }
+            Event::Sent { chat, msg, text, post } => {
+                if let Some(n) = post {
+                    self.posts.done(n);
                 }
                 self.show_link(a, chat, msg, &text);
             }
-            Event::Unsaid { chat, text } => {
+            Event::Unsaid { chat, post } => {
                 let chat = self.ids.chat(&chat);
-                let posts = self.said.posts.entry(chat.clone()).or_default();
-                if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
-                    let (_, was) = posts.remove(i);
+                if let Some(was) = self.posts.done(post) {
                     self.take_back(a, &chat, was);
                 }
             }
@@ -224,6 +243,10 @@ impl Live {
                 let gone: Vec<_> = l.iter().map(Hash::hex).collect();
                 self.system.unsay(&gone);
                 a.on_gone(&gone);
+            }
+            Event::ReadElsewhere(l) => {
+                let read: Vec<_> = l.iter().map(Hash::hex).collect();
+                self.system.unsay(&read);
             }
             Event::Retold { msg, text } => {
                 if a.prefs.show_text {
@@ -317,14 +340,14 @@ impl Live {
             }
             Event::Notice(text) => self.system.notice(text, false),
             Event::Weighed(n) => a.history_size = n,
-            Event::Exported(yes) => {
+            Event::Exported(r) => {
                 a.toasts.retain(|t| t.icon != Some("hard-drive"));
-                let (text, icon) = if yes {
-                    (t!("Backup saved"), "circle-check")
-                } else {
-                    (t!("The backup couldn’t be saved"), "circle-alert")
-                };
-                a.toast(text).icon = Some(icon);
+                match r {
+                    Ok(()) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
+                    Err(why) => {
+                        a.fault(t!("The backup couldn’t be saved")).more = reason(&why);
+                    }
+                }
             }
             Event::Restored(r) => {
                 a.opening = false;
@@ -398,26 +421,39 @@ impl Live {
 
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let step = first_step(a.view, a.step, std::mem::take(&mut self.kept.linked));
+        let linked = std::mem::take(&mut self.kept.linked);
+        let (left, step) = (linked || a.is_inside(), first_step(a.view, a.step, linked));
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
         self.said.call = None;
         self.said.drafts.clear();
-        self.said.posts.clear();
+        self.posts.clear();
         self.held.clear();
         self.people.clear();
         self.strangers.clear();
         self.saved.clear();
+        self.bots.clear();
+        self.invites.clear();
+        self.opening.clear();
+        self.clips.clear();
+        self.probed.clear();
+        self.used.clear();
+        self.going.clear();
+        self.reading.clear();
+        self.joins.clear();
+        (self.opened, self.goto) = (None, None);
+        (self.picking, self.framing) = (None, None);
+        (self.last, self.refused, self.rejoin) = (None, None, None);
+        (self.making, self.renewing) = (false, false);
         // Nothing about whoever was signed in here stays with the settings, nor what they pasted or were told.
         let k = &mut self.kept;
         k.order.clear();
         k.last.clear();
         k.saved.clear();
-        k.streams.clear();
         k.spots.retain(|w, _| !w.starts_with("pop "));
         k.rejoin = None;
-        k.dirty = true;
+        k.save_both(&self.dir);
         super::forget_all_pasted(&self.dir);
         self.system.unsay_all();
         *a = App {
@@ -426,6 +462,7 @@ impl Live {
             now: a.now,
             clock: a.clock,
             dark_system: a.dark_system,
+            calm_system: a.calm_system,
             prefs: a.prefs.clone(),
             core: a.core.clone(),
             system: a.system.clone(),
@@ -434,21 +471,33 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            opacity: a.opacity,
             desk_keys: a.desk_keys.clone(),
             spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
             admin: a.admin,
             update: a.update.clone(),
+            key_in_file: a.key_in_file,
             view: View::Setup,
-            filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
+            filled: if left {
+                Default::default()
+            } else {
+                crate::view::setup::Filled { signed: false, ..a.filled.clone() }
+            },
             step,
             hidden: a.hidden,
             ..App::default()
         };
-        if std::mem::take(&mut self.said.taken_off) {
+        let taken_off = std::mem::take(&mut self.said.taken_off);
+        let was_reset = std::mem::take(&mut self.said.was_reset);
+        if taken_off || was_reset {
             let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
             (t.icon, t.until) = (Some("log-out"), None);
-            t.more = t!("Another of your devices removed it.");
+            t.more = if was_reset {
+                t!("You reset your identity. Use the recovery code you got then.")
+            } else {
+                t!("Another of your devices removed it.")
+            };
         }
     }
 
@@ -520,7 +569,7 @@ impl Live {
         let setup = a.view == View::Setup;
         match l {
             Linking::Code { words, until } => {
-                a.link_words = words.into_iter().map(str::to_owned).collect();
+                a.link_words = words.into_iter().map(str::to_owned).collect::<Vec<_>>().into();
                 a.link_minutes = ((until - a.clock).max(0) as f64 / 60_000.0).round() as u32;
             }
             Linking::Digits => {
@@ -532,13 +581,13 @@ impl Live {
             // It may have been stopped just now.
             Linking::Show(_) if !a.filled.asking => {}
             Linking::Show(d) => {
-                a.filled.digits = d;
+                a.filled.digits = d.into();
                 a.filled.asking = false;
                 a.step = Step::Digits;
             }
             Linking::Done(name) => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
-                    a.shut();
+                    a.dlg = None;
                     let t = if name.is_empty() { t!("Device linked") } else { t!("{name} linked", name = name) };
                     a.toast(t).icon = Some("circle-check");
                 }
@@ -581,7 +630,7 @@ impl Live {
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
             Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
-                    a.shut();
+                    a.dlg = None;
                     a.fault(t!("The other device went away"));
                 }
             }
@@ -605,11 +654,12 @@ impl Live {
                     t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
                 }
             }
-            Err(why @ ("person" | "damaged" | "old")) if dialog => {
+            Err(why @ ("person" | "damaged" | "old" | "newer")) if dialog => {
                 a.shut();
                 let text = match why {
                     "person" => t!("That backup belongs to someone else"),
                     "old" => t!("That backup is from an older test version, and this version can’t open it"),
+                    "newer" => t!("That backup is from a newer version of Warble. Update Warble to open it."),
                     _ => t!("That backup is damaged"),
                 };
                 a.fault(text);
@@ -619,12 +669,11 @@ impl Live {
                     *bad = true;
                     a.asks.push(Ask::Focus("first".into(), true));
                 } else {
-                    a.filled.wrong = Some(if r == Err("old") {
-                        t!("This backup is from an older test version, and this version can’t open it.")
-                    } else if self.said.file {
-                        t!("Those words don’t open this file.")
-                    } else {
-                        t!("Those words aren’t a recovery code. Check them again.")
+                    a.filled.wrong = Some(match r {
+                        Err("old") => t!("This backup is from an older test version, and this version can’t open it."),
+                        Err("newer") => t!("This backup is from a newer version of Warble. Update Warble to open it."),
+                        _ if self.said.file => t!("Those words don’t open this file."),
+                        _ => t!("Those words aren’t a recovery code. Check them again."),
                     });
                 }
             }
@@ -657,111 +706,26 @@ impl Live {
         a.asks.push(Ask::Focus("composer".into(), false));
     }
 
-    fn on_joining(&mut self, a: &mut App, j: Joining) {
-        let info = self.join.as_ref().and_then(|j| j.info.clone());
-        // After a restart, only the core still knows what the room is called.
-        let name = info.as_ref().map(|i| &i.name).or(a.waiting.as_ref().map(|w| &w.room)).cloned().unwrap_or_default();
-        let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
-        let failed = |a: &mut App, why: String| {
-            a.waiting = None;
-            if here {
-                a.shut();
-            }
-            let t = a.toast(why);
-            (t.icon, t.until) = (Some("link"), None);
-        };
-        match j {
-            Joining::Looking { room, name: called, asked } => {
-                a.waiting = Some(Waiting {
-                    room: if name.is_empty() { called } else { name },
-                    id: self.ids.chat(&room),
-                    art: Art::Letter,
-                    names: vec![],
-                    admin: false,
-                    since: None,
-                    strange: false,
-                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
-                    got: None,
-                });
-            }
-            Joining::Getting(percent) => {
-                if let Some(w) = &mut a.waiting {
-                    (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
-                }
-            }
-            Joining::Strange => {
-                if let Some(w) = &mut a.waiting {
-                    w.strange = true;
-                }
-            }
-            Joining::Waiting { names, since } => {
-                let known = info.as_ref().map(|i| self.ids.chat(&i.room));
-                let id = known.or(a.waiting.as_ref().map(|w| w.id.clone())).unwrap_or_default();
-                a.waiting = Some(Waiting {
-                    room: name.clone(),
-                    id,
-                    art: Art::Letter,
-                    names,
-                    admin: true,
-                    since: Some(since),
-                    strange: false,
-                    late: f64::INFINITY,
-                    got: None,
-                });
-                if here {
-                    a.wishes.push(act(App::ask_waiting));
-                }
-            }
-            Joining::In(room) => {
-                a.waiting = None;
-                let id = self.ids.chat(&room);
-                // After a restart only the room itself knows what it is called.
-                let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
-                if here {
-                    // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
-                    self.goto = Some(room);
-                } else if !self.making && !name.is_empty() {
-                    // Whoever let you in took a while, and you are doing something else by now.
-                    let t = a.toast(t!("You’re in {room} now", room = name));
-                    t.icon = Some("circle-check");
-                    t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
-                }
-                // The name for this room alone is set already.
-                let nick = self.join.take().and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
-                if let Some((name, face)) = nick {
-                    self.away(
-                        {
-                            let opener = self.pictures.opener.clone();
-                            move || super::out::pick(&opener, &face)
-                        },
-                        move |l, _, face| l.send(Do::Nick { room, name, face }),
-                    );
-                }
-                if here && self.ids.rooms.contains(&room) {
-                    self.goto = None;
-                    a.shut();
-                    a.go(&self.ids.chat(&room));
-                }
-            }
-            Joining::Left => {
-                self.join = None;
-                a.waiting = None;
-                if here {
-                    a.shut();
-                }
-            }
-            Joining::Off => {
-                a.waiting = None;
-                if let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
-                    *step = 2;
-                } else {
-                    failed(a, t!("The invite to {room} was turned off", room = name));
-                }
-            }
-            Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
-            Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
-            Joining::Full => failed(a, t!("{room} is full", room = name)),
-            Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
+    fn on_joining(&mut self, a: &mut App, to: Hash, j: Joining) {
+        let Some(In { room, here, nick }) = joining(a, &mut self.joins, self.making, to, j) else { return };
+        if here {
+            // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
+            self.goto = Some(room);
+        }
+        // The name for this room alone is set already.
+        if let Some((name, face)) = nick.filter(|(_, f)| !matches!(f, Picked::Same)) {
+            self.away(
+                {
+                    let opener = self.pictures.opener.clone();
+                    move || super::out::pick(&opener, &face)
+                },
+                move |l, _, face| l.send(Do::Nick { room, name, face }),
+            );
+        }
+        if here && self.ids.rooms.contains(&room) {
+            self.goto = None;
+            a.shut();
+            a.go(&self.ids.chat(&room));
         }
     }
 
@@ -894,7 +858,7 @@ impl Live {
                 FileKind::Picture { .. } => "picture",
                 FileKind::Clip { .. } => "video",
                 FileKind::Sound { .. } => "audio",
-                FileKind::Other => "other",
+                FileKind::Other | FileKind::Later { .. } => "other",
             }
             .into(),
         }
@@ -947,7 +911,7 @@ impl Live {
                     a.started(&id.clone());
                 }
             }
-            Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
+            Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code.into()),
             Tell::Asks { machine } => {
                 let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));
                 if let Some(Dlg::NewBot(b)) = &mut a.dlg {
@@ -955,6 +919,20 @@ impl Live {
                 } else {
                     // Nobody is waiting for it here any more.
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
+                }
+            }
+            Tell::Came(name) => {
+                self.allowed = false;
+                a.bot_came(&name);
+            }
+            Tell::Left => {
+                // Whoever has stopped waiting for it needs no word about it.
+                let waits = matches!(&a.dlg, Some(Dlg::NewBot(b)) if b.step > 1);
+                if waits {
+                    a.shut();
+                }
+                if std::mem::take(&mut self.allowed) || waits {
+                    a.fault(t!("The other device went away"));
                 }
             }
             Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
@@ -1145,10 +1123,12 @@ impl Live {
             #[cfg(target_os = "linux")]
             os::News::Dark(yes) => a.dark_system = yes,
             #[cfg(target_os = "linux")]
+            os::News::Calm(yes) => a.calm_system = yes,
+            #[cfg(target_os = "linux")]
             os::News::Buttons(b) => a.buttons = b,
             #[cfg(target_os = "macos")]
             os::News::Nearby(yes) => a.lan_blocked = !yes,
-            #[cfg(target_os = "macos")]
+            #[cfg(not(windows))]
             os::News::Notes(yes) => a.notes_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {
@@ -1215,6 +1195,8 @@ impl Live {
 
     /// Things that are worth a look now and then.
     pub fn each_minute(&mut self, a: &mut App) {
+        when::look_again();
+        super::feed::say_days_again(a, &mut self.said);
         for (h, p) in &self.people {
             let u = self.ids.person(h);
             if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {
@@ -1234,9 +1216,138 @@ fn first_step(view: View, step: Step, linked: bool) -> Step {
     }
 }
 
+/// Someone is in a room that they have used an invite to.
+struct In {
+    room: Hash,
+    /// The dialog about it is still in front.
+    here: bool,
+    /// The name and picture to have there.
+    nick: Option<(String, Picked)>,
+}
+
+/// Shows how far joining a room has come, in the sidebar and in the dialog in front.
+fn joining(a: &mut App, joins: &mut HashMap<Hash, Join>, making: bool, to: Hash, j: Joining) -> Option<In> {
+    let id = Ids::room(&to);
+    // After a restart, only the core still knows what the room is called.
+    let name = joins.get(&to).map(|j| &j.name).or(a.waits_for(&id).map(|w| &w.room)).cloned().unwrap_or_default();
+    let here = a.shows_invite_to(&id);
+    // Each room has one entry, which stays where it is.
+    let show = |a: &mut App, w: Waiting| match a.waits_for_mut(&w.id) {
+        Some(was) => *was = w,
+        None => a.waiting.push(w),
+    };
+    // Nothing of it is left in the sidebar once it has ended.
+    let ends = matches!(
+        j,
+        Joining::In(_)
+            | Joining::Left
+            | Joining::Off
+            | Joining::Refused
+            | Joining::Expired
+            | Joining::Full
+            | Joining::Fake
+    );
+    // After a no, the room may still turn out to have let them in, and then the name and the picture count.
+    let was = if ends && j != Joining::Refused { joins.remove(&to) } else { None };
+    if ends {
+        a.waiting.retain(|w| w.id != id);
+    }
+    let failed = |a: &mut App, why: String| {
+        if here {
+            a.shut();
+        }
+        a.didnt_join(&id, why);
+    };
+    match j {
+        Joining::Looking { name: called, asked } => {
+            a.joins_anew(&id);
+            show(
+                a,
+                Waiting {
+                    id,
+                    room: if name.is_empty() { called } else { name },
+                    art: Art::Letter,
+                    names: vec![],
+                    admin: false,
+                    since: None,
+                    strange: false,
+                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
+                    got: None,
+                },
+            );
+        }
+        Joining::Getting(percent) => {
+            if let Some(w) = a.waits_for_mut(&id) {
+                (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
+            }
+        }
+        Joining::Strange => {
+            if let Some(w) = a.waits_for_mut(&id) {
+                w.strange = true;
+            }
+        }
+        Joining::Waiting { names, since } => {
+            show(
+                a,
+                Waiting {
+                    id: id.clone(),
+                    room: name.clone(),
+                    art: Art::Letter,
+                    names,
+                    admin: true,
+                    since: Some(since),
+                    strange: false,
+                    late: f64::INFINITY,
+                    got: None,
+                },
+            );
+            if here {
+                a.wishes.push(act(move |a, c| a.ask_waiting(c, &id)));
+            }
+        }
+        Joining::In(room) => {
+            a.joins_anew(&id);
+            // After a restart only the room itself knows what it is called.
+            let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
+            if !here && !making && !name.is_empty() {
+                // Whoever let you in took a while, and you are doing something else by now.
+                let t = a.toast(t!("You’re in {room} now", room = name));
+                t.icon = Some("circle-check");
+                t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
+            }
+            return Some(In { room, here, nick: was.and_then(|j| j.nick) });
+        }
+        Joining::Left => {
+            if here {
+                a.shut();
+            }
+        }
+        Joining::Off => {
+            if here && let Some(Dlg::JoinAs { step, .. }) = &mut a.dlg {
+                *step = 2;
+            } else {
+                failed(a, t!("The invite to {room} was turned off", room = name));
+            }
+        }
+        Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
+        Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
+        Joining::Full => failed(a, t!("{room} is full", room = name)),
+        Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_is_only_there_if_it_helps() {
+        let full = if cfg!(windows) { 112 } else { 28 };
+        let full = std::io::Error::from_raw_os_error(full).to_string();
+        assert_eq!(reason(&full), "There isn’t enough free space on this disk.");
+        assert_eq!(reason("something else"), "");
+    }
 
     #[test]
     fn signed_out_starts_at_the_beginning() {
@@ -1258,5 +1369,78 @@ mod tests {
         let all = ["a", "b", "c", "d"].map(String::from);
         assert_eq!(gone(&all[..2]), "Nothing was sent, because these files aren’t there any more: a, b");
         assert_eq!(gone(&all), "Nothing was sent, because these files aren’t there any more: a, b, c, …");
+    }
+
+    /// The whole way from a click on an invite to the room, and everywhere else that it can end. While someone isn't in the
+    /// room yet, a line waits for it in the sidebar, and nothing of that is left afterwards.
+    #[test]
+    fn an_invite_leads_into_the_room_and_leaves_no_line() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        const LINE: &str = "[aria-label=Waiting to join Den]";
+        let den = Hash([7; 48]);
+        let id: Id = den.hex().into();
+        let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
+        let looking = || Joining::Looking { name: "Den".into(), asked: false };
+        let waiting = || Joining::Waiting { names: vec!["Alice".into()], since: when::now() };
+        let steps = [
+            vec![Joining::In(den)],
+            vec![Joining::Getting(40), Joining::In(den)],
+            vec![Joining::Strange, waiting(), Joining::In(den)],
+            vec![waiting(), Joining::Refused],
+            vec![Joining::Left],
+            vec![Joining::Off],
+            vec![Joining::Expired],
+            vec![Joining::Full],
+            vec![Joining::Fake],
+        ];
+        // Some wait in front of the dialog, and some do something else meanwhile.
+        for (rest, stays) in steps.into_iter().flat_map(|l| [(l.clone(), true), (l, false)]) {
+            let what = format!("{rest:?}, {}", if stays { "waited for" } else { "left alone" });
+            let mut s = crate::demo::screen("main", (1100.0, 760.0), false).unwrap();
+            let sent = Rc::new(RefCell::new(vec![]));
+            let into = sent.clone();
+            s.app.core = Some(Rc::new(move |c| into.borrow_mut().push(c)));
+            let cur = s.app.cur.clone();
+            s.app.chat_mut(&cur).msgs.push(crate::demo::say("link", "alice", when::now(), link));
+            s.show();
+            assert!(s.click(link), "{what}");
+            let reads = sent.borrow().iter().any(|c| matches!(c, Cmd::ReadInvite(l) if l == link));
+            assert!(reads, "{what}");
+
+            let info = api::InviteInfo { room: den, name: "Den".into(), by: "Alice".into(), until: 0 };
+            s.app.at_door(&mut warble_ui::Cx::default(), door(link, &info));
+            s.show();
+            assert!(s.click("Join room"), "{what}");
+            let joins = sent.borrow().iter().any(|c| matches!(c, Cmd::Join { link: l, .. } if l == link));
+            assert!(joins, "{what}");
+
+            let mut all = HashMap::from([(den, Join { name: "Den".into(), nick: None })]);
+            assert!(joining(&mut s.app, &mut all, false, den, looking()).is_none());
+            if !stays {
+                s.app.shut();
+            }
+            s.show();
+            assert!(s.stage.find(LINE).is_some(), "{what}");
+            let mut last = None;
+            for j in rest {
+                assert!(last.is_none(), "{what}");
+                last = joining(&mut s.app, &mut all, false, den, j.clone());
+                s.show();
+                let ends = !matches!(j, Joining::Getting(_) | Joining::Strange | Joining::Waiting { .. });
+                assert_eq!(s.stage.find(LINE).is_none(), ends, "{what}: after {j:?}");
+                assert_eq!(s.app.waiting.len(), usize::from(!ends), "{what}: after {j:?}");
+                if ends {
+                    let off = j == Joining::Off && stays;
+                    let (stood, hint) = (s.app.shows_invite_to(&id), s.app.toasts.iter().any(|t| t.not_in.is_some()));
+                    let said =
+                        matches!(j, Joining::Refused | Joining::Expired | Joining::Full | Joining::Fake | Joining::Off);
+                    assert_eq!(stood, stays && matches!(j, Joining::In(_)), "{what}");
+                    assert_eq!(hint, said && !off, "{what}");
+                    assert_eq!(s.stage.find("This invite was turned off").is_some(), off, "{what}");
+                    assert_eq!(last.as_ref().map(|i| i.here), matches!(j, Joining::In(_)).then_some(stays), "{what}");
+                }
+            }
+        }
     }
 }

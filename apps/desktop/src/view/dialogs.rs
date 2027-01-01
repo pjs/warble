@@ -6,18 +6,19 @@
 use std::rc::Rc;
 
 use warble_core::is_blank;
+use warble_sync::plain::plain;
 use warble_ui::{Cx, El, Key, Kid, On};
 
 use super::art::{Look, face, face_with, ic, ic_w, qr, room_art, still};
 use super::bots;
 use super::chat::{file_icon, own_emoji};
-use super::parts::{Dialog, btn, btn_i, ck, ib, pick, seg, sw, who as list_names};
-use super::people::bot_tag;
+use super::parts::{Dialog, btn, btn_i, ck, ib, pick, pick_left, seg, sw, who as list_names};
+use super::people::{bot_tag, new_tag};
 use super::tags::{Body, Element, button, div, input, label, p as para, span};
-use crate::app::{App, Net, Os, Place, act};
+use crate::app::{App, Net, Os, Place, Waiting, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
-use crate::model::{Art, Att, Id, ME, Portrait, Role, Shut, Source};
+use crate::model::{Art, Att, Id, ME, Portrait, Role, Secret, SecretWords, Shut, Source};
 use crate::os::NoCamera;
 use crate::{dlg, links, t, when};
 
@@ -27,7 +28,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin } => waiting(a, room, names, *admin),
+        Dlg::Waiting { id, room, names, admin } => waiting(a, id, room, names, *admin),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -57,7 +58,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::RemoveDevice { id } => remove_device(a, id),
         Dlg::Reset { words } => reset(a, words),
         Dlg::Address => address(),
-        Dlg::Export { history, pass, see } => export(a, *history, pass.as_deref(), *see),
+        Dlg::Export { history, pass, see } => export(a, *history, pass.as_ref().map(|p| p.as_str()), *see),
         Dlg::Import { pass, bad, .. } => import(a, pass, *bad),
         Dlg::Lock { why, pass, bad, .. } => lock(why, pass, *bad),
         Dlg::NewEmoji { room, name, face } => new_emoji(a, room, name, face),
@@ -143,10 +144,12 @@ pub fn enter(e: El<App>, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
 }
 
 /// The same as [`copy`], for something that must not stay in the system's clipboard history or go to other devices.
-fn copy_secret(text: String, label: String, class: &str) -> El<App> {
+pub fn copy_secret(text: Secret, label: String, class: &str) -> El<App> {
     btn_i(class, "copy", label).click(move |a, c| {
-        c.ask(warble_ui::Ask::CopySecret(text.clone()));
-        a.toast(t!("Copied")).icon = Some("check");
+        c.ask(warble_ui::Ask::CopySecret(text.to_string()));
+        let t = a.toast(t!("Copied"));
+        t.icon = Some("check");
+        t.more = t!("Warble takes it off the clipboard again in two minutes.");
     })
 }
 
@@ -363,19 +366,21 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         )
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
-        let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
+        let w = a.waits_for(&door.id);
+        let strange = w.is_some_and(|w| w.strange);
+        let id: Id = door.id.as_str().into();
         // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
         return d
             .stays()
             .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
-            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
+            .kid(w.is_some_and(|w| is_late(a, w)).then(|| div("hint").css("margin-top:14px").kid(no_answer(a))))
             .foot(span("spin"))
-            .foot(span("t2 f1").kid(match a.waiting.as_ref().and_then(|w| w.got) {
+            .foot(span("t2 f1").kid(match w.and_then(|w| w.got) {
                 Some(n) => getting(n),
                 None => t!("Looking for someone in the room"),
             }))
-            .foot(btn("g", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::StopJoining);
+            .foot(btn("g", t!("Cancel")).click(move |a, _| {
+                a.stop_waiting(&id);
                 dlg!(a, Dlg::JoinAs { step, .. } => *step = 0);
             }))
             .show();
@@ -393,8 +398,8 @@ fn getting(percent: u8) -> String {
 }
 
 /// Whether an invite has been tried for so long that something may be wrong with it.
-fn is_late(a: &App) -> bool {
-    a.waiting.as_ref().is_some_and(|w| !w.strange && w.got.is_none() && w.late <= a.now)
+fn is_late(a: &App, w: &Waiting) -> bool {
+    !w.strange && w.got.is_none() && w.late <= a.now
 }
 
 /// Nobody can tell whether the others are away or the invite is of no use any more.
@@ -405,11 +410,12 @@ fn no_answer(a: &App) -> String {
     t!("Nobody has answered yet. You can close this and get in once someone is online, or ask for a new link.")
 }
 
-fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
-    let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
-    let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
-    let late = !admin && is_late(a);
-    let got = a.waiting.as_ref().and_then(|w| w.got);
+fn waiting(a: &App, id: &Id, room: &str, names: &[String], admin: bool) -> El<App> {
+    let (id, w) = (id.clone(), a.waits_for(id));
+    let long = w.and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
+    let strange = !admin && w.is_some_and(|w| w.strange);
+    let late = !admin && w.is_some_and(|w| is_late(a, w));
+    let got = w.and_then(|w| w.got);
     let title = if let Some(n) = got {
         getting(n)
     } else if !admin {
@@ -441,10 +447,9 @@ fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
         }))
         .foot(span("f1"))
-        .foot(btn("g dt", t!("Stop waiting")).click(|a, _| {
-            a.waiting = None;
+        .foot(btn("g dt", t!("Stop waiting")).click(move |a, _| {
             a.shut();
-            a.send(Cmd::StopJoining);
+            a.stop_waiting(&id);
             a.toast(t!("Stopped waiting"));
         }))
         .foot(btn("p", t!("Close")).click(|a, _| a.shut()))
@@ -544,7 +549,7 @@ pub fn invites(a: &App, room: &Id, size: f32) -> Vec<El<App>> {
                 .kid(face(a, &i.by, size))
                 .kid(
                     div("lt")
-                        .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name(&i.by) }))
+                        .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name_in(&i.by, room) }))
                         .kid(div("ld").kid(words)),
                 )
                 .kid(
@@ -748,7 +753,7 @@ fn leave_own(a: &App, room: &Id) -> El<App> {
         .show()
 }
 
-fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
+fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&SecretWords>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
     if a.code_here {
         let d = dialog(t!("Save your recovery code first"), 440.0)
@@ -783,9 +788,11 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: b
             .css("min-height:40px")
             .kid(face_with(a, u, Look { size: 26.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
             .kid(
-                span("f1")
+                span("f1 row")
+                    .css("gap:6px")
                     .kid(a.name_in(u, room))
-                    .kid((*role > Role::Member).then(|| span("t3 sm").kid(format!(" {}", t!("Admin"))))),
+                    .kid(new_tag(a, u))
+                    .kid((*role > Role::Member).then(|| span("t3 sm").kid(t!("Admin")))),
             )
             .kid(span("rd").cls_if(on, "on"))
             .click(move |a, _| dlg!(a, Dlg::Hand { who, .. } => *who = Some(u2.clone())))
@@ -794,7 +801,7 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: b
         .kid(div("sc").css("max-height:300px;margin:4px -8px 0").role("radiogroup").kids(list));
     Foot::new().off(to.is_none()).ok(d, t!("Continue"), |a, c| {
         c.focus("first");
-        dlg!(a, Dlg::Hand { words, .. } => *words = Some(vec![String::new(); 24]));
+        dlg!(a, Dlg::Hand { words, .. } => *words = Some(vec![String::new(); 24].into()));
     })
 }
 
@@ -837,6 +844,8 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
         let words = div("")
             .css("display:contents")
             .kid(span("b5").kid(t!("Remove {name} too", name = a.name_in(&b, room))))
+            .kid(" ")
+            .kid(new_tag(a, &b))
             .kid(span("hint").css("display:block").kid(t!("{name} let them in.", name = n)));
         ck(on, words, move |a, on| {
             dlg!(a, Dlg::Remove { too, .. } => {
@@ -905,11 +914,19 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
 fn beside(a: &App, back: bool) -> Option<(Id, usize)> {
     let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return None };
     let all = a.chat(chat)?.msgs.iter().flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)));
-    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()));
+    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.can_show()));
     let all: Vec<(&Id, usize)> = shown.map(|(m, i, _)| (m, i)).collect();
     let now = all.iter().position(|(m, i)| *m == msg && i == at)?;
     let to = if back { now.checked_sub(1)? } else { now + 1 };
     all.get(to).map(|(m, i)| ((*m).clone(), *i))
+}
+
+/// The picture that is open by itself, and those that the arrows lead to.
+pub fn looked_at(a: &App) -> Vec<crate::app::FileAt> {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return Vec::new() };
+    let beside = [false, true].into_iter().filter_map(|back| beside(a, back));
+    let all = std::iter::once((msg.clone(), *at)).chain(beside);
+    all.map(|(m, i)| (chat.clone(), m, i)).collect()
 }
 
 fn turn_image(a: &mut App, back: bool) {
@@ -1107,7 +1124,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
             .kid(span("").kid(if kind == Source::Screen { t!("Share computer sound") } else { t!("Share sound") }))
     };
     let choices = all.clone();
-    let how = span("").tip(names[quality.min(3)].1.clone()).kid(pick(
+    let how = span("").tip(names[quality.min(3)].1.clone()).kid(pick_left(
         &all[quality.min(3)],
         &all,
         &t!("Quality"),
@@ -1212,11 +1229,11 @@ fn mic_blocked(a: &App) -> El<App> {
 
 fn new_dm(a: &App, text: &str) -> El<App> {
     let link = links::find(text);
-    let want = text.trim().to_lowercase();
+    let want = plain(text.trim());
     let mut us: Vec<&Id> = a
         .people
         .iter()
-        .filter(|(u, p)| &***u != ME && !p.blocked && p.name.to_lowercase().contains(&want) && a.met(u))
+        .filter(|(u, p)| &***u != ME && !p.blocked && plain(&p.name).contains(&want) && a.met(u))
         // Whoever only asks to write with you isn't someone you know.
         .filter(|(u, _)| !a.requests.contains(u))
         .map(|(u, _)| u)
@@ -1238,7 +1255,13 @@ fn new_dm(a: &App, text: &str) -> El<App> {
             .key(u.clone())
             .css("min-height:42px")
             .kid(face_with(a, u, Look { size: 28.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
-            .kid(span("f1 row").css("gap:7px").kid(a.name(u)).kid(bot_tag(a, u, false)))
+            .kid(
+                span("f1 row")
+                    .css("gap:7px")
+                    .kid(span("el").kid(a.name(u)))
+                    .kid(new_tag(a, u))
+                    .kid(bot_tag(a, u, false)),
+            )
             .kid(span("t3 sm el").css("max-width:170px").kid(room))
             .click(move |a, _| {
                 a.shut();
@@ -1294,7 +1317,12 @@ fn my_link(a: &App, ask: bool) -> El<App> {
                 },
             ),
         ))
-        .kid(link_box(&url, t!("Copy")));
+        .kid(link_box(&url, t!("Copy")))
+        .kid((url.is_empty() && a.link_waits).then(|| {
+            para("hint").css("margin-top:8px").kid(t!(
+                "Your link isn’t ready yet. Warble can’t reach the servers that keep your IP address out of it, and keeps trying."
+            ))
+        }));
     if ask {
         return d
             .foot(span("f1 sm t2").kid(t!("The old link stops working.")))
@@ -1373,7 +1401,7 @@ fn scan(a: &App) -> El<App> {
 /// The same card rings inside the window and, when that is closed, as the system's own notification. Over a game it has a
 /// window of its own.
 pub fn ring(a: &App) -> Option<El<App>> {
-    ring_at(a, "left:calc(50% + var(--sbw) / 2 - 192px);top:60px")
+    ring_at(a, &format!("left:calc(50% + {}px);top:60px", a.notices_from.unwrap_or_else(|| a.covered()) / 2.0 - 192.0))
 }
 
 /// How large the window is that has only this card in it, with room for its shadow.
@@ -1399,12 +1427,17 @@ fn ring_at(a: &App, place: &str) -> Option<El<App>> {
     let look = Look { size: 44.0, rings: true, ..Look::default() };
     Some(
         div("toast")
+            .attr("data-over", "")
             .key("ring")
             .role("alertdialog")
             .label(t!("{name} is calling", name = a.name(&u)))
             .css(format!("position:absolute;{place};z-index:61;width:384px;padding:14px;max-width:none"))
             .kid(face_with(a, &u, look))
-            .kid(div("f1").kid(div("b6").css("font-size:15px").kid(a.name(&u))).kid(div("t2 sm").kid(text)))
+            .kid(
+                div("f1")
+                    .kid(div("b6 row").css("font-size:15px;gap:6px").kid(a.name(&u)).kid(new_tag(a, &u)))
+                    .kid(div("t2 sm").kid(text)),
+            )
             .kid(
                 button("leave no")
                     .css(small)
@@ -1450,21 +1483,32 @@ pub fn word_entry(
         div("row in")
             .cls_if(bad, "bad")
             .css("height:32px;padding:0 4px 0 8px;gap:6px")
-            .kid(span("xs t3 num").css("width:16px").kid((i + 1).to_string()))
+            .kid(span("xs t3 num").css("width:16px;flex:none").kid((i + 1).to_string()))
             .kid(
                 input("", w.clone(), "")
                     .attr("id", if i == 0 { "first".to_owned() } else { format!("word{i}") })
                     .label(t!("Word {n}", n = i + 1))
+                    .attr("data-secret", "")
                     .attr_if(bad, "aria-invalid", "true")
                     .attr_if(bad, "aria-description", t!("This isn’t one of the words"))
                     .css("border:0;background:none;width:100%;min-width:0;font:500 13px/18px var(--mono)")
                     .on(On::Input, move |a, c| {
-                        let typed: Vec<String> = c.text.split_whitespace().map(str::to_lowercase).collect();
+                        let mut typed: SecretWords =
+                            c.text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().into();
+                        // Words that were written down often have numbers or commas around them.
+                        if typed.len() > 1 {
+                            typed = typed
+                                .iter()
+                                .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()).to_owned())
+                                .filter(|w| !w.is_empty())
+                                .collect::<Vec<_>>()
+                                .into();
+                        }
                         let ends = c.text.ends_with(char::is_whitespace) && typed.len() == 1;
                         edit(a, &|w: &mut Vec<String>| {
                             if typed.len() > 1 {
                                 let from = if typed.len() >= w.len() { 0 } else { i };
-                                for (slot, t) in w[from..].iter_mut().zip(&typed) {
+                                for (slot, t) in w[from..].iter_mut().zip(typed.iter()) {
                                     slot.clone_from(t);
                                 }
                             } else {
@@ -1492,12 +1536,28 @@ pub fn word_entry(
         })))
 }
 
-pub fn words(list: &[String]) -> El<App> {
-    div("words").kids(
-        list.iter()
-            .enumerate()
-            .map(|(i, w)| span("").kid(Element::new("i", "").kid((i + 1).to_string())).kid(w.clone())),
-    )
+/// A code that nobody else may hear. Like [`words`], it is read once the keyboard is on it.
+pub fn secret(code: &str, label: String) -> El<App> {
+    div("").role("list").label(label).kid((!code.is_empty()).then(|| {
+        span("one")
+            .role("listitem")
+            .attr("tabindex", "0")
+            .label(code)
+            .kid(span("").attr("aria-hidden", "true").kid(code.to_owned()))
+    }))
+}
+
+/// Words that nobody else may hear. A screen reader would read plain text aloud as soon as the dialog opens, so they are a
+/// list to go through with the arrow keys instead.
+pub fn words(list: &[String], label: String) -> El<App> {
+    div("words").role("list").label(label).attr("data-grid", "").kids(list.iter().enumerate().map(|(i, w)| {
+        span("")
+            .role("listitem")
+            .attr("tabindex", "0")
+            .label(format!("{} {w}", i + 1))
+            .kid(Element::new("i", "").attr("aria-hidden", "true").kid((i + 1).to_string()))
+            .kid(span("").attr("aria-hidden", "true").kid(w.clone()))
+    }))
 }
 
 /// Which words are asked for.
@@ -1515,7 +1575,7 @@ pub fn lock_name(a: &App) -> String {
 /// A passphrase nobody can guess needs at least this many letters.
 pub const LONG: usize = 12;
 
-fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
+fn recovery(a: &App, step: u8, words: &[Secret; 3], pass: &str) -> El<App> {
     let pc = a.os.pc();
     if step == 2 {
         let own = !a.has_lock();
@@ -1552,12 +1612,12 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                     div("row in")
                         .css("gap:2px;padding:0 4px 0 12px;margin-top:6px")
                         .kid(
-                            bare_input(pass, t!("Four or more random words"), t!("Passphrase")).attr("id", "first").on(
-                                On::Input,
-                                |a, c| {
-                                    dlg!(a, Dlg::Recovery { pass, .. } => pass.clone_from(&c.text));
-                                },
-                            ),
+                            bare_input(pass, t!("Four or more random words"), t!("Passphrase"))
+                                .attr("id", "first")
+                                .attr("data-secret", "")
+                                .on(On::Input, |a, c| {
+                                    dlg!(a, Dlg::Recovery { pass, .. } => *pass = c.text.clone().into());
+                                }),
                         )
                         .kid(pass.is_empty().then(|| {
                             btn("s g", t!("Suggest one")).click(|a, _| {
@@ -1588,14 +1648,14 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                 "Write these 24 words on paper, in order. They bring you back if you lose this {pc}, and Warble can’t show them again.",
                 pc = pc
             ))
-            .kid(self::words(&a.seed).cls("box").css("margin-top:6px"))
+            .kid(self::words(&a.seed, t!("Your recovery code")).cls("box").css("margin-top:6px"))
             .kid(
                 div("row t3 sm")
                     .css("gap:7px")
                     .kid(ic("eye-off", 14.0))
                     .kid(t!("Hidden while you share your screen")),
             );
-        return Foot::new().no(t!("Later")).left(Some(copy_secret(a.seed.join(" "), t!("Copy"), "g"))).ok(
+        return Foot::new().no(t!("Later")).left(Some(copy_secret(Secret::new(a.seed.join(" ")), t!("Copy"), "g"))).ok(
             d,
             t!("I wrote them down"),
             |a, c| {
@@ -1614,15 +1674,16 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
             .css("gap:12px;position:relative")
             .kid(label("t2").css("width:66px;flex:none;white-space:nowrap").kid(t!("Word {n}", n = i + 1)))
             .kid(
-                input("in", words[j].clone(), "")
+                input("in", words[j].as_str(), "")
                     .cls_if(bad, "bad")
                     .attr_if(bad, "aria-invalid", "true")
+                    .attr("data-secret", "")
                     .attr("id", if j == 0 { "first".to_owned() } else { format!("check{j}") })
                     .label(t!("Word {n}", n = i + 1))
                     .attr_if(bad, "aria-description", t!("This isn’t the right word"))
                     .css("font-family:var(--mono);font-size:13.5px")
                     .on(On::Input, move |a, c| {
-                        dlg!(a, Dlg::Recovery { words, .. } => words[j].clone_from(&c.text));
+                        dlg!(a, Dlg::Recovery { words, .. } => words[j] = c.text.clone().into());
                     }),
             )
             .kid(span("okt").css("position:absolute;right:11px;top:10px").kid(ok.then(|| ic("check", 16.0))))
@@ -1654,7 +1715,7 @@ fn lock(why: &str, pass: &str, bad: bool) -> El<App> {
                     .label(t!("Passphrase"))
                     .field(|f| f.secret = true)
                     .on(On::Input, |a, c| {
-                        dlg!(a, Dlg::Lock { pass, bad, .. } => { pass.clone_from(&c.text); *bad = false; });
+                        dlg!(a, Dlg::Lock { pass, bad, .. } => { *pass = c.text.clone().into(); *bad = false; });
                     }),
                 |a, c| a.try_unlock(c),
             ))
@@ -1693,14 +1754,11 @@ fn link_device(a: &App, step: u8, as_words: bool, typed: &str) -> El<App> {
             .sub(t!("Your other device is showing them now. If it isn’t, press Cancel."))
             .kid(div("").css("padding:10px 0 2px").kid(digits(typed, |a, c, v| a.type_digits(c, v))))
             .foot(span("f1"))
-            .foot(btn("", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::StopLinking);
-                a.shut();
-            }))
+            .foot(btn("", t!("Cancel")).click(|a, _| a.shut()))
             .show();
     }
     let show = if as_words {
-        words(&a.link_words).css("width:100%;padding:12px 26px")
+        words(&a.link_words, t!("Link a device")).css("width:100%;padding:12px 26px")
     } else {
         qr(a.qr(&a.link_words.join(" ")), 184.0)
     };
@@ -1730,7 +1788,7 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
     dialog(t!("Remove {name}?", name = name), 440.0)
         .sub(t!("It’s signed out and gets nothing new. If it was stolen, reset your identity instead."))
         .foot(btn("g", t!("It was stolen")).click(|a, c| {
-            a.ask(c, Dlg::Reset { words: vec![String::new(); 24] });
+            a.ask(c, Dlg::Reset { words: vec![String::new(); 24].into() });
         }))
         .foot(span("f1"))
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
@@ -1789,7 +1847,7 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                 &pass.is_some(),
                 vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
                 t!("Unlock it with"),
-                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
+                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(Secret::default)),
             ))
         }));
     let d =
@@ -1822,9 +1880,10 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                         .kid(
                             bare_input(p, t!("Passphrase"), t!("Passphrase"))
                                 .attr("id", "first")
+                                .attr("data-secret", "")
                                 .field(|f| f.secret = !see)
                                 .on(On::Input, |a, c| {
-                                    dlg!(a, Dlg::Export { pass, .. } => *pass = Some(c.text.clone()));
+                                    dlg!(a, Dlg::Export { pass, .. } => *pass = Some(c.text.clone().into()));
                                 }),
                         )
                         .kid(end),
@@ -1878,9 +1937,10 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
                     .attr_if(bad, "aria-invalid", "true")
                     .attr("id", "first")
                     .label(name)
+                    .attr("data-secret", "")
                     .field(|f| f.secret = secret)
                     .on(On::Input, |a, c| {
-                        dlg!(a, Dlg::Import { pass, bad, .. } => { pass.clone_from(&c.text); *bad = false; });
+                        dlg!(a, Dlg::Import { pass, bad, .. } => { *pass = c.text.clone().into(); *bad = false; });
                     }),
                 |a, _| a.import(),
             ))
@@ -1942,7 +2002,7 @@ fn new_emoji(a: &App, room: &Id, name: &str, of: &Portrait) -> El<App> {
 }
 
 fn old(a: &App, room: &Id) -> El<App> {
-    let who = a.chat(room).and_then(|c| c.old.clone()).map(|u| a.name(&u)).unwrap_or_default();
+    let who = a.chat(room).and_then(|c| c.old.clone()).map(|u| a.name_in(&u, room)).unwrap_or_default();
     let r = room.clone();
     let d = dialog(t!("{name}’s Warble is too old", name = who), 440.0).sub(t!(
         "The room is ready to move to a newer version, but {name} hasn’t updated for 30 days. If you move now, {name} has to update before coming back. Nothing is lost.",
@@ -1966,7 +2026,12 @@ fn quit(a: &App) -> El<App> {
         t!("Friends can’t reach you until you open it again.")
     };
     let file = a.giving.then(|| t!("You’re still sending a file. It goes on once you open Warble again."));
-    let text = [Some(text), file].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let wait = match a.chats.values().map(|c| c.waiting).sum() {
+        0 => None,
+        1 => Some(t!("1 message is still waiting. It can’t go out while Warble is closed.")),
+        n => Some(t!("{n} messages are still waiting. They can’t go out while Warble is closed.", n = n)),
+    };
+    let text = [Some(text), wait, file].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let keep = match a.os {
         Os::Windows => t!("Keep it in the tray"),
         Os::Mac => t!("Keep it in the menu bar"),

@@ -3,9 +3,10 @@
 
 //! Writing, answering and changing messages, and what is in them.
 
+use warble_sync::log::TEXT;
 use warble_ui::{Ask, Cx, Key};
 
-use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
+use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, View, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
@@ -102,6 +103,7 @@ impl App {
         // The buttons are not part of the box, so its selection comes from what is known here.
         let r = if c.sel.is_empty() { self.selected.clone() } else { c.sel.clone() };
         let r = if text.get(r.clone()).is_some() { r } else { text.len()..text.len() };
+        let r = if (a, b) == format::ITALIC { format::whole_words(&text, r) } else { r };
         let (new, r) = format::mark(&text, r, a, b);
         self.draft(new);
         (self.sel, self.selected) = (!r.is_empty(), r.clone());
@@ -159,13 +161,41 @@ impl App {
         c.take();
     }
 
+    /// A key in the box that changes a message. They do what they do in the message box.
+    pub fn edit_key(&mut self, c: &mut Cx) {
+        let marks = match c.key() {
+            Some(Key::Enter) if c.mods.main() || self.prefs.enter_sends && !c.mods.shift => {
+                self.save_edit(c);
+                return c.take();
+            }
+            Some(Key::Escape) => {
+                self.stop_edit(c);
+                return c.take();
+            }
+            _ if c.sel.is_empty() => return,
+            _ if c.is("Ctrl+B") => format::BOLD,
+            _ if c.is("Ctrl+I") => format::ITALIC,
+            _ => return,
+        };
+        let chat = self.cur.clone();
+        if let Some((_, text)) = &mut self.chat_mut(&chat).edit
+            && text.get(c.sel.clone()).is_some()
+        {
+            let r = if marks == format::ITALIC { format::whole_words(text, c.sel.clone()) } else { c.sel.clone() };
+            let (new, r) = format::mark(text, r, marks.0, marks.1);
+            *text = new;
+            c.ask(Ask::Select("edit".into(), r));
+        }
+        c.take();
+    }
+
     /// Takes the offer that is picked above the message box.
     pub fn take_offer(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let text = self.chat(&id).map(|c| c.draft.clone()).unwrap_or_default();
         let caret = self.caret.min(text.len());
         let (at, put) = match offer(self, &id) {
-            Offer::People(at, l) => (at, format!("@{} ", self.name(&l[self.hi % l.len()]))),
+            Offer::People(at, l) => (at, format!("@{} ", self.name_in(&l[self.hi % l.len()], &id))),
             Offer::Emoji(at, l) => (at, format!("{} ", l[self.hi % l.len()].0)),
             Offer::Commands(l) => {
                 let (bot, x) = l[self.hi % l.len()].clone();
@@ -282,7 +312,7 @@ impl App {
     pub fn post(&mut self, c: &mut Cx) {
         let id = self.cur.clone();
         let conv = self.chat(&id).cloned().unwrap_or_default();
-        let text = if format::is_empty(&conv.draft) { "" } else { conv.draft.trim() }.to_owned();
+        let text = if format::is_empty(&conv.draft) { "" } else { warble_core::bare(&conv.draft) }.to_owned();
         if text.is_empty() && conv.files.is_empty() {
             return;
         }
@@ -331,10 +361,30 @@ impl App {
         c.ask(Ask::ScrollEnd("messages".into()));
     }
 
+    /// Whether files that are dropped on a window can go into the message box. It isn't always there, and nothing goes
+    /// into it while a dialog is in front.
+    pub fn takes_files(&self, window: &str) -> bool {
+        let form = self.form.as_ref().is_some_and(|f| f.chat == self.cur);
+        window == "main" && self.view == View::App && self.dlg.is_none() && !form && !self.is_closed(&self.cur)
+    }
+
     /// Adds files to the message box.
     pub fn attach(&mut self, id: &Id, files: Vec<Pending>) {
         if self.chat(id).is_some() || self.room(id).is_some() {
             self.chat_mut(id).files.extend(files);
+        }
+    }
+
+    /// A browser gives a file another name until all of it is there. It can be sent, but it won't be of much use.
+    pub fn half_there(&mut self, files: &[std::path::PathBuf]) {
+        const ENDS: [&str; 4] = ["crdownload", "part", "partial", "opdownload"];
+        let half = |f: &&std::path::PathBuf| {
+            let end = f.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            ENDS.contains(&&*end)
+        };
+        if let Some(f) = files.iter().find(half) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            self.toast(t!("{name} is still being downloaded", name = name)).icon = Some("circle-alert");
         }
     }
 
@@ -365,12 +415,23 @@ impl App {
 
     pub fn save_edit(&mut self, c: &mut Cx) {
         let chat = self.cur.clone();
-        let Some((msg, text)) = self.chat_mut(&chat).edit.take() else { return };
-        let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
+        let Some((msg, was)) = self.chat_mut(&chat).edit.take() else { return };
+        let text = emoji::fill(warble_core::bare(&was), &self.own_emoji(&chat));
+        let long = text.chars().count();
+        if long > TEXT {
+            self.chat_mut(&chat).edit = Some((msg, was));
+            self.toast(t!("One message can have {most} characters, and this has {long}.", most = TEXT, long = long))
+                .bad = true;
+            return c.focus("edit");
+        }
         c.focus("composer");
-        if text.is_empty() {
+        // Without its words, a message with a picture or a file is still one.
+        let more = |m: &Msg| m.files.iter().any(|f| !matches!(f, Att::Link(_)));
+        let blank = format::is_empty(&text);
+        if blank && !self.chat(&chat).and_then(|c| c.msg(&msg)).is_some_and(more) {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });
         }
+        let text = if blank { String::new() } else { text };
         let Some(m) = self.chat_mut(&chat).msg_mut(&msg) else { return };
         if m.text != text {
             let new_link = crate::format::first_link(&m.text) != crate::format::first_link(&text);
@@ -469,11 +530,11 @@ impl App {
         emoji::groups()
     }
 
-    /// Whether a text names you.
-    pub fn names_me(&self, chat: &Id, text: &str) -> bool {
+    /// What you are called in a chat.
+    pub fn own_names(&self, chat: &Id) -> Vec<String> {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        let names: Vec<String> = self.own_name().into_iter().chain(nick).collect();
-        crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
+        let everyone = self.room(chat).map(|_| format::EVERYONE.to_owned());
+        self.own_name().into_iter().chain(nick).chain(everyone).collect()
     }
 
     /// When something was said: just now, or the time.
@@ -483,7 +544,7 @@ impl App {
 
     /// Opens a chat at one message and lights it up for a moment.
     pub fn jump(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
-        if self.cur != *chat || self.view != crate::app::View::App {
+        if self.cur != *chat || self.view != View::App {
             self.go(chat);
         }
         let known = self.chat(chat).and_then(|x| x.msgs.iter().rev().position(|m| m.id == *msg));
@@ -492,23 +553,31 @@ impl App {
                 (self.seek, self.shown) = (None, self.shown.max(back + 40));
                 self.hit = Some((msg.clone(), self.now + 2.2));
                 c.ask(Ask::ScrollTo(format!("m-{msg}")));
+                // Whoever has no mouse goes on from there, and a screen reader reads it.
+                if c.keyboard {
+                    self.asks.push(Ask::Focus(format!("m-{msg}"), false));
+                }
             }
             None => {
                 self.seek = Some((chat.clone(), Some(msg.clone())));
+                self.seek_keys = c.keyboard;
                 self.send(Cmd::Around { chat: chat.clone(), msg: msg.clone() });
             }
         }
     }
 
     /// The start of what is loaded came into view.
-    pub fn older(&mut self, chat: &Id) {
+    pub fn older(&mut self, chat: &Id) -> bool {
         let shown = self.shown;
-        let Some(c) = self.chats.get_mut(chat) else { return };
+        let Some(c) = self.chats.get_mut(chat) else { return false };
         if shown < c.msgs.len() {
-            self.shown += SHOWN;
+            // Only a few at a time, as all of them would take longer than one picture stays on the screen.
+            self.shown += 24;
+            return true;
         } else if c.more && !std::mem::replace(&mut c.asked, true) {
             self.send(Cmd::Older(chat.clone()));
         }
+        false
     }
 
     /// The end of what is loaded came into view.
@@ -543,6 +612,9 @@ impl App {
                 self.shown = self.shown.max(back + 40);
                 self.hit = Some((m.clone(), self.now + 2.2));
                 self.asks.push(Ask::ScrollTo(format!("m-{m}")));
+                if std::mem::take(&mut self.seek_keys) {
+                    self.asks.push(Ask::Focus(format!("m-{m}"), false));
+                }
             }
             _ => self.seek = Some((at, msg)),
         }
@@ -561,7 +633,6 @@ impl App {
     pub fn copy_picture(&mut self, chat: &Id, msg: &Id, at: usize) {
         if self.file_of(chat, msg, at).and_then(|f| f.picture.as_ref()).is_some() {
             self.send(Cmd::CopyPicture { chat: chat.clone(), msg: msg.clone(), at });
-            self.toast(t!("Copied")).icon = Some("check");
         }
     }
 

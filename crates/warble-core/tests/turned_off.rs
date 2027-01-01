@@ -33,7 +33,9 @@ fn an_invite_that_is_off_shows_no_address() {
     let (with, without) = (alice.make_room("With relays"), alice.make_room("Without"));
     alice.send(Cmd::Room { room: without, what: RoomSet::Relays(false) });
     alice.until("it has none", |p| !p.rooms[&without].settings.relays);
-    let doors = [with, without].map(|r| RoomLink::read(&alice.invite(r, false)).unwrap().leads()[0]);
+    let links = [with, without].map(|r| RoomLink::read(&alice.invite(r, false)).unwrap());
+    assert_eq!(links.each_ref().map(|l| l.no_public), [false, true], "whoever knocks knows whether to try the relays");
+    let doors = links.map(|l| l.leads()[0]);
     for d in doors {
         assert!(turns(d, true), "a link that is on leads to her");
     }

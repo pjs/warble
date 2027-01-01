@@ -35,7 +35,13 @@ pub fn note(a: &App, u: &str, fit: bool) -> El<App> {
 pub fn bot_tag(a: &App, u: &str, short: bool) -> Option<El<App>> {
     a.person(u).bot.as_ref()?;
     let whose = bots::owner(a, u);
-    Some(if short { span("chip").tip(whose).kid(t!("Bot")) } else { span("chip").kid(whose) })
+    Some(if short { span("chip").tip(whose).kid(t!("Bot")) } else { span("chip own").kid(span("el").kid(whose)) })
+}
+
+/// Someone you met only now whose name looks like that of someone you know. Every list of people shows it, so that
+/// nobody takes one for the other.
+pub fn new_tag(a: &App, u: &str) -> Option<El<App>> {
+    a.person(u).fresh.then(|| span("chip w").tip(t!("Same name as someone else")).kid(t!("New")))
 }
 
 /// Setting your own: type a line and press Enter, or pick a common one. It clears itself after an hour unless you say
@@ -117,11 +123,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     // An admin can't touch the owner, nor another admin unless they own the room.
     let own_role = room.and_then(|r| a.role(r, ME)).unwrap_or_default();
     let over = role.is_some() && !me && own_role > Role::Member && role < Some(own_role);
-    let fresh = p.fresh;
     let name = room.map_or_else(|| p.name.clone(), |r| a.name_in(u, r));
 
-    let mark =
-        if p.blocked { Some(span("chip w").kid(t!("Blocked"))) } else { fresh.then(|| span("chip w").kid(t!("New"))) };
+    let mark = if p.blocked { Some(span("chip w").kid(t!("Blocked"))) } else { new_tag(a, u) };
     let status = if me {
         t!("Online")
     } else if p.asked {
@@ -151,7 +155,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
                 .kid(
                     div("row b6")
                         .css("gap:5px;font-size:15px")
-                        .kid(span("el").kid(name))
+                        .kid(span("el").kid(name.clone()))
                         .kid(p.verified.then(|| {
                             span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 16.0))
                         }))
@@ -191,7 +195,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     };
     if p.blocked {
         let who = u.clone();
-        e = e.kid(div("pbl").kid(t!("You don’t see or hear {name} anywhere.", name = p.name))).kid(
+        e = e.kid(div("pbl").kid(t!("You don’t see or hear {name} anywhere.", name = name))).kid(
             div("row")
                 .css("padding:0 8px 8px")
                 .kid(btn("s f1", t!("Unblock")).click(move |a, _| a.unblock(&who, false))),
@@ -211,14 +215,14 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             div("")
                 .css("padding:2px 8px 8px")
                 .kid(div("row sm").css("justify-content:space-between").kid(span("t2").kid(t!("Volume"))).kid(reset))
-                .kid(slide(v as f32, (0.0, 200.0), t!("Volume for {name}", name = p.name), move |a, x| {
+                .kid(slide(v as f32, (0.0, 200.0), t!("Volume for {name}", name = name), move |a, x| {
                     a.set_volume(&u2, x as u32);
                 }))
                 .kid(
                     div("row sm")
                         .css("justify-content:space-between;margin-top:10px")
                         .kid(span("t2").kid(t!("Mute for me")))
-                        .kid(sw(p.hush, t!("Mute {name} for me", name = p.name), move |a, on| a.set_hush(&u3, on))),
+                        .kid(sw(p.hush, t!("Mute {name} for me", name = name), move |a, on| a.set_hush(&u3, on))),
                 ),
         );
     }
@@ -275,7 +279,7 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             .unwrap_or_default();
         for side in to {
             let place = if side.is_empty() { room_name.clone() } else { side.to_string() };
-            let (u, r, person) = (u.clone(), at.room.clone(), p.name.clone());
+            let (u, r, person) = (u.clone(), at.room.clone(), name.clone());
             e = e.kid(line("move-right", t!("Move to {name}", name = place)).key(format!("move {side}")).click(
                 move |a, _| {
                     a.move_to(&u, &r, &side);
@@ -286,12 +290,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
         }
     }
     if let (true, Some(r)) = (over, room) {
-        if fresh {
+        if p.fresh {
             let u = u.clone();
-            e = e.kid(line("check", t!("Clear the New mark")).click(move |a, _| {
-                a.edit(&u).fresh = false;
-                a.menu = None;
-            }));
+            e = e.kid(line("check", t!("Clear the New mark")).click(move |a, _| a.allow_same_name(&u)));
         }
         if p.bot.is_none() {
             let (u, r, is) = (u.clone(), r.clone(), role == Some(Role::Admin));
@@ -381,11 +382,13 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
         let up = a.up(u);
         let doing = if p.bot.is_some() {
             bots::owner(a, u)
+        } else if p.fresh {
+            // Nothing they write about themselves may hide this.
+            t!("Same name as someone else")
         } else if !up {
             a.last_seen(u)
         } else {
-            let n = a.note_of(u);
-            if n.is_empty() && p.fresh { t!("Same name as someone else") } else { n }
+            a.note_of(u)
         };
         let role = match role {
             Role::Owner => Some(t!("Owner")),

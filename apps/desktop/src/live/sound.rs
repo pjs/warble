@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use warble_core::media::{Frame, Hub, Kind as Sort, Sink};
 use warble_crypto::Hash;
 use warble_media::Speaker;
-use warble_screen::code::{PLAYS, Plays};
+use warble_screen::code::{PLAYS, PLAYS_AV1, Plays};
 use warble_screen::{Asked, Look, Packet, Player, Shown};
 use warble_ui::el::{self, Video};
 use warble_ui::window::Waker;
@@ -28,6 +28,8 @@ pub struct Phone {
     voice: Arc<Voice>,
     wake: Waker<Wake>,
     players: Mutex<HashMap<Hash, Player>>,
+    /// Whose AV1 has stopped a decoder. They only get asked for H.264 until Warble starts again.
+    refused: Mutex<HashSet<Hash>>,
     /// How loud the streams of people are.
     loud: Mutex<HashMap<Hash, f32>>,
     /// The people who are elsewhere in the same room, and how loud they are.
@@ -52,6 +54,7 @@ impl Phone {
             voice,
             wake,
             players: Mutex::default(),
+            refused: Mutex::default(),
             loud: Mutex::default(),
             beside: Mutex::default(),
             under: AtomicU32::new(0),
@@ -68,8 +71,14 @@ impl Phone {
         if let Some(p) = l.get(who) {
             return Some(Arc::new(Screen(p.look())));
         }
-        let wake = self.wake.clone();
-        let p = Player::with(move || wake.paint()).map_err(|e| log::warn!("a stream can't be shown: {e}")).ok()?;
+        let (wake, first) = (self.wake.clone(), AtomicBool::new(true));
+        // With the first picture, what stood in its place goes as well.
+        let new =
+            move || if first.swap(false, Relaxed) { wake.wake(Wake::Do(Box::new(|_, _| ()))) } else { wake.paint() };
+        let p = Player::with(new).map_err(|e| log::warn!("a stream can't be shown: {e}")).ok()?;
+        if lock(&self.refused).contains(who) {
+            p.refuse();
+        }
         let look = p.look();
         l.insert(*who, p);
         Some(Arc::new(Screen(look)))
@@ -77,11 +86,14 @@ impl Phone {
 
     /// The formats this computer can play apart from H.264. It learns while it plays which ones are too much for it.
     pub fn plays(&self, who: &Hash) -> Plays {
-        lock(&self.players).get(who).map_or(PLAYS, Player::plays)
+        let refused = || if lock(&self.refused).contains(who) { PLAYS & !PLAYS_AV1 } else { PLAYS };
+        lock(&self.players).get(who).map_or_else(refused, Player::plays)
     }
 
     pub fn unwatch(&self, who: &Hash) {
-        lock(&self.players).remove(who);
+        if lock(&self.players).remove(who).is_some_and(|p| p.refuses()) {
+            lock(&self.refused).insert(*who);
+        }
     }
 
     pub fn set_loud(&self, who: &Hash, percent: u32) {
@@ -110,16 +122,16 @@ impl Line for Phone {
         self.hub.send_sound(sort(kind), level as u8, seq, packet);
     }
 
-    fn gain(&self, from: &From, kind: Kind) -> f32 {
+    fn gain(&self, from: &From, kind: Kind) -> Option<f32> {
         let d = Hash(*from);
-        let of = self.hub.gain(&d);
-        let who = self.hub.person(&d).unwrap_or(d);
-        match kind {
+        let (who, of) = self.hub.gain(&d)?;
+        let who = who.unwrap_or(d);
+        Some(match kind {
             // Someone you muted may still show something worth hearing.
-            Kind::Screen => lock(&self.loud).get(&who).copied().unwrap_or(0.7),
-            Kind::Voice if lock(&self.beside).contains(&who) => of * self.under.load(Relaxed) as f32 / 100.0,
+            Kind::Screen => self.loud.try_lock().ok()?.get(&who).copied().unwrap_or(0.7),
+            Kind::Voice if self.beside.try_lock().ok()?.contains(&who) => of * self.under.load(Relaxed) as f32 / 100.0,
             Kind::Voice | Kind::Room => of,
-        }
+        })
     }
 }
 

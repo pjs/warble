@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 use warble_crypto::hybrid::Public;
 use warble_crypto::mls::{Group, State, Ticket, package_device};
-use warble_crypto::{Hash, Result, media, pack, random};
+use warble_crypto::{Hash, Result, media, pack, random, seal};
 
 use crate::members::List;
 use crate::room::Me;
@@ -116,9 +116,13 @@ pub struct CallCx<'a> {
 
 /// A device that isn't heard from for this long is taken out.
 const SILENT: i64 = 10_000;
+/// How much longer it may be silent if a link to it has just begun, so that it isn't taken out right before it is heard.
+const FRESH: i64 = 2000;
 /// A device that isn't heard from for this long shows as reconnecting.
 const QUIET: i64 = 3000;
 const BEAT: i64 = 1500;
+/// After a link began, the next sign of life comes this long after the last one. Many links may begin at once.
+const SOONER: i64 = 300;
 const TURN: i64 = 1000;
 /// Whoever wants to come in asks again after this long, or later when an answer takes long. Every question that is answered
 /// changes the keys for everyone.
@@ -155,6 +159,8 @@ const LONGEST: i64 = 30_000;
 /// counts.
 const LEAP: i64 = 5000;
 const STEP: i64 = 1000;
+/// Whoever stood still for longer than this may have been taken out meanwhile, without knowing it.
+const ASLEEP: i64 = SILENT - 2 * BEAT;
 /// A line can be late by more than this, but then it takes others who go on without it.
 const LATEST: i64 = 20_000;
 /// Those who find nobody inside don't all open the call at once. If two do, they find each other soon.
@@ -227,25 +233,32 @@ pub struct Call {
     asks_since: Option<i64>,
     question: Option<CallMsg>,
     /// Someone said that they let this device in, and until when that should be here.
-    promised: Option<i64>,
+    promised: Option<(i64, Hash)>,
     /// When someone inside was last heard from while this device wasn't, and how long it takes them to answer at most.
     alive: Option<i64>,
     wait: Option<i64>,
     /// Who is in it, the one who came first at the front.
     order: Vec<Hash>,
     heard: HashMap<Hash, i64>,
+    /// Those that a link began to since they were last heard from.
+    fresh: HashSet<Hash>,
     asks: HashMap<Hash, Ask>,
-    /// When each one asked the question that they came in with, by their own clock, and when they should have the answer.
-    asked: HashMap<Hash, (i64, i64)>,
+    /// When each one asked the question that they came in with, by their own clock, when they should have the answer, and who
+    /// gave it.
+    asked: HashMap<Hash, (i64, i64, Option<Hash>)>,
     gone: HashSet<Hash>,
     /// Who said goodbye lately: when, by their own clock, and when that came. A question from before may still be on its
     /// way.
     left: HashMap<Hash, (i64, i64)>,
     due: Option<i64>,
     beat: i64,
+    /// A link has begun since.
+    hurry: bool,
     /// The time when it was last used, and how much the clock was set back since the start. Without that, everything here
     /// would stand still until it is as late again.
     clock: (i64, i64),
+    /// This device stood still for a while, as when a PC sleeps. Who showed since that they still have the same keys.
+    woke: Option<HashSet<Hash>>,
     /// Someone else is about to change the keys to these numbers, so this device leaves it to them for a while.
     soon: Vec<Soon>,
     /// The keys of the devices in here. Whoever was just removed from the room may have changed the keys before they knew,
@@ -276,6 +289,8 @@ pub struct Call {
     apart: HashMap<Hash, (Hash, i64)>,
     /// Until then this device doesn't go over to the others.
     stay: i64,
+    /// The same after this device changed the keys by itself.
+    lead: i64,
     /// How often it went over to them lately, and when it did last.
     overs: (u32, i64),
     /// The names of the last few epochs.
@@ -313,13 +328,16 @@ impl Call {
             wait: None,
             order: vec![],
             heard: HashMap::new(),
+            fresh: HashSet::new(),
             asks: HashMap::new(),
             asked: HashMap::new(),
             gone: HashSet::new(),
             left: HashMap::new(),
             due: None,
             beat: now,
+            hurry: false,
             clock: (now, 0),
+            woke: None,
             soon: vec![],
             known: HashMap::new(),
             came: HashMap::new(),
@@ -333,6 +351,7 @@ impl Call {
             said: HashMap::new(),
             apart: HashMap::new(),
             stay: i64::MIN,
+            lead: i64::MIN,
             overs: (0, now),
             epochs: VecDeque::new(),
             passed: VecDeque::new(),
@@ -422,6 +441,28 @@ impl Call {
         }
     }
 
+    /// A link to this device has just begun. After a while without one, both would soon take each other out, so they say at
+    /// once that they are still here. Only what comes from them counts as a sign of life, and not the link.
+    pub fn linked(&mut self, device: &Hash) {
+        if self.order.contains(device) {
+            self.fresh.insert(*device);
+        }
+        self.hurry = true;
+        // What was on its way over the link before is lost, and the answer that lets someone in comes only once.
+        let has_any = self.where_at.get(device).is_some_and(|e| self.epochs.contains(e));
+        if self.order.contains(device) && !has_any {
+            self.let_in_again(device);
+        }
+        self.meet(*device);
+    }
+
+    /// Gives the keys once more to someone who was let in and hasn't shown yet that they have them.
+    fn let_in_again(&mut self, device: &Hash) {
+        let last =
+            self.kept.iter().rev().find(|(_, m)| matches!(m, CallMsg::Welcome { to, .. } if to.contains(device)));
+        self.out.extend(last.map(|(_, m)| CallOut::Send(Some(*device), m.clone())));
+    }
+
     pub fn take(&mut self) -> Vec<CallOut> {
         std::mem::take(&mut self.out)
     }
@@ -477,7 +518,11 @@ impl Call {
     fn steady<'a>(&mut self, cx: CallCx<'a>) -> CallCx<'a> {
         let (last, back) = self.clock;
         let mut back = back + (last - cx.now - back).max(0);
-        if cx.now + back - last > LEAP {
+        let leap = cx.now + back - last;
+        if leap > ASLEEP && self.group.is_some() {
+            self.woke = Some(HashSet::new());
+        }
+        if leap > LEAP {
             back = last + STEP - cx.now;
         }
         self.clock = (cx.now + back, back);
@@ -490,13 +535,24 @@ impl Call {
         Some((g.me(), g.media().ok()?))
     }
 
+    /// Seals something that only those in the call can open. It is open to them as long as the keys stay the same.
+    pub fn seal(&self, about: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
+        let k = self.group.as_ref()?.secret("warble call note", b"").ok()?;
+        Some(seal::seal(&k, about, plain))
+    }
+
+    pub fn open(&self, about: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let k = self.group.as_ref()?.secret("warble call note", b"").ok()?;
+        seal::open(&k, about, sealed).ok()
+    }
+
     pub fn at(&self, place: u32) -> Option<Hash> {
         self.group.as_ref()?.at(place)
     }
 
     /// The size and the name of this call, for telling which of two is to go on. The larger one does, then the lower.
     pub fn rank(&self) -> (std::cmp::Reverse<usize>, Hash) {
-        (std::cmp::Reverse(self.order.len()), self.id)
+        (std::cmp::Reverse(self.size() as usize), self.id)
     }
 
     /// Whether this device has something big about the call that others may ask for.
@@ -609,6 +665,7 @@ impl Call {
                     }
                     self.gone.remove(&by);
                     self.heard.insert(by, cx.now);
+                    self.fresh.remove(&by);
                     self.due.get_or_insert(cx.now);
                     // They wait a moment for a sign that anyone is in here.
                     if let Some(here) = self.here(cx) {
@@ -638,8 +695,8 @@ impl Call {
                     }
                 }
                 match &self.group {
-                    None if adds.contains(&cx.me.device) => {
-                        (self.promised, self.alive) = (Some(until), Some(cx.now));
+                    None if adds.contains(&cx.me.device) && cx.list.device(&by).is_some() => {
+                        (self.promised, self.alive) = (Some((until, by)), Some(cx.now));
                         self.with_me = adds;
                     }
                     _ => {}
@@ -675,6 +732,7 @@ impl Call {
                 }
                 if self.order.contains(&by) {
                     self.heard.insert(by, cx.now);
+                    self.fresh.remove(&by);
                     let was = self.where_at.insert(by, epoch);
                     if self.group.as_ref().is_some_and(|g| was == Some(g.epoch()) && epoch != g.epoch()) {
                         self.ahead.insert(by);
@@ -702,6 +760,9 @@ impl Call {
                     }
                     self.apart.remove(&by);
                     self.has_keys(&by);
+                    if let Some(w) = self.woke.as_mut().filter(|_| by != cx.me.device && self.order.contains(&by)) {
+                        w.insert(by);
+                    }
                     return Ok(());
                 }
                 // They are in another epoch of the same call. For a moment that is normal, but not for someone who is alone
@@ -729,11 +790,15 @@ impl Call {
                 }
                 let on_its_way = self.soon.iter().any(|s| s.count <= count && cx.now < s.until);
                 let theirs = (std::cmp::Reverse(size), std::cmp::Reverse(count), epoch);
-                let mine = (std::cmp::Reverse(self.order.len() as u32), std::cmp::Reverse(g.count()), g.epoch());
+                let mine = (std::cmp::Reverse(self.size()), std::cmp::Reverse(g.count()), g.epoch());
                 // Whoever was here and has gone on is right, even if they are fewer. Usually the change is just late.
                 let larger = theirs < mine;
                 let late = if larger { 0 } else { SILENT };
-                if cx.now - since >= wait + late && cx.now > self.stay && !on_its_way && (ahead || larger) {
+                if cx.now - since >= wait + late
+                    && cx.now > self.stay.max(self.lead)
+                    && !on_its_way
+                    && (ahead || larger)
+                {
                     info!("call {}: goes over to those with keys {count}", self.id.short());
                     self.overs = (often + 1, cx.now);
                     self.apart.clear();
@@ -786,8 +851,13 @@ impl Call {
 
     fn here(&self, cx: CallCx) -> Option<CallMsg> {
         let g = self.group.as_ref()?;
-        let size = self.order.len() as u32;
-        Some(CallMsg::Here { by: cx.me.device, time: cx.now, count: g.count(), epoch: g.epoch(), size })
+        Some(CallMsg::Here { by: cx.me.device, time: cx.now, count: g.count(), epoch: g.epoch(), size: self.size() })
+    }
+
+    /// How many are in here, as far as this device can know. After it slept, those who went on without it don't count, or
+    /// all of them would leave their call for the one that it remembers.
+    fn size(&self) -> u32 {
+        self.woke.as_ref().map_or(self.order.len(), |w| 1 + w.len()) as u32
     }
 
     /// Takes the changes that came before the one they follow.
@@ -897,20 +967,26 @@ impl Call {
         });
         let Some((g, asked)) = joined else { return };
         let Some(by) = g.let_in() else { return };
+        // If two opened the call anew at once, the larger one goes on. Everyone has to choose in the same way, or some end up
+        // with someone who has gone over to the other one.
+        let size = |g: &Group| std::cmp::Reverse(g.members().len());
+        let rank = |g: &Group| (size(g), std::cmp::Reverse(g.count()), g.epoch());
         // Two may have let it in at the same moment, or the same one did it again after going back.
         if let (Some(old), Some((was, then))) = (&self.group, &self.by) {
             let later = g.count() > old.count() && (asked > *then || by == *was);
-            if !later && !is_before(&self.order, &by, was) {
+            let first = if self.order.first() == order.first() {
+                is_before(&self.order, &by, was)
+            } else {
+                rank(&g) < rank(old)
+            };
+            if !later && !first {
                 return;
             }
-        } else if let Some(old) = self.group.as_ref().filter(|_| !self.anew) {
-            // It had opened the call by itself, because it heard from nobody. The larger one goes on.
-            let size = |g: &Group| std::cmp::Reverse(g.members().len());
-            if (size(old), std::cmp::Reverse(old.count()), old.epoch())
-                < (size(&g), std::cmp::Reverse(g.count()), g.epoch())
-            {
-                return;
-            }
+        } else if let Some(old) = self.group.as_ref().filter(|_| !self.anew)
+            && rank(old) < rank(&g)
+        {
+            // It had opened the call by itself, because it heard from nobody.
+            return;
         }
         self.group = Some(g);
         self.by = Some((by, asked));
@@ -924,22 +1000,23 @@ impl Call {
     fn now_in(&mut self, cx: CallCx, order: Vec<Hash>, on: bool, adds: &[Hash]) {
         let Some(g) = &self.group else { return };
         (self.asks_since, self.question, self.anew) = (None, None, false);
-        self.promised = None;
+        (self.promised, self.woke) = (None, None);
         let count = g.count();
         let takes = self.soon.iter().find(|s| s.count == count).map_or(0, |s| s.takes);
         self.soon.retain(|s| s.count > count);
-        let inside: Vec<Hash> = g.members().into_iter().map(|(_, d)| d).collect();
+        let inside: Vec<Hash> = g.members().iter().map(|(_, d)| *d).collect();
         // The order is only a matter of whose turn it is, so what the group itself says about who is in it counts.
         let mut new: Vec<Hash> = order.into_iter().filter(|d| inside.contains(d)).collect();
         new.dedup();
         new.extend(inside.iter().filter(|d| !new.contains(d)).copied().collect::<Vec<_>>());
+        let by = if on { self.before.back().map(|b| b.by) } else { self.by.map(|(by, _)| by) };
         for d in &new {
             // Someone who gave their keys up asks again, though they are still in here. A change that was on its way before
             // that is no answer.
             if adds.contains(d)
                 && let Some(a) = self.asks.remove(d)
             {
-                self.asked.insert(*d, (a.time, cx.now + takes));
+                self.asked.insert(*d, (a.time, cx.now + takes, by));
             }
             // While this device was outside, it didn't note who was still there. Nobody counts as silent for that.
             if !self.order.contains(d) || !self.heard.contains_key(d) {
@@ -950,6 +1027,7 @@ impl Call {
         self.known.extend(new.iter().filter_map(|d| Some((*d, cx.list.device(d)?.key.clone()))));
         self.last_word.retain(|d| new.contains(d));
         self.heard.retain(|d, _| new.contains(d));
+        self.fresh.retain(|d| new.contains(d));
         self.gone.retain(|d| new.contains(d));
         self.asked.retain(|d, _| new.contains(d));
         self.apart.clear();
@@ -1033,7 +1111,11 @@ impl Call {
                 None => self.asks_since.is_some_and(|t| cx.now - t > self.wait.unwrap_or(LEFT) + 2 * lag + turn),
                 Some(t) => cx.now - t > LEFT.max(self.wait.unwrap_or(0)) + 2 * lag + turn,
             };
-            let promised = self.promised.is_some_and(|t| cx.now < t);
+            if self.promised.take_if(|(_, by)| cx.list.device(by).is_none()).is_some() {
+                // Whoever was about to let this device in was removed from the room, so someone else has to.
+                return self.ask(cx, None, None);
+            }
+            let promised = self.promised.is_some_and(|(t, _)| cx.now < t);
             if !promised && (empty || self.asks_since.is_some_and(|t| cx.now - t > SILENT + patience + lag)) {
                 let who = if empty { "nobody is inside" } else { "nobody lets this device in" };
                 info!("call {}: {who}, so it is opened anew. {} more ask", self.id.short(), self.asks.len());
@@ -1051,8 +1133,8 @@ impl Call {
             }
             return Ok(());
         }
-        if cx.now - self.beat >= BEAT {
-            self.beat = cx.now;
+        if cx.now - self.beat >= if self.hurry { SOONER } else { BEAT } {
+            (self.beat, self.hurry) = (cx.now, false);
             if let Some(m) = self.here(cx) {
                 self.send(None, m);
             }
@@ -1062,8 +1144,8 @@ impl Call {
             let late = self.late.get(d).copied().unwrap_or(0).min(LATEST);
             // Someone who was just let in says nothing until they have the answer.
             let came_in = self.asked.get(d).map(|a| a.1);
-            let silent =
-                self.heard.get(d).is_some_and(|t| cx.now - came_in.max(Some(*t)).unwrap_or(*t) > SILENT + 3 * late);
+            let long = SILENT + 3 * late + if self.fresh.contains(d) { FRESH } else { 0 };
+            let silent = self.heard.get(d).is_some_and(|t| cx.now - came_in.max(Some(*t)).unwrap_or(*t) > long);
             *d != me && (self.gone.contains(d) || silent || cx.list.device(d).is_none())
         };
         let remove: Vec<Hash> = self.order.iter().filter(|d| dead(d)).copied().collect();
@@ -1071,7 +1153,11 @@ impl Call {
         // Whoever asks again right after they came in may just not have had the answer yet. As long as they ask for the same
         // reason, they can use it whenever it comes.
         let again = |d: &Hash, a: &Ask| {
-            let Some((time, came_in)) = self.asked.get(d).filter(|_| self.order.contains(d)) else { return false };
+            let Some((time, came_in, by)) = self.asked.get(d).filter(|_| self.order.contains(d)) else { return false };
+            // An answer from someone who was removed from the room since is worth nothing to those who don't have it yet.
+            if by.is_some_and(|by| cx.list.device(&by).is_none()) {
+                return false;
+            }
             let slow = if self.slow.contains(d) { SLOW } else { 0 };
             let late = 3 * self.late.get(d).copied().unwrap_or(0).min(LATEST);
             a.since <= *time && cx.now < came_in + ANSWER + late + slow
@@ -1169,7 +1255,7 @@ impl Call {
         self.asks = asks;
         for (d, Ask { package, time, .. }) in <HashMap<Hash, Ask> as IntoIterator>::into_iter(ready) {
             let Some(p) = package else { continue };
-            self.asked.insert(d, (time, cx.now));
+            self.asked.insert(d, (time, cx.now, Some(cx.me.device)));
             if matches!(package_device(&p, &keys), Ok(x) if x == d) {
                 // One who lost their keys comes in anew.
                 if self.order.contains(&d) && !remove.contains(&d) {
@@ -1202,10 +1288,12 @@ impl Call {
         let takes = self.takes(&inside) * size(Some(&made.commit)) + self.takes(&adds) * size(made.welcome.as_ref());
         let takes = (takes / PACE).min(LONGEST);
         self.busy = cx.now + takes.min(SLOW);
-        // The others are about to follow, so this device doesn't go over to where they still are.
-        self.stay = self.stay.max(cx.now + UNDO + self.patience() + 2 * takes);
+        // The others are about to follow, so this device doesn't go over to where they still are. If it is alone now, nobody
+        // follows.
+        let lead = cx.now + UNDO + self.patience() + 2 * takes;
+        self.lead = if order.len() > 1 { self.lead.max(lead) } else { i64::MIN };
         for d in &adds {
-            if let Some((_, until)) = self.asked.get_mut(d) {
+            if let Some((_, until, _)) = self.asked.get_mut(d) {
                 *until += takes;
             }
         }
@@ -1232,6 +1320,7 @@ impl Call {
         }
         for d in &remove {
             self.heard.remove(d);
+            self.fresh.remove(d);
             self.gone.remove(d);
         }
         self.now_in(cx, order, true, &adds);

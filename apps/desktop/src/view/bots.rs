@@ -5,11 +5,14 @@
 
 use std::rc::Rc;
 
+use warble_core::is_blank;
+use warble_sync::plain::plain;
 use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
-use super::dialogs::{Foot, copy, dialog, enter};
-use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
+use super::chat::{Called, text};
+use super::dialogs::{Foot, copy, copy_secret, dialog, enter, secret};
+use super::parts::{btn, btn_i, ib, pick_at, seg, with_key};
 use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
 use crate::app::{App, Choose, Form, Item, Os};
@@ -95,7 +98,14 @@ fn people(a: &App, chat: &str) -> Vec<(String, String)> {
         Some(u) => vec![ME.into(), u],
         None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
     };
-    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name_in(&u, chat))).collect();
+    let mut all: Vec<(String, String)> = all
+        .into_iter()
+        .map(|u| {
+            let name = a.name_in(&u, chat);
+            let name = if a.person(&u).fresh { format!("{name} ({})", t!("New")) } else { name };
+            (u.to_string(), name)
+        })
+        .collect();
     all.sort_by_cached_key(|x| warble_core::by_name(&x.1));
     all
 }
@@ -110,7 +120,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
             // What may be left out can also be taken back.
             let none = (f.optional && f.start.is_empty()).then(|| (String::new(), t!("None")));
             let all = none.into_iter().chain(f.options.iter().map(|o| (o.clone(), o.clone())));
-            pick_named(v, all.collect(), v, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+            pick_at(v, all.collect(), v, &f.name, false, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
@@ -118,7 +128,7 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
         }
         Kind::Person => {
             let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
-            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+            pick_at(v, people(a, chat), &hint, &f.name, false, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::File => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());
@@ -184,7 +194,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     let shut = q.closed.is_some() || gone;
     let at = (chat.clone(), m.id.clone());
     let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
-        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
+        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(text(&q.text, false, &Called::new(a, chat)))),
     ));
     if !q.choices.is_empty() {
         b = b.kid(div("col").css("gap:6px").kids(q.choices.iter().enumerate().map(|(i, o)| {
@@ -292,7 +302,11 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
     b = b.role("group").label(heard);
     b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice).kid(stream));
     div("bq")
-        .kid(q.picture.as_ref().map(|p| div("").css("position:relative;height:132px").kid(still(p, "scene"))))
+        .kid(
+            (q.pictured || q.picture.is_some()).then(|| {
+                div("").css("position:relative;height:132px").kid(q.picture.as_ref().map(|p| still(p, "scene")))
+            }),
+        )
         .kid(b)
 }
 
@@ -309,8 +323,8 @@ pub fn suggestions(f: &Form) -> Vec<String> {
         // The bot has looked at what is typed already.
         return p.options.iter().filter(|x| *x != v).cloned().collect();
     }
-    let want = v.trim().to_lowercase();
-    p.options.iter().filter(|x| *x != v && x.to_lowercase().contains(&want)).cloned().collect()
+    let want = plain(v.trim());
+    p.options.iter().filter(|x| *x != v && plain(x).contains(&want)).cloned().collect()
 }
 
 fn run(a: &mut App, c: &mut warble_ui::Cx) {
@@ -338,7 +352,7 @@ pub fn form(a: &App) -> El<App> {
     let list = suggestions(f);
     let n = list.len().max(1);
     let hints = (!list.is_empty()).then(|| {
-        div("sugg").key("hints").role("listbox").kids(list.iter().enumerate().map(|(i, x)| {
+        div("sugg").key("hints").role("listbox").label(t!("Suggestions")).kids(list.iter().enumerate().map(|(i, x)| {
             let on = i == f.hi % n;
             let v = x.clone();
             button("mi")
@@ -523,11 +537,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
                                 .kid(div("t3 sm").kid(b.host_about.clone())),
                         ),
                 );
-            let refuse = |a: &mut App, _: &mut warble_ui::Cx| {
-                a.send(Cmd::AllowBot(false));
-                a.shut();
-            };
-            Foot::new().no(t!("Don’t allow")).skip(refuse).ok(d, t!("Allow"), |a, _| a.allow_bot())
+            Foot::new().no(t!("Don’t allow")).ok(d, t!("Allow"), |a, _| a.allow_bot())
         }
         2 => dialog(t!("Type this on the other computer"), 460.0)
             .sub(t!(
@@ -536,16 +546,13 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
             .kid(
                 div("box row")
                     .css("gap:8px;padding:14px 12px 14px 20px;margin-top:6px")
-                    .kid(span("f1 bcode").kid(b.code.clone()))
-                    .kid(copy(b.code.clone(), t!("Copy"), "p")),
+                    .kid(secret(&b.code, t!("Code")).cls("f1 bcode"))
+                    .kid(copy_secret(b.code.clone(), t!("Copy"), "p")),
             )
             .kid(div("row t3 sm").css("gap:8px").kid(ic("clock", 14.0)).kid(t!("Works once, for the next hour")))
             .foot(span("spin"))
             .foot(span("t2 sm f1").kid(t!("Waiting for the other computer")))
-            .foot(btn("g", t!("Cancel")).click(|a, _| {
-                a.send(Cmd::AllowBot(false));
-                a.shut();
-            }))
+            .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
             .show(),
         1 => {
             let d = dialog(t!("Where should {name} be?", name = name), 440.0)
@@ -570,7 +577,7 @@ pub fn new_bot(a: &App, b: &NewBot) -> El<App> {
         _ => {
             let next = |a: &mut App, _: &mut warble_ui::Cx| {
                 let Some(Dlg::NewBot(b)) = &mut a.dlg else { return };
-                if b.name.trim().is_empty() {
+                if is_blank(&b.name) {
                     return;
                 }
                 if b.away {
@@ -688,7 +695,7 @@ pub fn rename(name: &str, id: &Id) -> El<App> {
         .field(|f| f.max = Some(32))
         .on(On::Input, |a, c| dlg!(a, Dlg::BotName { name, .. } => name.clone_from(&c.text)));
     let d = dialog(t!("Rename bot"), 400.0).kid(enter(field, save(id.clone())));
-    Foot::new().off(name.trim().is_empty()).ok(d, t!("Rename"), save(id.clone()))
+    Foot::new().off(is_blank(name)).ok(d, t!("Rename"), save(id.clone()))
 }
 
 pub fn log(a: &App, id: &Id) -> El<App> {

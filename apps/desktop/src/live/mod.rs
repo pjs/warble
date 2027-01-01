@@ -17,14 +17,15 @@ pub mod prefs;
 mod preview;
 mod sound;
 mod spelling;
+mod still;
 mod talk;
 mod tube;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
@@ -33,7 +34,7 @@ use warble_core::{Core, Event};
 use warble_crypto::Hash;
 use warble_media::{Clip, Fail, Image};
 use warble_sync::log::{FileKind, FileRef};
-use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Waker};
+use warble_ui::window::{Due, Edges, Glass, Pasted, Place as At, Program, Spec, State, Still, Waker};
 use warble_ui::{Color, Cx, El, Hole, On};
 use warble_voice::Voice;
 
@@ -41,7 +42,7 @@ use self::ids::Ids;
 use self::pictures::{Key, Pictures};
 use self::prefs::{Kept, Spot};
 use self::sound::Phone;
-use crate::app::{App, Net, Os, Place, Update, View, act};
+use crate::app::{App, FileAt, Net, Os, Place, Update, View, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door};
 use crate::model::{Id, Notify, Portrait, Unsent};
@@ -57,10 +58,11 @@ type Picking = Box<dyn FnOnce(&mut Live, &mut App, os::Chosen)>;
 
 /// What wakes the windows.
 pub enum Wake {
-    Core(Event),
+    /// The core said something, which waits in [`Live::heard`].
+    Core,
     /// The helper has opened a picture, or couldn't.
     /// Without a reason why it failed, its file isn't here.
-    Picture(Key, Result<Vec<Image>, Option<Fail>>),
+    Picture(Key, Result<Vec<Image>, Option<Fail>>, f32),
     Sound(warble_voice::News),
     /// The stream from this computer.
     /// The number says which of the streams it is about.
@@ -70,6 +72,9 @@ pub enum Wake {
     Tube(warble_embed::News),
     Do(Job),
 }
+
+/// What the core said, in its order, until the windows get to it.
+type Heard = Arc<Mutex<VecDeque<Event>>>;
 
 /// How long after an update Warble goes back to the voice it was in, in milliseconds.
 const REJOIN: i64 = 3 * 60_000;
@@ -91,11 +96,11 @@ struct Views {
 #[derive(Default)]
 struct Said {
     look: Option<Hash>,
+    /// The chat in which you have scrolled up.
+    stay: Option<Hash>,
     /// The chat that is open, looked at or not.
     open: Id,
     drafts: HashMap<Id, (String, Option<Id>)>,
-    /// What was sent in each chat, until it really is: the text, and what was in the message box.
-    posts: HashMap<Id, Vec<(String, Unsent)>>,
     voice: Option<Place>,
     call: Option<Id>,
     /// Who was in the same voice at the last look, and when that last changed. Nobody is new right after coming in, because
@@ -110,9 +115,14 @@ struct Said {
     asked_at: f64,
     /// Another device of yours signed this one out.
     taken_off: bool,
+    /// You have reset your identity since.
+    was_reset: bool,
     mute: (bool, bool),
     watch: HashMap<Hash, (u8, u8)>,
     note: (String, String),
+    /// Until when that stays, and the devices of this person. Both are shown with a day, which changes at midnight.
+    until: Option<i64>,
+    devices: Vec<api::DeviceView>,
     line: Option<(Option<u32>, bool)>,
     sound: Option<warble_voice::Settings>,
     under: Option<(HashSet<Hash>, u32)>,
@@ -122,16 +132,47 @@ struct Said {
     file: bool,
 }
 
+/// What was in the message box when a message was sent, until it is known that it went out. Each has a number, because two
+/// messages can say the same, and the core may send something else than what was typed, such as fewer empty lines.
+#[derive(Default)]
+struct Posts {
+    last: u64,
+    all: VecDeque<(u64, Unsent)>,
+}
+
+impl Posts {
+    fn add(&mut self, was: Unsent) -> u64 {
+        // A few never get an answer, such as those to someone who still has to let this person in.
+        if self.all.len() == 100 {
+            self.all.pop_front();
+        }
+        self.last += 1;
+        self.all.push_back((self.last, was));
+        self.last
+    }
+
+    /// The core said what became of it.
+    fn done(&mut self, n: u64) -> Option<Unsent> {
+        let i = self.all.iter().position(|(m, _)| *m == n)?;
+        self.all.remove(i).map(|(_, was)| was)
+    }
+
+    /// The numbers go on, so that a late answer never finds another message.
+    fn clear(&mut self) {
+        self.all.clear();
+    }
+}
+
 /// An invite that is being used.
 struct Join {
-    link: String,
+    name: String,
     /// The name and picture to have there, if they are different ones.
     nick: Option<(String, crate::cmd::Picked)>,
-    info: Option<api::InviteInfo>,
 }
 
 pub struct Live {
     wake: Waker<Wake>,
+    heard: Heard,
     core: Core,
     voice: Option<Arc<Voice>>,
     phone: Option<Arc<Phone>>,
@@ -140,7 +181,10 @@ pub struct Live {
     pictures: Pictures,
     ids: Ids,
     views: Views,
+    /// When something was last said in the chats that haven't come yet.
+    heads: HashMap<Id, i64>,
     said: Said,
+    posts: Posts,
     kept: Kept,
     keep_at: f64,
     todo: Rc<RefCell<Vec<Cmd>>>,
@@ -150,15 +194,20 @@ pub struct Live {
     beside: HashSet<Hash>,
     /// Which folder or person each bot in the list stands for.
     bots: HashMap<Id, String>,
+    /// Another machine was allowed to run a bot, and hasn't got what it needs for that yet.
+    allowed: bool,
     people: HashMap<Hash, PersonView>,
     saved: HashMap<[u8; 32], PathBuf>,
-    /// The picture that is open over everything.
-    full: Option<[u8; 32]>,
+    /// The picture that is open over everything, and those before and after it.
+    viewed: Vec<FileAt>,
     /// The links of people who have no way to you yet.
     strangers: HashMap<Id, String>,
     /// The rooms and kinds that invites were asked for, and when.
     invites: HashMap<(Id, bool), Instant>,
-    join: Option<Join>,
+    /// The invites that are in use, by the room they lead to.
+    joins: HashMap<Hash, Join>,
+    /// The invite that was opened last, which nobody has pressed "Join" for yet. Others may still be looked for.
+    opened: Option<(String, api::InviteInfo)>,
     /// A link that Warble was opened with. It waits until there is someone to open it for.
     link: Option<String>,
     /// The link that is being read.
@@ -168,8 +217,11 @@ pub struct Live {
     /// What to do again once the lock is open.
     refused: Option<Cmd>,
     last: Option<Cmd>,
+    last_at: f64,
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
+    /// Keeps secrets out of every stream, also of one that is only about to begin.
+    curtain: warble_screen::Curtain,
     showing: Option<api::Showing>,
     /// Which stream `share` is.
     shared: u64,
@@ -195,8 +247,6 @@ pub struct Live {
     lasted: Option<i64>,
     /// When the list of what can be shared is made anew. It stays fresh as long as its dialog is open.
     sources_at: f64,
-    /// Until when the start waits for the chat that was open last.
-    lands: Option<f64>,
     health: talk::Health,
     camera: Option<os::Camera>,
     /// What happens with the file that is being chosen, and how many times that was asked.
@@ -212,6 +262,8 @@ pub struct Live {
     rejoin: Option<(Id, Id)>,
     /// Until the start has gone well.
     tries: Option<Tries>,
+    /// It has run long enough for a newer version to come, if there is one.
+    settled: bool,
     minute: i64,
     focused: HashSet<String>,
     tube: Option<tube::Playing>,
@@ -224,6 +276,8 @@ pub struct Live {
     /// How it was with the talk key helper before Windows asked about it, once that is known.
     helper_was: Option<warble_keys::Help>,
     spelling: spelling::Spelling,
+    /// The picture from the last time, or the one for the next.
+    still: Option<still::Kept>,
 }
 
 impl App {
@@ -231,9 +285,12 @@ impl App {
     pub fn start(up: Start, wake: Waker<Wake>) -> Self {
         let Start { dir, core, mut events, mut kept, system, exe, tries, no_pictures, quiet } = up;
         let to = wake.clone();
+        let heard = Heard::default();
+        let list = heard.clone();
         let _ = std::thread::Builder::new().name("events".into()).spawn(move || {
             while let Some(e) = events.blocking_recv() {
-                to.wake(Wake::Core(e));
+                list.lock().unwrap_or_else(PoisonError::into_inner).push_back(e);
+                to.wake(Wake::Core);
             }
         });
         let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
@@ -266,6 +323,9 @@ impl App {
         if kept.panel > 0.0 {
             a.panel_width = kept.panel;
         }
+        if kept.opacity > 0 {
+            a.opacity = kept.opacity;
+        }
         if !kept.often.is_empty() {
             a.often.clone_from(&kept.often);
         }
@@ -274,6 +334,7 @@ impl App {
         let saved = kept.saved.iter().filter_map(|(k, p)| Some((ids::unhex(k)?, p.clone()))).collect();
         let mut l = Live {
             wake: wake.clone(),
+            heard,
             voice: None,
             phone: None,
             system,
@@ -281,7 +342,9 @@ impl App {
             pictures,
             ids: Ids::default(),
             views: Views::default(),
+            heads: HashMap::new(),
             said: Said::default(),
+            posts: Posts::default(),
             kept,
             keep_at: 0.0,
             todo,
@@ -289,19 +352,23 @@ impl App {
             safe: api::Safe::default(),
             beside: HashSet::new(),
             bots: HashMap::new(),
+            allowed: false,
             people: HashMap::new(),
             saved,
-            full: None,
+            viewed: vec![],
             strangers: HashMap::new(),
             invites: HashMap::new(),
-            join: None,
+            joins: HashMap::new(),
+            opened: None,
             link: None,
             reading: String::new(),
             goto: None,
             refused: None,
             last: None,
+            last_at: 0.0,
             used: vec![],
             share: None,
+            curtain: Default::default(),
             showing: None,
             shared: 0,
             coming: None,
@@ -316,7 +383,6 @@ impl App {
             loud: (0.0, 0.0),
             lasted: None,
             sources_at: f64::INFINITY,
-            lands: None,
             health: talk::Health::default(),
             camera: None,
             picking: None,
@@ -326,6 +392,7 @@ impl App {
             commanded: false,
             rejoin,
             tries: Some(tries),
+            settled: false,
             minute: 0,
             focused: HashSet::new(),
             tube: None,
@@ -334,10 +401,12 @@ impl App {
             going: HashMap::new(),
             helper_was: None,
             spelling: spelling::Spelling::default(),
+            still: None,
             core,
         };
         l.start_sound();
         l.settle(&mut a);
+        a.key_in_file = os::secret::is_in_file(&l.dir);
         a.tops = !os::is_wayland();
         if no_pictures {
             let t = a.toast(t!("Warble crashed twice while starting, so pictures are off until you open it again"));
@@ -370,6 +439,17 @@ pub struct Start {
 }
 
 impl Live {
+    /// Nothing is heard or seen from here any more, and nothing is played.
+    fn fall_silent(&mut self) {
+        self.share = None;
+        self.camera = None;
+        self.clips.clear();
+        self.core.media().listen(None);
+        if let Some(v) = &self.voice {
+            v.call(None, false);
+        }
+    }
+
     /// What friends with an older Warble get from here.
     pub fn has_papers(&self, of: warble_core::papers::Shelf) {
         self.core.has_papers(of);
@@ -435,7 +515,7 @@ impl Live {
         k.rail = a.rail && !a.narrow;
         k.panel = a.panel_width;
         k.mirror = a.mirror;
-        (k.mute, k.deaf) = (a.mute, a.deaf);
+        (k.mute, k.deaf, k.opacity) = (a.mute, a.deaf, a.opacity);
         k.often.clone_from(&a.often);
         k.save(&self.dir);
     }
@@ -443,8 +523,14 @@ impl Live {
     // ---- after everything that happens ----
 
     fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
-        let late = a.waiting.as_ref().map_or(f64::INFINITY, |w| w.late);
-        let mut changed = (self.now..a.now).contains(&late);
+        let mut changed = a.waiting.iter().any(|w| (self.now..a.now).contains(&w.late));
+        // While the first window opens, a lot piles up. It belongs into the first picture, and not one by one after it.
+        while !a.told
+            && let Some(e) = self.next_heard()
+        {
+            self.heard(a, e);
+            changed = true;
+        }
         self.now = a.now;
         if a.typed.as_ref().and_then(|t| t.save).is_some_and(|t| t <= a.now) {
             a.save_typed();
@@ -458,14 +544,16 @@ impl Live {
             }
             changed = true;
             for x in todo {
-                self.last = Some(x.clone());
-                self.act(a, c, x);
+                self.last = x.can_wait().then(|| x.clone());
+                self.last_at = a.now;
+                self.act(a, x);
             }
             for x in std::mem::take(&mut a.choose) {
                 self.choose(a, x);
             }
             a.grant_wishes(c);
         }
+        self.system.look_for_updates(a.prefs.updates && !is_new(a));
         if a.view != View::Setup
             && let Some(l) = self.link.take()
         {
@@ -481,6 +569,17 @@ impl Live {
             a.join(&room, &side);
             changed = true;
         }
+        let viewed = view::dialogs::looked_at(a);
+        let sharper = self.pictures.sharpen(a.fine);
+        if std::mem::take(&mut a.nearer) || sharper || viewed != self.viewed {
+            self.viewed = viewed;
+            changed |= self.open_pictures(a);
+        }
+        a.forget_codes();
+        // The answer that the lock is shut comes at once, or never.
+        if self.last.is_some() && a.now - self.last_at > 30.0 {
+            self.last = None;
+        }
         self.end_tube(a);
         c.asks.append(&mut a.asks);
         changed |= self.compare(a);
@@ -494,10 +593,7 @@ impl Live {
                 self.find_sources();
             }
         }
-        if a.toasts.iter().any(|t| t.until.is_some_and(|t| t <= a.now)) {
-            a.toasts.retain(|t| t.until.is_none_or(|t| t > a.now));
-            changed = true;
-        }
+        changed |= a.old_toasts();
         if a.hit.as_ref().is_some_and(|h| h.1 <= a.now) {
             a.hit = None;
             changed = true;
@@ -515,6 +611,9 @@ impl Live {
         {
             t.done();
         }
+        if a.now > 300.0 && !std::mem::replace(&mut self.settled, true) {
+            crate::start::settled(&self.dir);
+        }
         let minute = a.clock / 60_000;
         if minute != self.minute {
             // A long gap means that the computer slept.
@@ -523,17 +622,26 @@ impl Live {
             }
             self.minute = minute;
             self.pictures.sweep();
+            self.drop_pictures(a);
             self.each_minute(a);
+            // While someone uses Warble, it could hold up a picture.
+            if cfg!(target_os = "linux") && a.call.is_none() && (a.hidden || !self.in_front()) {
+                let _ = std::thread::Builder::new().name("spare".into()).spawn(warble_core::free::give_back);
+            }
             changed = true;
         }
         changed |= self.land(a);
+        // What was plugged in has to show soon on the page that lists it, and no preference changes when that is opened.
+        if self.said.sound.as_ref().is_some_and(|s| s.seen != a.sees_devices()) {
+            self.set_sound(a);
+        }
         if a.view == View::App && *a.cur != *self.kept.last && (a.room(&a.cur).is_some() || a.with(&a.cur).is_some()) {
             self.kept.last = a.cur.to_string();
             self.kept.dirty = true;
         }
-        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror, a.mute, a.deaf);
+        let seen = (a.rail && !a.narrow, a.panel_width, a.mirror, a.mute, a.deaf, a.opacity);
         let k = &self.kept;
-        if seen != (k.rail, k.panel, k.mirror, k.mute, k.deaf) || a.often != k.often {
+        if seen != (k.rail, k.panel, k.mirror, k.mute, k.deaf, k.opacity) || a.often != k.often {
             self.kept.dirty = true;
         }
         if self.kept.dirty && a.now >= self.keep_at {
@@ -550,19 +658,26 @@ impl Live {
             a.now + (60_000 - a.clock.rem_euclid(60_000)) as f64 / 1000.0 + 0.05,
             if self.kept.dirty { self.keep_at } else { f64::INFINITY },
             self.next_beat(a),
-            a.waiting.as_ref().map(|w| w.late).filter(|t| *t > a.now).unwrap_or(f64::INFINITY),
+            a.waiting.iter().map(|w| w.late).filter(|t| *t > a.now).fold(f64::INFINITY, f64::min),
             self.sources_at,
-            self.lands.unwrap_or(f64::INFINITY),
         ];
         Due { next: soon.into_iter().reduce(f64::min), changed }
     }
 
     fn woken(&mut self, a: &mut App, w: Wake) {
         match w {
-            Wake::Core(e) => self.heard(a, e),
-            Wake::Picture(k, r) => {
-                if self.pictures.done(k.clone(), r) {
+            Wake::Core => {
+                // Nothing is left if it was needed for the first picture already.
+                if let Some(e) = self.next_heard() {
+                    self.heard(a, e);
+                }
+            }
+            Wake::Picture(k, r, fine) => {
+                if self.pictures.done(k.clone(), r, fine) {
                     self.fresh_picture(a, &k);
+                }
+                if self.pictures.let_go() {
+                    self.drop_pictures(a);
                 }
             }
             Wake::Sound(n) => self.on_sound(a, n),
@@ -572,6 +687,11 @@ impl Live {
             Wake::Spelled(w) => a.spelled.extend(w.into_iter().map(|w| (w.word, w.wrong))),
             Wake::Do(f) => f(self, a),
         }
+    }
+
+    /// What the core said and nobody has looked at yet.
+    fn next_heard(&self) -> Option<Event> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner).pop_front()
     }
 
     /// Puts a picture that has just been opened wherever it belongs.
@@ -600,8 +720,7 @@ impl Live {
                 self.on_room(a, &r);
             }
         } else {
-            let id = a.cur.clone();
-            self.show_chat(a, &id);
+            self.open_pictures(a);
         }
     }
 
@@ -623,7 +742,7 @@ impl Live {
                 title: os::NAME.into(),
                 size: size(main, (1200.0, 800.0)),
                 // Larger text needs more room.
-                min: (480.0 * a.zoom(), 480.0),
+                min: (480.0 * a.zoom(), 480.0 * a.zoom()),
                 place: place(main),
                 maximized: main.is_some_and(|s| s.maximized),
                 visible: !a.hidden,
@@ -724,6 +843,22 @@ macro_rules! live {
 impl Program for App {
     type Wake = Wake;
 
+    fn like_new(&mut self, _: &str, n: usize) -> bool {
+        self.next_still(n)
+    }
+
+    fn keep(&mut self, s: Still) {
+        self.keep_still(&s);
+    }
+
+    fn kept(&mut self, w: u32, h: u32, scale: f32, dark: bool) -> Option<Vec<[u8; 4]>> {
+        self.kept_still(w, h, scale, dark)
+    }
+
+    fn ready(&self) -> bool {
+        if self.view == View::Setup { self.step != view::setup::Step::Opening } else { self.told }
+    }
+
     fn windows(&self) -> Vec<(String, Spec)> {
         self.live.as_ref().map_or_else(|| vec![("main".into(), Spec::default())], |l| l.windows(self))
     }
@@ -733,15 +868,20 @@ impl Program for App {
         if !cfg!(target_os = "linux") {
             self.dark_system = s.dark;
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            self.calm_system = os::is_calm();
+        }
         // Other systems round the corners of a window by themselves.
         let round = self.os == Os::Linux && !s.maximized && !s.full;
         match window.split_once(' ') {
             None if window == "main" => {
                 self.maximized = s.maximized;
+                self.fine = s.scale;
                 self.fit(s.size);
                 // Before it is drawn, so that nobody sees it even for a moment.
-                if let Some(s) = self.live.as_ref().and_then(|l| l.share.as_ref()) {
-                    s.hold(self.shows_secret());
+                if let Some(l) = &self.live {
+                    l.curtain.hold(self.shows_secret());
                 }
                 // The sidebar of a Mac's window lets some of what is behind it through, unless that is hard to read. In
                 // full screen there is only black behind it.
@@ -807,17 +947,21 @@ impl Program for App {
     }
 
     fn files_over(&mut self, window: &str, files: &[PathBuf]) {
-        self.files_over = window == "main" && !files.is_empty() && self.view == View::App;
+        self.files_over = !files.is_empty() && self.takes_files(window);
     }
 
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>) {
         self.files_over = false;
-        if window == "main" && self.view == View::App {
+        if self.takes_files(window) {
             live!(self, l => l.add_files(self, files));
         }
     }
 
-    fn pasted(&mut self, _: &str, what: Pasted) {
+    fn pasted(&mut self, _: &str, field: &str, what: Pasted) {
+        // A picture that is pasted into the name of a room, or into a passphrase, doesn't belong in the chat behind it.
+        if field != "composer" {
+            return;
+        }
         live!(self, l => match what {
             Pasted::Files(f) => l.add_files(self, f),
             Pasted::Image { width, height, rgba } => l.add_image(self, width, height, rgba),
@@ -856,6 +1000,10 @@ impl Program for App {
                 l.system.look_at_notes();
             }
         });
+    }
+
+    fn unopened(&mut self, url: String) {
+        self.no_browser(url);
     }
 
     fn holes(&mut self, window: &str, on: RawWindowHandle, holes: &[Hole], scale: f32) {
@@ -902,12 +1050,7 @@ impl App {
     /// Ends everything in order. The others see that you are gone.
     pub fn stop(&mut self) {
         if let Some(mut l) = self.live.take() {
-            l.share = None;
-            l.clips.clear();
-            l.core.media().listen(None);
-            if let Some(v) = &l.voice {
-                v.call(None, false);
-            }
+            l.fall_silent();
             l.keep(self);
             if let Some(t) = l.tries.take() {
                 t.done();
@@ -935,6 +1078,13 @@ fn pasted_file(dir: &Path, name: &str) -> PathBuf {
     pasted_dir(dir).join(format!("{:016x}", u64::from_be_bytes(warble_crypto::random()))).join(name)
 }
 
+/// Whether Warble is still being set up. Until then it contacts nobody, and nobody could have said that it shouldn't look
+/// for updates. One that can't open what is saved may need an update for that.
+fn is_new(a: &App) -> bool {
+    use crate::view::setup::Step;
+    a.view == View::Setup && !matches!(a.step, Step::Shut | Step::Running)
+}
+
 /// Whatever was pasted and never sent. The message boxes don't keep files either when Warble closes.
 fn forget_all_pasted(dir: &Path) {
     let _ = std::fs::remove_dir_all(pasted_dir(dir));
@@ -947,5 +1097,51 @@ fn forget_pasted(dir: &Path, file: &Path) {
         && let Err(e) = std::fs::remove_dir_all(own)
     {
         log::warn!("a pasted picture couldn't be deleted: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes back into the message box is what was in it for this very message, also where others say the same or
+    /// never got an answer.
+    #[test]
+    fn what_could_not_be_sent_comes_back_by_its_number() {
+        let was = |t: &str| Unsent { draft: t.into(), ..Unsent::default() };
+        let mut p = Posts::default();
+        let (first, second, third) = (p.add(was("one")), p.add(was("")), p.add(was("")));
+        assert!(first != second && second != third);
+        assert!(p.done(second).is_some());
+        assert!(p.done(second).is_none(), "an answer counts once");
+        assert_eq!(p.done(first).unwrap().draft, "one");
+        p.clear();
+        assert!(p.done(third).is_none());
+        assert!(p.add(was("two")) > third, "a late answer finds no other message");
+        // Without an answer, they don't pile up.
+        for _ in 0..500 {
+            p.add(was("three"));
+        }
+        assert!(p.all.len() <= 100);
+    }
+
+    /// Two pictures that were pasted can have the same name. What someone dropped is their own file.
+    #[test]
+    fn only_what_was_pasted_is_deleted() {
+        let dir = std::env::temp_dir().join(format!("warble-pasted-{}", std::process::id()));
+        let (one, two) = (pasted_file(&dir, "Picture.png"), pasted_file(&dir, "Picture.png"));
+        let (own, beside) = (dir.join("own").join("Picture.png"), pasted_dir(&dir).join("Picture.png"));
+        for f in [&one, &two, &own, &beside] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "a picture").unwrap();
+        }
+        for f in [&one, &own, &beside] {
+            forget_pasted(&dir, f);
+        }
+        assert!(!one.parent().unwrap().exists());
+        assert!(two.exists() && own.exists() && beside.exists());
+        forget_all_pasted(&dir);
+        assert!(!pasted_dir(&dir).exists() && own.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

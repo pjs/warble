@@ -84,8 +84,8 @@ impl App {
         if self.locked {
             let back = self.dlg.take().map(Box::new);
             c.focus("first");
-            self.dlg = Some(Dlg::Lock { why, pass: String::new(), bad: false, then, back });
-        } else if self.send(Cmd::Unlock(why)) {
+            self.dlg = Some(Dlg::Lock { why, pass: crate::model::Secret::default(), bad: false, then, back });
+        } else if self.send(Cmd::Unlock(why.into())) {
             self.pending = Some(then);
         } else {
             then(self, c);
@@ -137,6 +137,14 @@ impl App {
         c.ask(warble_ui::Ask::Open(url.to_owned()));
     }
 
+    /// Nothing on this computer opens links, so the link can be taken elsewhere.
+    pub fn no_browser(&mut self, url: String) {
+        self.toasts.retain(|t| t.icon != Some("external-link"));
+        let t = self.fault(t!("No browser opened"));
+        t.icon = Some("external-link");
+        t.button = Some((t!("Copy link"), act(move |_, c| c.ask(warble_ui::Ask::Copy(url.clone())))));
+    }
+
     /// Opens a link someone sent. An invite opens here, the rest in the browser.
     pub fn follow(&mut self, c: &mut Cx, url: &str) {
         match crate::links::kind(url) {
@@ -171,7 +179,7 @@ impl App {
             Scan::Device => {
                 if text.split_whitespace().count() == 12 {
                     self.shut();
-                    self.link_here(text.to_owned());
+                    self.link_here(text.to_owned().into());
                 }
             }
         }
