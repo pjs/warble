@@ -18,6 +18,8 @@ use crate::files;
 use crate::node::{End, Node, clock};
 use crate::own::hash;
 
+/// How far apart the clocks of two devices may be for a deletion that came without its place in the order.
+const SLACK: i64 = 60 * 60 * 1000;
 /// How long it stays, in milliseconds.
 const STAYS: i64 = 7 * 86_400_000;
 pub const AWAY: &str = "put away ";
@@ -96,7 +98,8 @@ impl Node {
                 // What was still written before counts, whenever it gets here.
                 Some(place) if p.room.id == self.account.own && *end != u64::MAX => place >= *end,
                 Some(_) if p.room.id != self.account.own => false,
-                _ => a.at > *at,
+                // The clock here may be behind that of the device that removed it.
+                _ => a.at > at.saturating_sub(SLACK),
             })
     }
 
