@@ -869,7 +869,10 @@ pub fn run_with<P: Program>(
     }
     #[cfg(windows)]
     let wakes = wholes(&mut builder);
-    let events = builder.build().map_err(|e| format!("no windows can be opened: {e}"))?;
+    // winit stops the whole program where one of the libraries for the keyboard is missing, and nobody would hear why.
+    let events = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build()))
+        .map_err(|_| "no windows can be opened: a library such as libxkbcommon-x11 is missing".to_owned())?
+        .map_err(|e| format!("no windows can be opened: {e}"))?;
     if ahead.gpu.is_none() {
         ahead.open(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(events.owned_display_handle())));
     }
