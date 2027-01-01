@@ -291,6 +291,24 @@ impl From<&mut arboard::Clipboard> for Got {
 /// How long a secret stays on the clipboard, in seconds.
 const LENT: f64 = 120.0;
 
+/// A secret that is on the clipboard.
+struct Lent {
+    /// Only this is kept of it, to tell whether it is still there.
+    mark: u64,
+    /// The count right after it was copied.
+    changes: Option<isize>,
+    until: f64,
+}
+
+/// How often the clipboard has changed, where the system counts that and looking at what's on it can make the system ask
+/// the person about it.
+fn changes() -> Option<isize> {
+    #[cfg(target_os = "macos")]
+    return Some(objc2_app_kit::NSPasteboard::generalPasteboard().changeCount());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// How long the clipboard may take, in seconds.
 const PATIENCE: f64 = 8.0;
 
@@ -788,8 +806,7 @@ struct Runner<P: Program> {
     panes: HashMap<String, Pane<P>>,
     proxy: EventLoopProxy<Signal<P::Wake>>,
     clipboard: Option<arboard::Clipboard>,
-    /// A secret that is on the clipboard, and until when. Only its mark is kept, to tell whether it is still there.
-    lent: Option<(u64, f64)>,
+    lent: Option<Lent>,
     marks: RandomState,
     waits: Option<Waits>,
     pastes: u64,
@@ -2247,12 +2264,14 @@ impl<P: Program> Runner<P> {
     /// Takes a secret off the clipboard, unless something else was copied since. Other programs can be slow to say what is
     /// there, so this happens beside everything else, and the end of the program only waits for it for a moment.
     fn take_back(&mut self, ends: bool) {
-        let Some((mark, _)) = self.lent.take() else { return };
+        let Some(Lent { mark, changes: then, .. }) = self.lent.take() else { return };
         let marks = self.marks.clone();
         let clear = move |c: &mut arboard::Clipboard| {
-            if c.get_text().is_ok_and(|t| marks.hash_one(Zeroizing::new(t).as_str()) == mark)
-                && let Err(e) = c.clear()
-            {
+            let same = match then {
+                Some(n) => changes() == Some(n),
+                None => c.get_text().is_ok_and(|t| marks.hash_one(Zeroizing::new(t).as_str()) == mark),
+            };
+            if same && let Err(e) = c.clear() {
                 log::warn!("the clipboard can't be cleared: {e}");
             }
         };
@@ -2366,7 +2385,10 @@ impl<P: Program> Runner<P> {
                         let (t, until) = (Zeroizing::new(t), now + LENT);
                         let Some(c) = self.clipboard() else { continue };
                         match copy_secret(c, &t) {
-                            Ok(()) => self.lent = Some((self.marks.hash_one(t.as_str()), until)),
+                            Ok(()) => {
+                                let mark = self.marks.hash_one(t.as_str());
+                                self.lent = Some(Lent { mark, changes: changes(), until });
+                            }
                             Err(e) => log::warn!("copying failed: {e}"),
                         }
                     }
@@ -2852,7 +2874,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             log::info!("the clipboard took too long");
             self.got(w.turn, Got::Nothing);
         }
-        if self.lent.is_some_and(|(_, until)| until <= now) {
+        if self.lent.as_ref().is_some_and(|l| l.until <= now) {
             self.take_back(false);
         }
         let mut c = Cx { now, ..Cx::default() };
@@ -2905,7 +2927,7 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
             })
         });
         let waits = self.waits.as_ref().map(|w| w.until);
-        let lent = self.lent.map(|(_, until)| until);
+        let lent = self.lent.as_ref().map(|l| l.until);
         let next =
             frames.chain(self.due).chain(self.again).chain(waits).chain(lent).fold(f64::INFINITY, f64::min).min(rests);
         #[cfg(windows)]
