@@ -543,9 +543,26 @@ pub struct List {
     pub events: Vec<Event>,
     /// How many changes came to nothing, or were by someone who wasn't in the room.
     pub vain: usize,
+    /// Who had each device when the list was finished, to find them without going through everyone. It may be out of date
+    /// while the list goes on from there, so it only says where to look first.
+    homes: Arc<BTreeMap<Hash, Hash>>,
 }
 
 impl List {
+    /// Notes who has which device.
+    fn finished(mut self) -> Arc<Self> {
+        self.homes = Arc::new(self.members.iter().flat_map(|(p, m)| m.devices.keys().map(|d| (*d, *p))).collect());
+        Arc::new(self)
+    }
+
+    /// The member who has a device.
+    fn with_device(&self, device: &Hash) -> Option<(&Hash, &Member)> {
+        let has = |(_, m): &(&Hash, &Member)| m.devices.contains_key(device);
+        let home = self.homes.get(device).and_then(|p| self.members.get_key_value(p)).filter(has);
+        debug_assert!(home.is_none() || home == self.members.iter().find(has), "a device belongs to one person");
+        home.or_else(|| self.members.iter().find(has))
+    }
+
     /// Who someone is by now, after however many resets.
     pub fn now(&self, person: &Hash) -> Hash {
         let mut at = person;
@@ -562,7 +579,7 @@ impl List {
 
     /// Whose device this is, among the members.
     pub fn owner_of(&self, device: &Hash) -> Option<&Hash> {
-        self.members.iter().find(|(_, m)| m.devices.contains_key(device)).map(|(p, _)| p)
+        self.with_device(device).map(|(p, _)| p)
     }
 
     pub fn devices(&self) -> impl Iterator<Item = (&Hash, &DeviceCard)> {
@@ -570,12 +587,12 @@ impl List {
     }
 
     pub fn device(&self, id: &Hash) -> Option<&DeviceCard> {
-        self.members.values().find_map(|m| m.devices.get(id))
+        self.with_device(id)?.1.devices.get(id)
     }
 
     /// The change that let whoever has this device in.
     pub fn came(&self, device: &Hash) -> Option<Hash> {
-        self.members.values().find(|m| m.devices.contains_key(device)).map(|m| m.joined.change)
+        self.with_device(device).map(|(_, m)| m.joined.change)
     }
 
     /// Whether a device can speak a format.
@@ -1473,7 +1490,6 @@ impl Members {
         self.settled = next.is_some();
         if let Some(l) = next {
             self.list = l.finished();
-            self.vain.take();
         }
         if self.room.is_none() {
             self.room = Some(id);
@@ -1510,7 +1526,7 @@ impl Members {
             self.settle();
         }
         #[cfg(test)]
-        assert_eq!(format!("{:?}", self.list), format!("{:?}", self.at(None)));
+        assert_eq!(format!("{:?}", self.list), format!("{:?}", self.at(None).finished()));
         new
     }
 
@@ -2040,7 +2056,6 @@ impl Members {
         self.work += self.changes.len() as u64 * lost.rounds;
         self.crossed = lost.any();
         self.list = list.finished();
-        self.vain.take();
         self.settled = true;
     }
 
