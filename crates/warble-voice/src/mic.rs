@@ -248,9 +248,10 @@ impl Mic {
             let all: Vec<&[f32]> = self.late.iter().map(|l| &l[..UNIT]).collect();
             self.near.mix(&all, parts, &soft);
         }
-        // Without an echo, the voice stays as it was. It changes over a tenth of a second, so that nobody hears it.
-        let to = if self.echo.is_none() { 1.0 } else { 0.0 };
-        let step = 10.0 / RATE as f32;
+        // Without an echo, the voice stays as it was. Once that is certain, it changes over a tenth of a second, so that
+        // nobody hears it. Before, it has to be quick: the first word is at stake, or an echo.
+        let to = if self.echo.is_clean() { 1.0 } else { 0.0 };
+        let step = if self.echo.is_none() { 10.0 } else { 100.0 } / RATE as f32;
         let from = self.past;
         for (late, p) in self.late.iter_mut().zip(parts) {
             self.past = from;
@@ -536,5 +537,116 @@ mod tests {
         let same: f32 = end.clone().map(|i| out[i] * said[i - LATE]).sum();
         let all: f32 = end.map(|i| said[i] * said[i]).sum();
         assert!(same > all * 0.9, "{same} of {all}");
+    }
+
+    const ALONE: Cleanup = Cleanup {
+        echo: true,
+        noise: false,
+        gain: false,
+        stereo: false,
+        volume: 1.0,
+        gate: None,
+        push: true,
+        release: 200,
+    };
+
+    /// Someone talks in a room with this much echo from the first moment on, or is silent, and the other end begins
+    /// after `from` units. Returns what goes out, what should, and the echo, unit by unit as a power.
+    fn begins(far: &[f32], near: Option<&[f32]>, echo: f32, from: usize) -> Vec<[f32; 3]> {
+        let (mut m, mut plain) = (Mic::new(ALONE), Mic::new(Cleanup { echo: false, ..ALONE }));
+        let mut played = vec![0.0; from * UNIT];
+        played.extend_from_slice(&far[..800 * UNIT]);
+        let (back, hiss) = (in_a_room(&played), noise(played.len(), 0.0005));
+        let mut all = [vec![], vec![0.0; LATE], vec![0.0; LATE]];
+        for i in 0..played.len() / UNIT {
+            let unit = i * UNIT..(i + 1) * UNIT;
+            m.hears_speakers(&played[unit.clone()]);
+            let mut own: Vec<f32> = unit.clone().map(|t| hiss[t] + near.map_or(0.0, |n| n[t])).collect();
+            let mut pcm: Vec<f32> = own.iter().zip(&back[unit.clone()]).map(|(s, e)| s + e * echo).collect();
+            m.run(&mut pcm, true);
+            plain.run(&mut own, true);
+            all[0].extend(pcm);
+            all[1].extend(own);
+            all[2].extend(back[unit].iter().map(|e| e * echo));
+        }
+        let at = |i: usize| all.each_ref().map(|a| power(&a[i * UNIT..(i + 1) * UNIT]));
+        (from..played.len() / UNIT).map(at).collect()
+    }
+
+    /// How many units of the words were lost, of how many, and how many in a row.
+    fn lost(got: &[[f32; 3]]) -> (u32, u32, u32) {
+        let (mut all, mut lost, mut row, mut most) = (0, 0, 0, 0);
+        for [out, own, _] in got.iter().filter(|g| g[1] > 1e-4) {
+            let gone = *out < own / 10.0;
+            (all, lost) = (all + 1, lost + u32::from(gone));
+            row = if gone { row + 1 } else { 0 };
+            most = most.max(row);
+        }
+        (lost, all, most)
+    }
+
+    #[test]
+    fn a_headset_keeps_the_first_words() {
+        let voices =
+            [(words(7, 190.0), words(99, 110.0)), (words(5, 120.0), words(8, 210.0)), (talk(7, 3000), talk(99, 3000))];
+        std::thread::scope(|s| {
+            for (far, near) in &voices {
+                for from in [0, 30, 200, 700] {
+                    s.spawn(move || {
+                        let (lost, all, row) = lost(&begins(far, Some(near), 0.0, from));
+                        assert!(all > 300 && lost * 50 < all && row <= 3, "{from}: {lost} of {all}, {row} in a row");
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn speakers_are_heard_for_a_moment_at_most() {
+        let (far, near) = (words(7, 190.0), words(99, 110.0));
+        std::thread::scope(|s| {
+            for echo in [0.3, 0.1, 0.03] {
+                let (far, near) = (&far, &near);
+                s.spawn(move || {
+                    let got = begins(far, None, echo, 30);
+                    let heard = got.iter().filter(|g| g[2] > 1e-6 && g[0] > g[2] / 10.0).count();
+                    let late =
+                        got[50..].iter().map(|g| g[0]).sum::<f32>() / got[50..].iter().map(|g| g[2]).sum::<f32>();
+                    assert!(heard <= 25 && late < 0.01, "{echo}: {heard} units, then {late}");
+                    let (lost, all, _) = lost(&begins(far, Some(near), echo, 30));
+                    assert!(lost * 6 < all, "{echo}: {lost} of {all} are lost when both begin at once");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn two_rooms_with_speakers_dont_howl() {
+        // One says something for a second and a half, and each room gives the other what it hears.
+        let said = words(99, 110.0);
+        for echo in [0.3, 1.0] {
+            let mut rooms = [Mic::new(ALONE), Mic::new(ALONE)];
+            let mut played = [vec![], vec![]];
+            let mut way = std::collections::VecDeque::from(vec![[vec![0.0; UNIT], vec![0.0; UNIT]]; 8]);
+            let mut loud = vec![];
+            for i in 0..800 {
+                let come = way.pop_front().unwrap();
+                let mut go = [vec![], vec![]];
+                for (r, m) in rooms.iter_mut().enumerate() {
+                    played[r].extend_from_slice(&come[r]);
+                    m.hears_speakers(&come[r]);
+                    let own = |t: usize| if r == 0 && i < 150 { said[i * UNIT + t] } else { 0.0 };
+                    let at = |t: usize| (i * UNIT + t).checked_sub(2160).map_or(0.0, |t| played[r][t]) * echo;
+                    let mut pcm: Vec<f32> = (0..UNIT).map(|t| own(t) + at(t)).collect();
+                    m.run(&mut pcm, true);
+                    go[1 - r] = pcm;
+                }
+                loud.push(power(&go[0]) + power(&go[1]));
+                way.push_back(go);
+            }
+            let (first, after) =
+                (loud[..150].iter().sum::<f32>() / 150.0, loud[220..].iter().copied().fold(0.0, f32::max));
+            assert!(after < first / 1000.0, "{echo}: {first}, then up to {after}");
+        }
     }
 }
