@@ -37,7 +37,7 @@ def wrong(page, version):
     for link in re.findall(r"(?:href|src|srcset)=\"([^\"]+)\"", text):
         if re.match(r"https?:|#|warble:", link):
             continue
-        to = ROOT / link.removeprefix("/warble/") if link.startswith("/") else page.parent / link
+        to = HERE / link.removeprefix("/warble/") if link.startswith("/") else page.parent / link
         inside = to.resolve()
         made = inside.parent.name in ["pictures", "fonts"]
         if not made and not (inside.exists() or link == "/warble/"):
