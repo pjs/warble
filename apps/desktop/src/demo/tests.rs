@@ -2103,3 +2103,17 @@ fn the_list_of_rooms_takes_no_files() {
         assert!(takes("[id=composer]"), "{name}");
     }
 }
+
+/// On a computer without a browser the link can still be taken elsewhere, and trying again doesn't pile up notices.
+#[test]
+fn a_link_that_nothing_opens() {
+    let mut s = screen("main", SIZE, false).unwrap();
+    for url in ["https://example.org/1", "https://example.org/2"] {
+        warble_ui::window::Program::unopened(&mut s.app, url.into());
+    }
+    s.show();
+    assert_eq!(s.app.toasts.iter().filter(|t| t.text == "No browser opened").count(), 1);
+    assert!(s.click("Copy link"));
+    let copied = |a: &warble_ui::Ask| matches!(a, warble_ui::Ask::Copy(t) if t == "https://example.org/2");
+    assert!(s.stage.left.iter().any(copied));
+}

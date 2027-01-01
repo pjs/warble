@@ -88,6 +88,7 @@ pub const ALL: &[&str] = &[
     "manyfiles",
     "opening",
     "drop",
+    "nobrowser",
     "roomwait",
     "late",
     "catchup",
@@ -599,6 +600,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
         }
         "drop" => a.files_over = true,
+        "nobrowser" => a.no_browser("https://www.openstreetmap.org/#map=13/50.9".into()),
         "roomwait" => {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 0, 1)]);

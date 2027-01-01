@@ -199,6 +199,8 @@ pub trait Program: Sized + 'static {
     fn token(&mut self, _window: &str) -> Option<String> {
         None
     }
+    /// This link was to open in the browser, and none came up.
+    fn unopened(&mut self, _url: String) {}
     /// Makes everything larger or smaller.
     fn zoom(&self) -> f32 {
         1.0
@@ -232,6 +234,8 @@ enum Signal<W> {
     Reader(accesskit_winit::Event),
     /// What the clipboard has, for the paste with this number.
     Got(u64, Got),
+    /// Nothing opens this link.
+    Unopened(String),
     /// A character that came in two halves.
     #[cfg(windows)]
     Whole(WindowId, char),
@@ -1976,7 +1980,10 @@ impl<P: Program> Runner<P> {
                         }
                     }
                     Ask::Cursor(c) => p.window.set_cursor(cursor(c)),
-                    Ask::Open(url) => open_link(&url),
+                    Ask::Open(url) => {
+                        let proxy = self.proxy.clone();
+                        open_link(&url.clone(), move || drop(proxy.send_event(Signal::Unopened(url))));
+                    }
                     Ask::Copy(t) => {
                         if let Some(c) = self.clipboard()
                             && let Err(e) = c.set_text(t)
@@ -2142,25 +2149,45 @@ fn copy_secret(c: &mut arboard::Clipboard, text: String) -> Result<(), arboard::
     to.text(text)
 }
 
-/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message.
-pub fn open_link(url: &str) {
+/// Opens a link in the browser. Only web links, so nothing on the PC can be started by a message. `fails` runs if no browser
+/// comes up.
+fn open_link(url: &str, fails: impl FnOnce() + Send + 'static) {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(char::is_control) {
         return;
     }
     #[cfg(target_os = "windows")]
-    let run = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let mut run = std::process::Command::new("rundll32");
+    #[cfg(target_os = "windows")]
+    run.arg("url.dll,FileProtocolHandler");
     #[cfg(target_os = "macos")]
-    let run = std::process::Command::new("open").arg(url).spawn();
+    let mut run = std::process::Command::new("open");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let run = {
-        let mut c = std::process::Command::new("xdg-open");
-        // What Warble itself was started with is of no use to the browser.
-        c.arg(url).env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID").spawn()
-    };
-    match run {
+    let mut run = std::process::Command::new("xdg-open");
+    // What Warble itself was started with is of no use to the browser.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    run.env_remove("XDG_ACTIVATION_TOKEN").env_remove("DESKTOP_STARTUP_ID");
+    run.arg(url);
+    opens(run, fails);
+}
+
+/// What is said this much later about opening a link was said by the browser when it was closed.
+const OPENS: Duration = Duration::from_secs(10);
+
+/// Starts what opens a link, and sees whether it does.
+fn opens(mut run: std::process::Command, fails: impl FnOnce() + Send + 'static) {
+    let began = Instant::now();
+    match run.spawn() {
         // Someone has to wait for it, or it stays behind as a zombie.
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => log::warn!("the browser could not be opened: {e}"),
+        Ok(mut child) => drop(std::thread::spawn(move || {
+            if child.wait().is_ok_and(|s| !s.success()) && began.elapsed() < OPENS {
+                log::warn!("nothing opens links");
+                fails();
+            }
+        })),
+        Err(e) => {
+            log::warn!("the browser could not be opened: {e}");
+            fails();
+        }
     }
 }
 
@@ -2212,6 +2239,10 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
                 }
             }
             Signal::Got(turn, got) => self.got(turn, got),
+            Signal::Unopened(url) => {
+                self.program.unopened(url);
+                self.refresh();
+            }
             #[cfg(windows)]
             Signal::Whole(id, c) => {
                 if let Some(name) = self.named(id) {
@@ -2491,6 +2522,20 @@ impl<P: Program> ApplicationHandler<Signal<P::Wake>> for Runner<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only what opens links itself says that there is no browser. One that runs until someone closes it is there.
+    #[test]
+    #[cfg(unix)]
+    fn a_browser_that_is_missing() {
+        let fails = |what: &str| {
+            let (tell, told) = std::sync::mpsc::channel();
+            opens(std::process::Command::new(what), move || tell.send(()).unwrap());
+            told.recv_timeout(Duration::from_secs(5)).is_ok()
+        };
+        assert!(fails("false"));
+        assert!(fails("/there/is/no/such/program"));
+        assert!(!fails("true"));
+    }
 
     #[test]
     fn what_is_pulled_stays_on_the_mouse() {

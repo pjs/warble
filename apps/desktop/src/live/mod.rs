@@ -859,6 +859,10 @@ impl Program for App {
         });
     }
 
+    fn unopened(&mut self, url: String) {
+        self.no_browser(url);
+    }
+
     fn holes(&mut self, window: &str, on: RawWindowHandle, holes: &[Hole], scale: f32) {
         if window == "main" {
             live!(self, l => l.place_tube(self, on, holes.first(), scale));
