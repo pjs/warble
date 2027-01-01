@@ -41,6 +41,14 @@ impl<S> Stage<S> {
                 break;
             }
         }
+        // Some things only start to move after a while.
+        for _ in 0..4 {
+            if !self.ui.tree.moving && !self.ui.tree.starts.is_finite() {
+                break;
+            }
+            self.now += 1.0;
+            self.ui.frame(self.now);
+        }
     }
 
     /// Shows the screen as it is a moment later, with everything that moves on its way.

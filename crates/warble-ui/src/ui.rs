@@ -4,6 +4,7 @@
 //! One window's worth of interface: takes in what the mouse and the keyboard do, keeps focus, scrolling and
 //! typing, and hands out shapes to draw.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -13,7 +14,7 @@ use crate::cx::{Ask, Cx, Key, Mods, Press};
 use crate::edit::{Edit, Step};
 use crate::el::{Anchor, Body, El, On};
 use crate::geom::{Point, Rect};
-use crate::layout::{Boxes, shift};
+use crate::layout::{Boxes, Kept, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
 use crate::text::{Face, Fit, Layout, Run, Text};
 use crate::tree::{NONE, Node, Tree, flag};
@@ -63,11 +64,19 @@ struct Pressed {
 /// A place in the text of the page: which paragraph, and where in it.
 type Spot = (u64, usize, usize);
 
+/// How many seconds something turns as smoothly as the screen can show it.
+const LONG: f64 = 20.0;
+
 /// The elements around a place, from the inside out, and which child of each leads there.
 type Trail = Vec<(u64, usize)>;
 
 pub struct Ui<S> {
     pub tree: Tree<S>,
+    kept: Kept,
+    /// The [`Text::edition`] that it was laid out with.
+    edition: u32,
+    /// The size of the window that everything was laid out for. Nothing if there is a new screen since.
+    laid: Option<(f32, f32)>,
     pub text: Rc<RefCell<Text>>,
     pub size: (f32, f32),
     pub focus: Option<u64>,
@@ -99,7 +108,17 @@ pub struct Ui<S> {
     pub weak: bool,
     /// Nobody can see it at the moment, so what moves on and on can stand still.
     pub still: bool,
+    /// Something reads the whole screen, so nothing may be left out because it is far away.
+    pub(crate) read: std::cell::Cell<bool>,
+    /// When to look for what is far away now.
+    tidy: f64,
     turned: f64,
+    /// Since when something in it moves on and on.
+    turns: f64,
+    /// When lists that glide were moved last, and how long the screen shows each picture.
+    glided: f64,
+    glides: bool,
+    pub period: f64,
     /// When a moving picture shows its next frame.
     pub(crate) next: std::cell::Cell<f64>,
     /// Text dragged along with the pointer.
@@ -126,6 +145,9 @@ impl<S> Ui<S> {
     pub fn new(sheet: Rc<Sheet>, text: Rc<RefCell<Text>>) -> Self {
         Self {
             tree: Tree::new(sheet),
+            kept: Kept::default(),
+            edition: 0,
+            laid: None,
             text,
             size: (0.0, 0.0),
             focus: None,
@@ -148,7 +170,13 @@ impl<S> Ui<S> {
             name: "main".into(),
             weak: false,
             still: false,
+            read: std::cell::Cell::new(false),
+            tidy: f64::INFINITY,
             turned: 0.0,
+            turns: 0.0,
+            glided: 0.0,
+            glides: false,
+            period: 1.0 / 60.0,
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
@@ -172,11 +200,13 @@ impl<S> Ui<S> {
         self.tree.build(root);
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
-            self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
+            self.tree.nodes[i].attrs.push(("data-open", String::new()));
         }
         self.come_back(&mut held);
         self.stale = false;
         self.dirty = true;
+        self.laid = None;
+        self.tidy = now + 0.2;
         let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
         if lost {
             self.focus = None;
@@ -313,28 +343,61 @@ impl<S> Ui<S> {
         root.kid(El::new("div", "tip").key("tip").role("tooltip").anchor(anchor).kid(text).kid(key))
     }
 
+    /// Forgets what is known from the last frame, so that the next one styles and lays out everything anew. Nothing may
+    /// look different for it, unless there are other fonts now.
+    pub fn forget(&mut self) {
+        (self.laid, self.dirty, self.kept) = (None, true, Kept::default());
+    }
+
     /// Styles and lays out until nothing changes any more.
     fn settle(&mut self, now: f64) {
-        self.flags();
-        for _ in 0..3 {
-            self.tree.style(now, self.size);
-            self.layout();
-            if !self.sizes_changed() {
+        // Something else may lie under the pointer once everything is in its place. That shows at once, but not without
+        // end, as it could move things again.
+        for _ in 0..4 {
+            self.shape(now);
+            self.place();
+            if !self.refresh_hover() {
                 break;
             }
         }
-        self.place();
-        self.refresh_hover();
         self.dirty = false;
+    }
+
+    fn shape(&mut self, now: f64) {
+        let edition = self.text.borrow().edition;
+        if std::mem::replace(&mut self.edition, edition) != edition {
+            self.forget();
+        }
+        let changed = self.flags();
+        let mut all = changed.is_none() || self.laid != Some(self.size);
+        let changed = changed.unwrap_or_default();
+        for _ in 0..3 {
+            self.tree.style(now, self.size, (!all).then_some(&*changed));
+            if !self.tree.reshaped {
+                break;
+            }
+            self.layout();
+            self.laid = Some(self.size);
+            if !self.sizes_changed() {
+                break;
+            }
+            all = true;
+        }
     }
 
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
-        let gliding = self.glide();
+        let gliding = self.glide(now);
+        if self.tree.starts <= now {
+            (self.laid, self.dirty) = (None, true);
+        }
         if self.dirty || self.tree.moving || gliding || self.tree.turning && !self.tree.turn(now) {
             self.settle(now);
         }
         if self.tree.turning {
+            if now - self.turned > 1.0 {
+                self.turns = now;
+            }
             self.turned = now;
         }
         self.watch_tip(now);
@@ -381,10 +444,66 @@ impl<S> Ui<S> {
                 gone.push((i, above));
             }
         }
+        let near = self.near(now);
+        for (i, on) in &near {
+            let cx = Cx { value: f32::from(u8::from(*on)), ..self.cx(now) };
+            self.tell(*i, On::Near, cx, state);
+        }
         for (i, above) in &gone {
             self.tell(*i, On::Above, Cx { value: f32::from(u8::from(*above)), ..self.cx(now) }, state);
         }
-        !(changed.is_empty() && moved.is_empty() && gone.is_empty())
+        self.stale
+    }
+
+    /// What of the long lists got close to what can be seen, or far away from it. As the screen has to be described again
+    /// for it, that is only looked into when something is about to come into sight, and once after everything came to rest.
+    fn near(&mut self, now: f64) -> Vec<(usize, bool)> {
+        let nodes = &self.tree.nodes;
+        let all: Vec<usize> =
+            (0..nodes.len()).filter(|i| nodes[*i].seen && nodes[*i].handler(On::Near).is_some()).collect();
+        let mut at = (NONE, (0.0, 0.0), 1.0);
+        let mut away = Vec::with_capacity(all.len());
+        for i in &all {
+            let n = &nodes[*i];
+            if at.0 != n.parent {
+                let Some(l) = self.list_of(n) else { return vec![] };
+                let k = self.tree.keep.get(&l.id);
+                // The boxes may still stand where they were before the last bit of scrolling, and the next one is close.
+                let since = k.map_or(0.0, |k| k.scroll.1 - k.placed);
+                let soon = k.and_then(|k| Some((k.goal? - k.scroll.1) * 0.7)).unwrap_or(0.0);
+                let (top, bottom) = (l.rect.y + since, l.rect.bottom() + since);
+                at = (n.parent, (top + soon.min(0.0), bottom + soon.max(0.0)), l.rect.h.max(1.0));
+            }
+            let (_, (top, bottom), h) = at;
+            away.push((top - n.rect.bottom()).max(n.rect.y - bottom).max(0.0) / h);
+        }
+        let whole = self.read.get();
+        let far = |i: usize| nodes[i].far;
+        let comes = all.iter().zip(&away).any(|(i, d)| far(*i) && (whole || *d < 0.7));
+        if !comes && now < self.tidy {
+            return vec![];
+        }
+        self.tidy = f64::INFINITY;
+        let busy = |i: usize| {
+            let id = nodes[i].id;
+            let inside = |id: u64| self.tree.index(id).is_some_and(|k| k == i || self.is_in(k, i));
+            self.focus.is_some_and(inside)
+                || self.hover.contains(&id)
+                || self.pressed.as_ref().is_some_and(|p| p.path.contains(&id))
+        };
+        let picks = self.pick.is_some();
+        let mut out = vec![];
+        for (i, d) in all.into_iter().zip(away) {
+            if far(i) && (whole || d < 1.5) {
+                out.push((i, true));
+            } else if !far(i) && d > 2.0 && !whole && !picks && !busy(i) {
+                out.push((i, false));
+            }
+        }
+        if !comes && out.len() < 8 {
+            return vec![];
+        }
+        out
     }
 
     /// The list that an element scrolls with.
@@ -415,20 +534,46 @@ impl<S> Ui<S> {
         let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
         let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
         let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
-        // What turns for as long as it takes may turn for hours, and every frame of it is work.
-        let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
+        // What turns for as long as it takes may turn for hours, and every frame of it is work. So it only gets every
+        // picture of the screen for a while.
+        let wait = match self.weak {
+            true => 0.1,
+            false if self.awake && now - self.turns < LONG => 0.0,
+            false => 0.03,
+        };
+        let turn = self.tree.turning.then_some(self.turned + wait);
         let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
-        let next = tip.into_iter().chain(caret).chain(on).fold(f64::INFINITY, f64::min);
+        let tidy = Some(self.tidy).filter(|t| t.is_finite());
+        let next =
+            tip.into_iter().chain(caret).chain(on).chain(tidy).chain([self.tree.starts]).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
     }
 
     /// Whether something in it moves on and on.
-    #[cfg(windows)]
     pub fn goes_on(&self) -> bool {
         self.tree.turning || self.next.get().is_finite()
     }
 
-    fn flags(&mut self) {
+    /// Notes on every element what the pointer and the keyboard have to do with it. Gives back the elements for which that
+    /// is something else than before, or nothing if the keyboard went elsewhere, because that can show anywhere.
+    fn flags(&mut self) -> Option<Vec<usize>> {
+        const LIVE: u16 = flag::HOVER | flag::ACTIVE | flag::FOCUS | flag::RING | flag::FOCUS_IN | flag::RING_IN;
+        let was: Vec<u16> = self.tree.nodes.iter().map(|n| n.flags & LIVE).collect();
+        self.set_flags();
+        let mut changed = Vec::new();
+        for (i, (n, was)) in self.tree.nodes.iter().zip(was).enumerate() {
+            let other = (n.flags & LIVE) ^ was;
+            if other & !(flag::HOVER | flag::ACTIVE) != 0 {
+                return None;
+            }
+            if other != 0 {
+                changed.push(i);
+            }
+        }
+        Some(changed)
+    }
+
+    fn set_flags(&mut self) {
         const LIVE: u16 = flag::HOVER | flag::ACTIVE | flag::FOCUS | flag::RING | flag::FOCUS_IN | flag::RING_IN;
         let pressed = self.pressed.as_ref().filter(|p| p.button == Button::Left && !p.carrying).map(|p| p.path.clone());
         for n in &mut self.tree.nodes {
@@ -456,8 +601,9 @@ impl<S> Ui<S> {
     fn layout(&mut self) {
         let mut text = self.text.borrow_mut();
         text.tick();
-        let placed = Boxes::run(&self.tree.nodes, &mut text, self.size);
+        let placed = Boxes::run(&self.tree.nodes, &mut text, self.size, &mut self.kept);
         for (n, p) in self.tree.nodes.iter_mut().zip(placed) {
+            n.home = p.rect;
             n.rect = p.rect;
             n.reach = p.reach;
             n.paras = p.paras;
@@ -551,7 +697,7 @@ impl<S> Ui<S> {
                 }
             }
             if let Some(a) = n.anchor {
-                let at = n.rect;
+                let at = n.home;
                 let to = self.anchored(i, a);
                 o = Point::new(to.x - at.x, to.y - at.y);
                 n = &self.tree.nodes[i];
@@ -576,10 +722,10 @@ impl<S> Ui<S> {
         for i in shifted {
             let o = offset[i];
             let n = &mut self.tree.nodes[i];
-            n.rect = n.rect.shift(o.x, o.y);
+            n.rect = n.home.shift(o.x, o.y);
             let scroll = self.tree.keep.get(&n.id).map_or((0.0, 0.0), |k| k.scroll);
             for p in &mut n.paras {
-                p.rect = p.rect.shift(o.x - scroll.0, o.y - scroll.1);
+                p.rect = p.home.shift(o.x - scroll.0, o.y - scroll.1);
             }
         }
     }
@@ -709,9 +855,6 @@ impl<S> Ui<S> {
                 any = true;
             }
         }
-        if any {
-            self.layout();
-        }
         any
     }
 
@@ -835,8 +978,14 @@ impl<S> Ui<S> {
         over.map(|o| o.bottom()).filter(|y| *y < view.bottom() - r.h).fold(view.y, f32::max)
     }
 
-    fn glide(&mut self) -> bool {
+    /// Moves lists on that are on their way. In each 60th of a second they get 28 % closer, however many pictures the
+    /// screen shows in that time.
+    fn glide(&mut self, now: f64) -> bool {
         let mut any = false;
+        let by = now - std::mem::replace(&mut self.glided, now);
+        // The first picture shows the start of the way.
+        let by = if self.glides { by.clamp(0.0, 0.1) } else { self.period };
+        let part = 1.0 - 0.72f32.powf((by * 60.0) as f32);
         for k in self.tree.keep.values_mut() {
             if let Some(goal) = k.goal {
                 let left = goal - k.scroll.1;
@@ -844,11 +993,12 @@ impl<S> Ui<S> {
                     k.scroll.1 = goal;
                     k.goal = None;
                 } else {
-                    k.scroll.1 += left * 0.28;
+                    k.scroll.1 += left * part;
                 }
                 any = true;
             }
         }
+        self.glides = any;
         any
     }
 
@@ -888,7 +1038,7 @@ impl<S> Ui<S> {
     }
 
     /// The order children are drawn in: what is placed by hand comes later, by its depth.
-    pub fn stacked(nodes: &[Node<S>], i: usize) -> Vec<u32> {
+    pub fn stacked(nodes: &[Node<S>], i: usize) -> Cow<'_, [u32]> {
         let flow = &nodes[i].flow;
         let level = |k: u32| {
             let s = &nodes[k as usize].style;
@@ -898,11 +1048,12 @@ impl<S> Ui<S> {
                 _ => (0, i32::from(s.position != Position::Static)),
             }
         };
-        let mut out = flow.clone();
-        if flow.iter().any(|k| level(*k) != (0, 0)) {
-            out.sort_by_key(|k| level(*k));
+        if flow.iter().all(|k| level(*k) == (0, 0)) {
+            return Cow::Borrowed(flow);
         }
-        out
+        let mut out = flow.clone();
+        out.sort_by_key(|k| level(*k));
+        Cow::Owned(out)
     }
 
     /// Whether something under a point goes along with whatever pulls at it, such as a slider.
@@ -935,7 +1086,7 @@ impl<S> Ui<S> {
         if n.style.clips() && !inner.has(p) {
             return None;
         }
-        for k in Self::stacked(&self.tree.nodes, i).into_iter().rev() {
+        for k in Self::stacked(&self.tree.nodes, i).iter().rev().copied() {
             let kid = &self.tree.nodes[k as usize];
             let c = if kid.anchor.is_some() { Rect::new(0.0, 0.0, self.size.0, self.size.1) } else { inner };
             if let Some(hit) = self.at_in(k as usize, p, c) {
@@ -974,16 +1125,18 @@ impl<S> Ui<S> {
         out
     }
 
-    fn refresh_hover(&mut self) {
+    /// Finds out what the pointer is on. Tells whether that is something else than before.
+    fn refresh_hover(&mut self) -> bool {
         let hit = self
             .pointer
             .filter(|_| self.pressed.as_ref().is_none_or(|p| p.drag.is_none() && p.slider.is_none()))
             .and_then(|p| self.at(p));
         if self.pressed.as_ref().is_some_and(|p| p.drag.is_some() || p.slider.is_some()) {
-            return;
+            return false;
         }
         let path = self.path(hit);
-        if path != self.hover {
+        let other = path != self.hover;
+        if other {
             self.hover = path;
             self.dirty = true;
         }
@@ -997,6 +1150,7 @@ impl<S> Ui<S> {
                 n.style.cursor
             }
         });
+        other
     }
 
     /// What the pointer is on that has something to say about itself.
@@ -1083,8 +1237,9 @@ impl<S> Ui<S> {
                     up = n.parent;
                 }
                 found = Some(n.id);
+                cx.same = false;
                 h(state, &mut cx);
-                self.stale = true;
+                self.stale |= !cx.same;
                 self.asks.append(&mut cx.asks);
                 if !cx.pass {
                     return found;
@@ -1238,7 +1393,7 @@ impl<S> Ui<S> {
                 let (view, room) = (n.rect, Self::room(n).1);
                 let bar = crate::draw::thumb(view.h, n.reach.1, 0.0).1;
                 if let Some(k) = self.tree.keep.get_mut(&list) {
-                    k.scroll.1 = ((p.y - view.y - grab) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
+                    k.scroll.1 = ((p.y - view.y - grab - 2.0) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
                     (k.goal, k.mark) = (None, None);
                 }

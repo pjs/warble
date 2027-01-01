@@ -332,6 +332,8 @@ pub struct Text {
     pass: u32,
     /// Something was to be written that Warble's own fonts don't have, and the system's aren't there yet.
     lacks: bool,
+    /// How often other fonts came. What was laid out before the last time is out of date.
+    pub edition: u32,
 }
 
 /// Every font there is: Warble's own, and the system's for every script they don't cover.
@@ -375,6 +377,7 @@ impl Text {
             metrics: HashMap::new(),
             pass: 0,
             lacks: false,
+            edition: 0,
         }
     }
 
@@ -383,6 +386,7 @@ impl Text {
         self.fonts = all.0;
         self.cache.clear();
         self.lacks = false;
+        self.edition += 1;
     }
 
     /// Whether anything was written since the last [`Text::take`] that may look different with more fonts.

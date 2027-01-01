@@ -43,7 +43,6 @@ struct Hit {
     on: Act,
 }
 
-#[expect(clippy::large_enum_variant, reason = "nearly all of them are hits")]
 enum Row {
     Head(String),
     Hit(Hit),
@@ -596,9 +595,7 @@ mod tests {
     fn what_was_found_is_marked() {
         let marked = |text: &str, want: &str| {
             mark(text, want).into_iter().find_map(|k| match k {
-                Kid::El(e) => {
-                    e.kids.into_iter().find_map(|k| if let Kid::Text(t) = k { Some(t.to_string()) } else { None })
-                }
+                Kid::El(e) => e.kids.iter().find_map(|k| if let Kid::Text(t) = k { Some(t.to_string()) } else { None }),
                 _ => None,
             })
         };

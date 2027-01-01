@@ -9,12 +9,18 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::quick::Map;
+
 /// A name turned into a number, so classes compare quickly.
 pub type Atom = u32;
 
 thread_local! {
-    static ATOMS: RefCell<HashMap<String, Atom>> = RefCell::new(HashMap::new());
+    static ATOMS: RefCell<Map<String, Atom>> = RefCell::default();
+    static CLASSES: RefCell<Map<String, Classes>> = RefCell::default();
 }
+
+/// A few names as one number each, and a bit for every one of them. Several names may share a bit.
+pub type Classes = (Rc<[Atom]>, u64);
 
 pub fn atom(name: &str) -> Atom {
     ATOMS.with_borrow_mut(|m| {
@@ -24,6 +30,27 @@ pub fn atom(name: &str) -> Atom {
         let a = m.len() as Atom + 1;
         m.insert(name.to_owned(), a);
         a
+    })
+}
+
+/// The bit that stands for a name where it only has to be told quickly that something isn't there.
+pub fn bit(a: Atom) -> u64 {
+    1 << (a.wrapping_mul(0x9E37_79B1) >> 26)
+}
+
+/// The classes in a list with spaces between them.
+pub fn classes(list: &str) -> Classes {
+    CLASSES.with_borrow_mut(|m| {
+        if let Some(c) = m.get(list) {
+            return c.clone();
+        }
+        if m.len() > 4000 {
+            m.clear();
+        }
+        let all: Rc<[Atom]> = list.split_whitespace().map(atom).collect();
+        let bits = all.iter().fold(0, |b, c| b | bit(*c));
+        m.insert(list.to_owned(), (all.clone(), bits));
+        (all, bits)
     })
 }
 
@@ -304,8 +331,31 @@ pub enum Pseudo {
 pub struct Compound {
     pub tag: Option<Atom>,
     pub classes: Vec<Atom>,
-    pub attrs: Vec<(Atom, Option<String>)>,
+    pub attrs: Vec<(String, Option<String>)>,
     pub pseudos: Vec<Pseudo>,
+}
+
+impl Compound {
+    fn points(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            Pseudo::Hover | Pseudo::Active => true,
+            Pseudo::Any(l) | Pseudo::Not(l) => l.iter().any(Selector::points),
+            Pseudo::Has(l) => l.iter().any(|(_, s)| s.points()),
+            _ => false,
+        })
+    }
+
+    fn reaches(&self) -> bool {
+        self.pseudos.iter().any(|p| match p {
+            Pseudo::Any(l) | Pseudo::Not(l) => l.iter().any(Selector::reaches),
+            Pseudo::Has(l) => l.iter().any(|(_, s)| s.points()),
+            _ => false,
+        })
+    }
+
+    fn bits(&self) -> u64 {
+        self.classes.iter().chain(&self.tag).fold(0, |b, a| b | bit(*a))
+    }
 }
 
 /// A selector, stored with the element it picks first and what surrounds it after that.
@@ -343,14 +393,101 @@ pub struct Keyframe {
     pub decls: Rc<Vec<Decl>>,
 }
 
-/// A parsed style sheet, with its rules sorted by the class they need.
+/// A rule that may be the right one, if the bits of an element and of what it is in are all there. See [`bit`].
+#[derive(Clone, Copy, Debug)]
+pub struct Maybe {
+    pub own: u64,
+    pub above: u64,
+    pub rule: u32,
+}
+
+/// Rules sorted by the class or the tag they need.
+#[derive(Default)]
+pub struct Lists {
+    by_class: Map<Atom, Vec<Maybe>>,
+    by_tag: Map<Atom, Vec<Maybe>>,
+    rest: Vec<Maybe>,
+}
+
+impl Lists {
+    fn add(&mut self, i: u32, sel: &Selector) {
+        let around = sel.around.iter().filter(|(c, _)| matches!(c, Comb::Descendant | Comb::Child));
+        let above = around.fold(0, |b, (_, c)| b | c.bits());
+        let list = if let Some(c) = sel.subject.classes.last() {
+            self.by_class.entry(*c).or_default()
+        } else if let Some(t) = sel.subject.tag {
+            self.by_tag.entry(t).or_default()
+        } else {
+            &mut self.rest
+        };
+        list.push(Maybe { own: sel.subject.bits(), above, rule: i });
+    }
+
+    /// The rules that an element with these classes and this tag may have.
+    pub fn of(&self, classes: &[Atom], tag: Atom) -> impl Iterator<Item = &Maybe> {
+        let by_class = classes.iter().filter_map(|c| self.by_class.get(c)).flatten();
+        by_class.chain(self.by_tag.get(&tag).into_iter().flatten()).chain(&self.rest)
+    }
+}
+
+/// A parsed style sheet.
 #[derive(Default)]
 pub struct Sheet {
     pub rules: Vec<Rule>,
-    pub by_class: HashMap<Atom, Vec<u32>>,
-    pub by_tag: HashMap<Atom, Vec<u32>>,
-    pub rest: Vec<u32>,
+    /// Those for elements, and those for what comes before and after what is in them.
+    /// Here are the rules that look at what is beside an element or in it, and in `plain` all others.
+    pub lists: [Lists; 3],
+    pub plain: [Lists; 3],
+    /// The attributes that any rule asks about.
+    pub asks: Vec<String>,
     pub frames: HashMap<String, Rc<Vec<Keyframe>>>,
+    /// What the pointer is on also decides how something looks that isn't inside it.
+    pub far: bool,
+}
+
+impl Selector {
+    /// Whether it only looks at the element and at what that is in.
+    fn is_plain(&self) -> bool {
+        self.around.iter().all(|(c, _)| matches!(c, Comb::Descendant | Comb::Child))
+            && self.parts().all(|c| {
+                c.pseudos.iter().all(|p| match p {
+                    Pseudo::FirstChild | Pseudo::LastChild | Pseudo::NthChild(_) | Pseudo::Has(_) => false,
+                    Pseudo::Any(l) | Pseudo::Not(l) => l.iter().all(Self::is_plain),
+                    _ => true,
+                })
+            })
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Compound> {
+        std::iter::once(&self.subject).chain(self.around.iter().map(|(_, c)| c))
+    }
+
+    /// Notes the attributes it asks about.
+    fn asks(&self, out: &mut Vec<String>) {
+        for c in self.parts() {
+            out.extend(c.attrs.iter().map(|(k, _)| k.clone()));
+            for p in &c.pseudos {
+                match p {
+                    Pseudo::Any(l) | Pseudo::Not(l) => l.iter().for_each(|s| s.asks(out)),
+                    Pseudo::Has(l) => l.iter().for_each(|(_, s)| s.asks(out)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether it asks about the pointer anywhere.
+    fn points(&self) -> bool {
+        self.subject.points() || self.around.iter().any(|(_, c)| c.points())
+    }
+
+    /// Whether what the pointer is on decides about something beside it or around it.
+    fn reaches(&self) -> bool {
+        let beside = self.around.iter().position(|(c, _)| matches!(c, Comb::Next | Comb::Later));
+        beside.is_some_and(|i| self.around[i..].iter().any(|(_, c)| c.points()))
+            || self.subject.reaches()
+            || self.around.iter().any(|(_, c)| c.reaches())
+    }
 }
 
 impl Sheet {
@@ -365,15 +502,13 @@ impl Sheet {
         let mut sheet = Self::default();
         sheet.block(&clean, None);
         for (i, r) in sheet.rules.iter().enumerate() {
-            let i = i as u32;
-            if let Some(c) = r.sel.subject.classes.last() {
-                sheet.by_class.entry(*c).or_default().push(i);
-            } else if let Some(t) = r.sel.subject.tag {
-                sheet.by_tag.entry(t).or_default().push(i);
-            } else {
-                sheet.rest.push(i);
-            }
+            sheet.far |= r.sel.reaches();
+            let lists = if r.sel.is_plain() { &mut sheet.plain } else { &mut sheet.lists };
+            lists[r.sel.pseudo_el.map_or(0, |p| p as usize + 1)].add(i as u32, &r.sel);
+            r.sel.asks(&mut sheet.asks);
         }
+        sheet.asks.sort();
+        sheet.asks.dedup();
         sheet
     }
 
@@ -557,7 +692,7 @@ pub fn selector(src: &str) -> Option<Selector> {
                     let body = &src[r.i + 1..end];
                     r.i = end + 1;
                     let mut kv = body.splitn(2, '=');
-                    let key = atom(kv.next()?.trim());
+                    let key = kv.next()?.trim().to_owned();
                     c.attrs.push((key, kv.next().map(|v| v.trim().trim_matches('"').to_owned())));
                     weight += 1 << 10;
                 }

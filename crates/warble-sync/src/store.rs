@@ -279,6 +279,8 @@ impl Store {
         }
         // It is asked all the time when the next message may show, and with years of them that has to be quick.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
+        // What a search goes through. It holds all it needs, see there.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS op_words ON op (ms, tick, room, shows, words) WHERE kind = 1")?;
         let s = Self { db, keys: Cell::new(None) };
         s.make_plain()?;
         Ok(s)
@@ -967,21 +969,28 @@ impl Store {
         if words.is_empty() {
             return Ok(vec![]);
         }
+        // The index has the words of every message, newest first. Everything else about them is many times as much, and
+        // all of it would have to be read and decrypted.
         let mut q = self.db.prepare_cached(
-            "SELECT hash, link, body, shows, seen, reached, room, words FROM op
+            "SELECT n, room, words FROM op INDEXED BY op_words
              WHERE kind = 1 AND shows <= ? AND (? IS NULL OR room = ?) AND instr(words, ?) > 0
              ORDER BY ms DESC, tick DESC",
         )?;
-        let mut rows = q.query(params![now, room, room, words[0]])?;
-        let mut out = vec![];
-        while let Some(r) = rows.next()? {
-            let text = r.get_ref(7)?.as_str().unwrap_or_default();
+        // The longest one is in the fewest messages.
+        let longest = words.iter().max_by_key(|w| w.len());
+        let mut rows = q.query(params![now, room, room, longest])?;
+        let mut found: Vec<(i64, i64)> = vec![];
+        while found.len() < most
+            && let Some(r) = rows.next()?
+        {
+            let text = r.get_ref(2)?.as_str().unwrap_or_default();
             if words.iter().all(|w| text.contains(w.as_str())) {
-                out.push((r.get(6)?, self.read_op(op(r)?)?));
-                if out.len() == most {
-                    break;
-                }
+                found.push((r.get(0)?, r.get(1)?));
             }
+        }
+        let mut out = vec![];
+        for (n, room) in found {
+            out.extend(self.ops("WHERE n = ?", [n])?.pop().map(|o| (room, o)));
         }
         Ok(out)
     }

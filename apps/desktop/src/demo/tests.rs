@@ -26,6 +26,94 @@ fn menus_open() {
     }
 }
 
+/// Words that Warble's own fonts can't show are laid out again as soon as the system's fonts are there.
+#[test]
+fn new_fonts_count_at_once() {
+    use warble_ui::text::{Fonts, Text};
+    let mut s = screen("main", SIZE, false).unwrap();
+    let cur = s.app.cur.clone();
+    s.app.chats.get_mut(&cur).unwrap().msgs.last_mut().unwrap().text = "漢字 hello".into();
+    let text = s.stage.ui.text.clone();
+    *text.borrow_mut() = Text::new(false);
+    let show = |s: &mut super::Screen| {
+        s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        s.stage.ui.frame(s.stage.now);
+        let mut all = s.stage.ui.tree.nodes.iter().flat_map(|n| &n.paras);
+        all.find(|p| p.runs.iter().any(|r| r.text.contains('漢'))).unwrap().lines.clone()
+    };
+    let before = show(&mut s);
+    assert!(text.borrow().lacks());
+    assert!(Rc::ptr_eq(&before, &show(&mut s)));
+    text.borrow_mut().take(Fonts::find(true));
+    assert!(!Rc::ptr_eq(&before, &show(&mut s)), "the lines from the old fonts are still there");
+}
+
+/// Only what changed is styled and laid out again. Whatever happens, it has to look as if all of it was. With `ALL=1`, this
+/// goes through every state there is.
+#[test]
+fn nothing_is_left_as_it_was() {
+    use warble_ui::{Button, Event, Point, Rect};
+    type Look = Vec<(String, Rect, Vec<(Rect, String)>)>;
+    fn look(s: &super::Screen) -> Look {
+        let nodes = &s.stage.ui.tree.nodes;
+        let (mut todo, mut out) = (vec![0], vec![]);
+        while let Some(i) = todo.pop() {
+            let n = &nodes[i as usize];
+            let words = n.paras.iter().map(|p| {
+                let runs = p.runs.iter().map(|r| {
+                    let of = &nodes[r.node as usize];
+                    format!("{} {} {:?} {:?}", r.text, of.tag, of.text, r.face)
+                });
+                (p.rect, runs.collect::<String>())
+            });
+            let style = warble_ui::style::Style { vars: Rc::default(), ..(*n.style).clone() };
+            out.push((format!("{} {:?} {:?} {style:?}", n.tag, n.classes, n.text), n.rect, words.collect()));
+            todo.extend(n.flow.iter().rev());
+        }
+        out
+    }
+    fn step(s: &mut super::Screen, e: &Event, anew: bool) -> Look {
+        s.stage.event(&mut s.app, e.clone());
+        s.stage.now += 0.03;
+        s.app.now = s.stage.now;
+        for _ in 0..3 {
+            if !s.stage.ui.stale && !s.stage.ui.sized(&mut s.app, s.stage.now) {
+                break;
+            }
+            if anew {
+                s.stage.ui.forget();
+            }
+            s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        }
+        if anew {
+            s.stage.ui.forget();
+        }
+        s.stage.ui.frame(s.stage.now);
+        look(s)
+    }
+    let all = std::env::var("ALL").is_ok();
+    for name in if all { boards::ALL } else { &["main", "live", "sgeneral", "crowd"] } {
+        let (mut a, mut b) = (screen(name, SIZE, false).unwrap(), screen(name, SIZE, false).unwrap());
+        for i in 0..30 {
+            let at = Point::new((i * 397 % 1440) as f32, (i * 211 % 900) as f32);
+            let e = match i % 6 {
+                0 | 2 | 3 => Event::Move(at),
+                1 => Event::Wheel(Point::new(0.0, if i % 4 == 1 { -260.0 } else { 90.0 }), i % 5 > 1),
+                4 => Event::Down(if i % 4 == 0 { Button::Right } else { Button::Left }, 1),
+                _ => Event::Up(if i % 4 == 1 { Button::Right } else { Button::Left }),
+            };
+            let (a, b) = (step(&mut a, &e, false), step(&mut b, &e, true));
+            assert_eq!(a.len(), b.len(), "{name} {i} {e:?}");
+            for (a, b) in a.iter().zip(&b) {
+                let near =
+                    |a: &Rect, b: &Rect| [a.x - b.x, a.y - b.y, a.w - b.w, a.h - b.h].iter().all(|d| d.abs() < 0.01);
+                let same = a.2.len() == b.2.len() && a.2.iter().zip(&b.2).all(|(a, b)| near(&a.0, &b.0) && a.1 == b.1);
+                assert!(a.0 == b.0 && near(&a.1, &b.1) && same, "{name} {i} {e:?}\nleft: {a:?}\nright: {b:?}\n");
+            }
+        }
+    }
+}
+
 /// Where the text of the message box starts, seen from the top of the box.
 fn top(s: &super::Screen) -> f32 {
     let ui = &s.stage.ui;
@@ -1818,16 +1906,186 @@ fn pictures_in_a_row() {
     assert_eq!(press(&mut s, Key::Right), all[1], "the keys go on");
 }
 
-/// What turns while something loads takes few frames, and nothing else may keep the screen busy.
+/// What turns while something loads gets every picture of the screen at first. If it goes on for long, or nobody is at the
+/// window, it takes few of them, and nothing else may keep the screen busy.
 #[test]
 fn a_wheel_turns_quietly() {
     let mut s = screen("waitadm", SIZE, false).unwrap();
     s.show();
-    let now = s.stage.now;
-    let next = s.stage.ui.due(now).unwrap() - now;
-    assert!((0.02..0.05).contains(&next), "{next}");
+    let wait = |s: &super::Screen| s.stage.ui.due(s.stage.now).unwrap() - s.stage.now;
+    let turn = |s: &mut super::Screen| {
+        for _ in 0..25 {
+            s.stage.now += 0.9;
+            s.stage.ui.frame(s.stage.now);
+        }
+    };
+    assert!(wait(&s) <= 0.0);
+    s.stage.ui.awake = false;
+    assert!((0.02..0.05).contains(&wait(&s)));
+    s.stage.ui.awake = true;
+    turn(&mut s);
+    assert!((0.02..0.05).contains(&wait(&s)));
     s.stage.ui.weak = true;
-    assert!(s.stage.ui.due(now).unwrap() - now > 0.05);
+    assert!(wait(&s) > 0.05);
+}
+
+/// Once everything has come to rest, no screen asks for another picture, except for what turns on and on. What only starts to
+/// move later doesn't ask for any until then.
+#[test]
+fn nothing_is_drawn_while_nothing_moves() {
+    for name in boards::ALL {
+        let mut s = screen(name, SIZE, false).unwrap();
+        let (from, mut n) = (s.stage.now, 0);
+        while s.stage.now < from + 30.0 {
+            let Some(d) = s.stage.ui.due(s.stage.now) else { break };
+            s.stage.now = d.max(s.stage.now + 1.0 / 60.0);
+            if s.stage.ui.sized(&mut s.app, s.stage.now) || s.stage.ui.stale {
+                s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+            }
+            s.stage.ui.frame(s.stage.now);
+            n += 1;
+        }
+        // A caret blinks about twice a second.
+        let caret = s.stage.ui.tree.nodes.iter().any(|n| n.is_field() && n.has(warble_ui::tree::flag::FOCUS));
+        let most = if caret { 100 } else { 40 };
+        assert!(s.stage.ui.goes_on() || n < most, "{name}: {n} pictures");
+    }
+}
+
+/// What follows the hand is where the hand is with the very next picture, and stays there.
+#[test]
+fn the_hand_is_followed_at_once() {
+    use warble_ui::{Button, Event, Point};
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.show();
+    let list = |s: &super::Screen| {
+        let i = s.stage.find("[id=messages]").unwrap();
+        let n = &s.stage.ui.tree.nodes[i];
+        (n.rect, n.reach.1, s.stage.ui.tree.keep[&n.id].scroll.1)
+    };
+    let frame = |s: &mut super::Screen| {
+        s.stage.now += 1.0 / 240.0;
+        s.stage.ui.frame(s.stage.now);
+        list(s).2
+    };
+    s.stage.event(&mut s.app, Event::Move(Point::new(800.0, 300.0)));
+    let was = frame(&mut s);
+    s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -37.0), false));
+    assert_eq!(frame(&mut s), was - 37.0);
+    assert_eq!(frame(&mut s), was - 37.0);
+    // The thumb of the scroll bar moves as far as the pointer does, and the list as much more as it is longer.
+    let (r, whole, at) = list(&s);
+    let (top, h) = warble_ui::draw::thumb(r.h, whole, at);
+    let on = Point::new(r.right() - 5.0, r.y + top + h / 2.0);
+    s.stage.event(&mut s.app, Event::Move(on));
+    frame(&mut s);
+    s.stage.event(&mut s.app, Event::Down(Button::Left, 1));
+    for n in 1..5 {
+        let to = on.y - 10.0 * n as f32;
+        s.stage.event(&mut s.app, Event::Move(Point::new(on.x, to)));
+        let now = frame(&mut s);
+        let thumb = r.y + warble_ui::draw::thumb(r.h, whole, now).0 + h / 2.0;
+        assert!((thumb - to).abs() < 0.5, "{thumb} {to}");
+        assert_eq!(frame(&mut s), now);
+    }
+}
+
+/// Of a long chat, only what is close to what can be seen is really there. Nobody may ever see the rest, however fast they
+/// scroll, and someone who has the screen read to them gets all of it.
+#[test]
+fn messages_far_away_are_never_seen() {
+    use warble_ui::stage::Stage;
+    use warble_ui::{Event, Point, Scene};
+    let (mut a, mut s) = (super::pace::app(), Stage::new(crate::sheet(), SIZE));
+    a.fit(SIZE);
+    let picture = |a: &mut crate::app::App, s: &mut Stage<_>| {
+        for _ in 0..4 {
+            if !s.ui.stale && !s.ui.sized(a, s.now) {
+                break;
+            }
+            s.ui.show(crate::view::main(a), s.now);
+        }
+        s.ui.frame(s.now);
+        s.ui.draw(&mut Scene::new(1.0), s.now);
+        let list = s.ui.place_of("messages").unwrap();
+        for n in s.ui.tree.nodes.iter().filter(|n| n.far) {
+            assert!(n.rect.bottom() <= list.y || n.rect.y >= list.bottom(), "{:?} {:?}", n.attr("id"), n.rect);
+        }
+        s.ui.tree.nodes.iter().filter(|n| n.far).count()
+    };
+    for _ in 0..4 {
+        s.now += 1.0;
+        picture(&mut a, &mut s);
+    }
+    assert!(picture(&mut a, &mut s) > 60);
+    s.event(&mut a, Event::Move(Point::new(800.0, 400.0)));
+    for i in 0..400 {
+        s.now += 1.0 / 60.0;
+        let by = [-300.0, -2500.0, 1200.0, -9000.0, 40_000.0, -6000.0, -90.0][i / 9 % 7];
+        if i % 3 == 0 {
+            s.event(&mut a, Event::Wheel(Point::new(0.0, by), i % 2 == 0));
+        }
+        if i % 50 == 20 {
+            s.ui.size.0 = SIZE.0 - (i % 4) as f32 * 120.0;
+            a.fit(s.ui.size);
+            s.ui.stale = true;
+        }
+        picture(&mut a, &mut s);
+    }
+    s.ui.told("Warble", 1.0);
+    assert_eq!(picture(&mut a, &mut s), 0);
+    assert!(a.away.is_empty());
+}
+
+/// Whatever moves takes as long on a fast screen as on a slow one, and is in the same place at the same time.
+#[test]
+fn everything_moves_by_time() {
+    use warble_ui::{Button, Event, Point};
+    let run = |rate: f64| {
+        let mut s = screen("main", SIZE, false).unwrap();
+        s.stage.now = 50.0;
+        s.show();
+        let list = |s: &super::Screen| {
+            let i = s.stage.find("[id=messages]").unwrap();
+            s.stage.ui.tree.keep[&s.stage.ui.tree.nodes[i].id].scroll.1
+        };
+        s.stage.ui.period = 1.0 / rate;
+        s.stage.event(&mut s.app, Event::Move(Point::new(800.0, 300.0)));
+        let (start, mut seen) = (s.stage.now, vec![]);
+        s.stage.ui.frame(start);
+        s.stage.event(&mut s.app, Event::Wheel(Point::new(0.0, -300.0), true));
+        let mut next = 0.05;
+        for i in 1..=(0.5 * rate) as usize {
+            s.stage.now = start + i as f64 / rate;
+            s.stage.ui.frame(s.stage.now);
+            if i as f64 / rate + 1e-9 >= next {
+                seen.push(list(&s));
+                next += 0.05;
+            }
+        }
+        assert!(s.stage.ui.due(s.stage.now).is_none_or(|d| d > s.stage.now), "{rate}: it still moves");
+        // A menu comes up in a few steps.
+        s.stage.event(&mut s.app, Event::Down(Button::Right, 1));
+        s.stage.event(&mut s.app, Event::Up(Button::Right));
+        s.stage.ui.show(crate::view::main(&s.app), s.stage.now);
+        let at = s.stage.now;
+        let mut n = 0;
+        while s.stage.ui.due(s.stage.now).is_some_and(|d| d <= s.stage.now) {
+            n += 1;
+            s.stage.now = at + f64::from(n) / rate;
+            s.stage.ui.frame(s.stage.now);
+        }
+        (seen, s.stage.now - at)
+    };
+    let slow = run(60.0);
+    assert!(slow.0[0] > slow.0[4]);
+    for rate in [120.0, 240.0, 360.0] {
+        let fast = run(rate);
+        for (a, b) in slow.0.iter().zip(&fast.0) {
+            assert!((a - b).abs() < 1.0, "{rate}: {:?} {:?}", slow.0, fast.0);
+        }
+        assert!((slow.1 - fast.1).abs() < 0.03, "{rate}: {} {}", slow.1, fast.1);
+    }
 }
 
 /// Leaving full screen leads to where the stream was before the double click, though its first click already did something.

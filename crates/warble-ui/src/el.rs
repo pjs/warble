@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -48,6 +49,10 @@ pub enum On {
     /// The element goes out of sight over the top of its list, or comes back. It is also told where it starts out.
     /// [`Cx::value`] is 1 while it is up there.
     Above,
+    /// The element of a list gets close to what can be seen of it, or far away from that. Many of them are told at once, and
+    /// only when it is worth it. [`Cx::value`] is 1 when it is close, and [`Cx::rect`] says how large it is. Everything is
+    /// taken to be close at first, unless it is [`El::far`].
+    Near,
     Focus,
     Blur,
     /// Something that is dragged is over the element, or is let go there. It is named by [`Cx::text`].
@@ -195,7 +200,6 @@ pub enum Body {
     Draw(Draw, bool),
 }
 
-#[expect(clippy::large_enum_variant, reason = "nearly all of them are elements")]
 pub enum Kid<S> {
     /// Holds the place of something that isn't shown, so its neighbours keep their identity.
     None,
@@ -203,7 +207,10 @@ pub enum Kid<S> {
     El(El<S>),
 }
 
-pub struct El<S> {
+pub struct El<S>(Box<Inner<S>>);
+
+/// What an element is made of. It goes from hand to hand while a screen is put together, so it stays where it is.
+pub struct Inner<S> {
     pub tag: &'static str,
     pub key: Option<Arc<str>>,
     pub class: String,
@@ -216,6 +223,7 @@ pub struct El<S> {
     pub inert: bool,
     /// Stays scrolled to the end while it is there.
     pub stick: bool,
+    pub far: bool,
     /// More comes after its end, so that is no place to stay at.
     pub open: bool,
     /// The size a drawing has unless the sheet says otherwise.
@@ -269,9 +277,23 @@ fn inline(src: &str) -> Rc<Vec<Decl>> {
     })
 }
 
+impl<S> Deref for El<S> {
+    type Target = Inner<S>;
+
+    fn deref(&self) -> &Inner<S> {
+        &self.0
+    }
+}
+
+impl<S> DerefMut for El<S> {
+    fn deref_mut(&mut self) -> &mut Inner<S> {
+        &mut self.0
+    }
+}
+
 impl<S> El<S> {
     pub fn new(tag: &'static str, class: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(Inner {
             tag,
             key: None,
             class: class.into(),
@@ -283,10 +305,15 @@ impl<S> El<S> {
             disabled: false,
             inert: false,
             stick: false,
+            far: false,
             open: false,
             size: None,
             anchor: None,
-        }
+        }))
+    }
+
+    pub(crate) fn open_up(self) -> Inner<S> {
+        *self.0
     }
 
     /// Names the element among its siblings, so it is recognised when they move.
@@ -374,6 +401,12 @@ impl<S> El<S> {
 
     pub fn anchor(mut self, a: Anchor) -> Self {
         self.anchor = Some(a);
+        self
+    }
+
+    /// Only stands for what belongs there, as it is too far away to be seen. See [`On::Near`].
+    pub fn far(mut self) -> Self {
+        self.far = true;
         self
     }
 

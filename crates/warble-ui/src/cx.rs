@@ -163,7 +163,7 @@ pub struct Cx {
     /// What a screen reader calls it, for a click or a menu.
     pub name: String,
     /// That element and everything around it, by class.
-    pub boxes: Vec<(Vec<Atom>, Rect)>,
+    pub boxes: Vec<(Rc<[Atom]>, Rect)>,
     /// The name of the window it is in, and how large that is.
     pub win: Rc<str>,
     pub window: Point,
@@ -195,6 +195,8 @@ pub struct Cx {
     pub asks: Vec<Ask>,
     /// Lets the event go on to the elements around this one.
     pub pass: bool,
+    /// Nothing that shows is different after this, so the screen doesn't have to be described again.
+    pub same: bool,
 }
 
 impl Cx {

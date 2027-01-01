@@ -469,11 +469,10 @@ impl App {
         emoji::groups()
     }
 
-    /// Whether a text names you.
-    pub fn names_me(&self, chat: &Id, text: &str) -> bool {
+    /// What you are called in a chat.
+    pub fn own_names(&self, chat: &Id) -> Vec<String> {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        let names: Vec<String> = self.own_name().into_iter().chain(nick).collect();
-        crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
+        self.own_name().into_iter().chain(nick).collect()
     }
 
     /// When something was said: just now, or the time.
@@ -501,14 +500,17 @@ impl App {
     }
 
     /// The start of what is loaded came into view.
-    pub fn older(&mut self, chat: &Id) {
+    pub fn older(&mut self, chat: &Id) -> bool {
         let shown = self.shown;
-        let Some(c) = self.chats.get_mut(chat) else { return };
+        let Some(c) = self.chats.get_mut(chat) else { return false };
         if shown < c.msgs.len() {
-            self.shown += SHOWN;
+            // Only a few at a time, as all of them would take longer than one picture stays on the screen.
+            self.shown += 24;
+            return true;
         } else if c.more && !std::mem::replace(&mut c.asked, true) {
             self.send(Cmd::Older(chat.clone()));
         }
+        false
     }
 
     /// The end of what is loaded came into view.
