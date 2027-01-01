@@ -3517,6 +3517,29 @@ fn a_file_that_is_still_being_downloaded() {
     assert!(s.app.toasts.iter().any(|t| t.text == "Map.zip.CRDOWNLOAD is still being downloaded"));
 }
 
+/// A line of pixels, one wide, that an edge cuts in half: from left to right, and from top to bottom.
+struct Half([f32; 2], [f32; 2]);
+
+impl Half {
+    fn contains(&self, x: u32, y: u32) -> bool {
+        let within = |at: u32, [from, to]: [f32; 2]| (from..to).contains(&(at as f32 + 0.5));
+        within(x, self.0) && within(y, self.1)
+    }
+}
+
+/// Where the edge of something lies right in the middle of pixels. Whether they belong to it is up to who draws them, so
+/// either is right.
+fn half_pixels(scene: &warble_ui::paint::Scene) -> Vec<Half> {
+    let half = |e: f32| (e.fract() - 0.5).abs() < 0.001;
+    let mut all = vec![];
+    for [x, y, w, h] in scene.shapes.iter().map(|s| s.rect) {
+        let (wide, high) = ([x.floor(), (x + w).ceil()], [y.floor(), (y + h).ceil()]);
+        all.extend([y, y + h].into_iter().filter(|e| half(*e)).map(|e| Half(wide, [e.floor(), e.ceil()])));
+        all.extend([x, x + w].into_iter().filter(|e| half(*e)).map(|e| Half([e.floor(), e.ceil()], high)));
+    }
+    all
+}
+
 /// The first pictures of a start are drawn by the processor. Nobody may see when the graphics card takes over.
 #[test]
 fn the_processor_draws_the_same() {
@@ -3528,10 +3551,17 @@ fn the_processor_draws_the_same() {
         let back = warble_ui::Color::from_hex(if dark { "1f1e1d" } else { "faf9f5" }).unwrap();
         let Some(ours) = s.stage.soft_picture(&mut soft, scale, back) else { continue };
         let card = s.stage.picture(&mut gpu, scale, back);
+        let mut scene = warble_ui::paint::Scene::new(scale);
+        s.stage.ui.draw(&mut scene, s.stage.now);
+        let halves = half_pixels(&scene);
         let far = |(a, b): (&u8, &u8)| a.abs_diff(*b);
-        let most = ours.pixels().zip(card.pixels()).map(|(a, b)| a.0.iter().zip(&b.0).map(far).max().unwrap_or(0));
-        let (off, worst) = most.fold((0, 0), |(n, w), d| (n + u32::from(d > 3), w.max(d)));
-        // Where two colors meet right in the middle of a pixel, either is right.
+        let (mut off, mut worst) = (0, 0);
+        for ((x, y, a), b) in ours.enumerate_pixels().zip(card.pixels()) {
+            let d = a.0.iter().zip(&b.0).map(far).max().unwrap_or(0);
+            if d > 3 && !halves.iter().any(|h| h.contains(x, y)) {
+                (off, worst) = (off + 1, worst.max(d));
+            }
+        }
         if off > 4 {
             if let Some(to) = std::env::var_os("WARBLE_PICTURES") {
                 let to = std::path::Path::new(&to);
