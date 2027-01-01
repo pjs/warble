@@ -59,7 +59,10 @@ jobs:
           sw_vers
           csrutil status
           brew list openssl@3 >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install openssl@3
-          OPENSSL="$(brew --prefix openssl@3)/bin/openssl" python3 .github/try/signing.py found
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          export OPENSSL
+          .github/try/trust.sh || true
+          python3 .github/try/signing.py found
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
