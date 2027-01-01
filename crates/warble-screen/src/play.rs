@@ -198,12 +198,13 @@ mod tests {
         let bad = |data| Packet { codec: H264, ..av1(data, 0, true) };
         let start = Instant::now();
         let mut taken = 0;
-        while start.elapsed() < Duration::from_secs(2) {
+        // A busy computer needs longer for as many.
+        while start.elapsed() < Duration::from_secs(2) || taken <= 500 {
             p.push(bad(vec![7; 30]));
             taken += 1;
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(taken > 500 && p.look().serial() == 0);
+        assert_eq!(p.look().serial(), 0);
         // All the starts are used up, so a good one has to wait a moment before it is shown.
         until("it goes on", || {
             p.push(bad(good()));

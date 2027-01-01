@@ -787,12 +787,15 @@ mod tests {
         let known = gpu.slots.len();
         assert!(draw(&mut gpu, 1.0) == before);
         assert_eq!(gpu.slots.len(), known, "nothing was drawn anew");
-        // It is full in the end, and starts over.
+        // It is full in the end, and starts over. The letters are at other places in it then, which some cards that are
+        // only software round a little differently.
         while gpu.slots.len() >= known {
             size += 1.0;
             draw(&mut gpu, size);
         }
-        assert!(draw(&mut gpu, 1.0) == before);
+        let after = draw(&mut gpu, 1.0);
+        let off = after.as_raw().iter().zip(before.as_raw()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(2), "off by up to {off:?}");
     }
 
     /// A driver is updated just while something is drawn. That picture is missing, and everything goes on.

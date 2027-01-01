@@ -467,7 +467,7 @@ fn copied_while_it_runs() {
     let mut copies = vec![];
     // Whether the two files of a copy still fit is a matter of luck, so there are more of them until one is torn.
     let mut torn = false;
-    let mut last = String::new();
+    let (mut last, mut said) = (String::new(), 0);
     for i in 0..30 {
         if i >= 6 && torn {
             break;
@@ -505,8 +505,11 @@ fn copied_while_it_runs() {
             copies.push(to);
         }
         last = format!("while {i} 7");
+        said += 16;
     }
-    ann.within(90, "the last one", |p| p.msg(room, &last).is_some());
+    // Nobody's messages show faster than one a second for long, and it takes more of them until a copy is torn on some
+    // computers than on others.
+    ann.within(90 + said, "the last one", |p| p.msg(room, &last).is_some());
     drop(ben);
     let mut mended = 0;
     for (i, c) in copies.into_iter().enumerate() {

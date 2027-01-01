@@ -871,7 +871,7 @@ fn an_invite_outlasts_the_setup() {
 #[test]
 fn whoever_waits_gets_in_with_an_invite_that_is_off() {
     common::log();
-    let [mut alice, bob] = ["Alice", "Bob"].map(Pc::person);
+    let [mut alice, mut bob] = ["Alice", "Bob"].map(Pc::person);
     let room = alice.make_room("Lounge");
     alice.send(Cmd::Room { room, what: RoomSet::Approve(true) });
     alice.until("it is set", |p| p.rooms[&room].settings.approve);
@@ -882,6 +882,7 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
         |p: &mut Pc| p.hear("he waits", |e| matches!(e, Event::Joining(_, Joining::Waiting { .. })).then_some(()));
     bob.send(Cmd::Join { link: link.clone(), name: None });
     alice.until("he asks", asks);
+    waits(&mut bob);
     let mut bob = bob.again();
     bob.hear("he knows that he asked", |e| {
         matches!(e, Event::Joining(_, Joining::Looking { asked: true, .. })).then_some(())
@@ -907,7 +908,7 @@ fn whoever_waits_gets_in_with_an_invite_that_is_off() {
 #[test]
 fn several_invites_at_once() {
     common::log();
-    let [mut alice, mut carol, mut erin, bob] = ["Alice", "Carol", "Erin", "Bob"].map(Pc::person);
+    let [mut alice, mut carol, mut erin, mut bob] = ["Alice", "Carol", "Erin", "Bob"].map(Pc::person);
     let (lounge, den, attic) = (alice.make_room("Lounge"), carol.make_room("Den"), erin.make_room("Attic"));
     alice.send(Cmd::Room { room: lounge, what: RoomSet::Approve(true) });
     alice.until("it is set", |p| p.rooms[&lounge].settings.approve);
@@ -919,6 +920,7 @@ fn several_invites_at_once() {
     // Alice has to let him in, and nobody is there in the other two.
     bob.send(Cmd::Join { link: links[0].clone(), name: None });
     alice.until("he asks", asks);
+    bob.hear("he knows that he asked", |e| matches!(e, Event::Joining(_, Joining::Waiting { .. })).then_some(()));
     bob.send(Cmd::Join { link: links[1].clone(), name: Some("Bobby Den".into()) });
     bob.send(Cmd::Join { link: links[2].clone(), name: None });
     let mut bob = bob.again();
@@ -1405,7 +1407,9 @@ fn a_room_where_nothing_happens_rests() {
     alice.send(Cmd::Look(Some(room)));
     bob.say(room, "good night");
     alice.reads(room, "good night");
-    std::thread::sleep(std::time::Duration::from_secs(7));
+    // The chat is looked at again a few seconds after the last message, and the seconds last longer where the timers of
+    // the system are coarse, as on Windows.
+    std::thread::sleep(std::time::Duration::from_secs(12));
     for p in [&mut alice, &mut bob] {
         p.see();
     }
