@@ -33,6 +33,8 @@ const MOST_EARLY: usize = 300;
 const AHEAD: u32 = 100;
 /// What could have been heard so many milliseconds ago is left out, and all up to what could have been this long ago.
 const OLD: f64 = 400.0;
+/// How many units the line may hold up so that all of them are still heard.
+const BEHIND: u32 = 100;
 const OLD_ENOUGH: f64 = 10.0;
 const STEREO: usize = 2;
 
@@ -93,6 +95,9 @@ pub struct Incoming {
     /// How many samples of each side are asked for at once, when that was, and how it goes on from there.
     bit: usize,
     began: f64,
+    /// When the speakers last took something, and whether they stood still until now.
+    took: f64,
+    stood: bool,
     turn: Turn,
 }
 
@@ -139,6 +144,8 @@ impl Incoming {
             loud: 0.0,
             bit: UNIT,
             began: 0.0,
+            took: 0.0,
+            stood: false,
             turn: Turn::whole(UNIT),
         })
     }
@@ -249,6 +256,7 @@ impl Incoming {
     /// The same for one bit of a turn. `now` is when it is mixed, not when it is heard.
     pub fn take_in(&mut self, turn: Turn, out: &mut [f32], now: f64) -> bool {
         (self.bit, self.began, self.turn) = ((out.len() / STEREO).max(1), now - turn.late, turn);
+        self.stood = now - std::mem::replace(&mut self.took, now) > OLD;
         while self.pcm.len() < out.len() {
             if !self.step() {
                 break;
@@ -331,8 +339,22 @@ impl Incoming {
     }
 
     /// After the speakers stood still, nobody wants to hear all that was said meanwhile. Goes on with what is said now,
-    /// or with nothing. What the line held up that long is another matter: it has only just come.
+    /// or with nothing. What the line held up for a moment is heard in full and caught up, but not if it is too much: in a
+    /// talk, it is worse to be seconds behind than to miss what is old.
     fn leave_behind(&mut self, next: u32) -> Option<u32> {
+        if !std::mem::take(&mut self.stood) {
+            let wait = (self.wait / 10.0).ceil() as u32;
+            // Not the newest that ever came, because someone with another microphone counts from the beginning.
+            let newest = self.early.last_key_value().map_or(next, |(seq, p)| seq + p.units);
+            if newest.saturating_sub(next) <= BEHIND + wait {
+                return Some(next);
+            }
+            let to = newest - wait - 1;
+            self.early = self.early.split_off(&to);
+            self.pcm.clear();
+            self.next = self.early.keys().next().copied().or(Some(to));
+            return self.next;
+        }
         let waited = |seq: u32, p: &Packet| self.began - self.due(seq).max(p.at);
         if self.early.first_key_value().is_none_or(|(seq, p)| waited(*seq, p) < OLD) {
             return Some(next);
@@ -647,18 +669,38 @@ mod tests {
                 }
             }
         }
-        // The line holds everything up for a while. That is heard all the same.
-        let (mut b, mut heard) = (Incoming::new().unwrap(), 0);
-        for i in 0..1000u32 {
-            let now = f64::from(i) * 10.0;
-            if i < 200 {
-                b.put(i, &packets[i as usize % 100], now);
-            } else if i >= 270 {
-                b.put(i - 70, &packets[i as usize % 100], now);
+    }
+
+    #[test]
+    fn a_short_stop_of_the_line_is_heard_and_a_long_one_is_not() {
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let mut p = vec![wrap(Level::Full, false)];
+        e.encode(&hum(1, 1), &mut p).unwrap();
+        for held in [30, 50, 100, 150, 300, 1000, 3000] {
+            let (mut b, mut was, mut skipped) = (Incoming::new().unwrap(), 0, 0);
+            let end = 200 + held;
+            for i in 0..end + 1000 {
+                let now = f64::from(i) * 10.0;
+                // All of it comes at once after that.
+                match i {
+                    _ if (200..end).contains(&i) => {}
+                    _ if i == end => (200..=i).for_each(|n| b.put(n, &p, now)),
+                    _ => b.put(i, &p, now),
+                }
+                b.take(&mut [0.0; UNIT * 2], now);
+                let Some(n) = b.next else { continue };
+                skipped += n.saturating_sub(was + 2);
+                was = n;
+                // In a talk it is worse to be late than to miss something.
+                let most = match i.saturating_sub(end) {
+                    0..600 if held <= 100 => 110,
+                    0..600 => 30,
+                    _ => 5,
+                };
+                assert!(i < end || i - n.min(i) <= most, "{} units late at {i} after {held}", i - n);
             }
-            heard += u32::from(b.take(&mut [0.0; UNIT * 2], now));
+            assert!(if held <= 100 { skipped == 0 } else { skipped < held }, "{skipped} skipped after {held}");
         }
-        assert!(heard > 900, "{heard} units are heard");
     }
 
     #[test]
