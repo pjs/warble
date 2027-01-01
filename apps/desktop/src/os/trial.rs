@@ -7,17 +7,27 @@
 //! it hasn't seen yet, and with this it does most of that while nobody waits for it.
 
 use std::io::Read;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use velopack::bundle::load_bundle_from_file;
 use warble_update::{Res, Version};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::{
     GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode, THREAD_ERROR_MODE,
 };
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::PWSTR;
 
 use super::update::Trial;
 
@@ -79,8 +89,8 @@ fn unpacked(package: &Path, stop: &AtomicBool) -> Trial {
 
 /// Tries the program that `fill` puts into a new folder and names, and takes the folder away again.
 fn in_folder(what: &str, fill: impl FnOnce(&Path) -> Res<PathBuf>, package: &Path, stop: &AtomicBool) -> Trial {
-    // If Warble is ended in between, what is in this folder goes after a day. Another copy may be trying one, too. With
-    // this ending, `rescue` never takes it for a whole version.
+    // If Warble is ended in between, what is in this folder goes after the next start. Another copy may be trying one, too.
+    // With this ending, `rescue` never takes it for a whole version.
     let dir =
         package.with_file_name("VelopackTemp").join(format!("{what}-{}.{}", std::process::id(), super::rescue::HALF));
     let ready = || -> Res<_> {
@@ -106,6 +116,45 @@ fn in_folder(what: &str, fill: impl FnOnce(&Path) -> Res<PathBuf>, package: &Pat
     r
 }
 
+/// Whether this is a folder of a trial whose Warble isn't there any more.
+pub fn is_left(name: &str) -> bool {
+    let id = name.strip_suffix(super::rescue::HALF).and_then(|n| n.strip_suffix('.'));
+    let id = id.and_then(|n| n.strip_prefix("trial-").or_else(|| n.strip_prefix("own-")));
+    // No trial of this copy is under way while it clears up.
+    id.and_then(|n| n.parse().ok()).is_some_and(|id| id == std::process::id() || !is_warble(id))
+}
+
+/// Whether a program with this number runs and is called like this one. Windows gives the numbers of old programs to new
+/// ones.
+fn is_warble(id: u32) -> bool {
+    let (mut name, mut len) = ([0_u16; 1024], 1024);
+    // SAFETY: the handle is closed by its owner, and no more than `len` is written.
+    let known = unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return false };
+        let _mine = OwnedHandle::from_raw_handle(h.0);
+        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &raw mut len).is_ok()
+    };
+    let path = PathBuf::from(String::from_utf16_lossy(&name[..len as usize]));
+    let own = std::env::current_exe().ok();
+    known && own.is_some_and(|o| o.file_name() == path.file_name())
+}
+
+/// Windows ends this program, and what it has started, once what is returned is gone. That also happens if Warble crashes or
+/// is ended.
+fn bound(child: &Child) -> windows::core::Result<OwnedHandle> {
+    let mut how = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    how.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = u32::try_from(size_of_val(&how)).unwrap_or_default();
+    // SAFETY: the handles are open during this, `how` is what is asked for, and nobody else has the new handle.
+    unsafe {
+        let job = CreateJobObjectW(None, None)?;
+        let mine = OwnedHandle::from_raw_handle(job.0);
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const how).cast(), size)?;
+        AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))?;
+        Ok(mine)
+    }
+}
+
 /// Asks a program for its version.
 fn try_out(exe: &Path, most: Duration, stop: &AtomicBool) -> Trial {
     let mut c = Command::new(exe);
@@ -123,6 +172,7 @@ fn try_out(exe: &Path, most: Duration, stop: &AtomicBool) -> Trial {
             return if never { Trial::Fails { answers: false } } else { Trial::Unclear };
         }
     };
+    let _bound = bound(&child).inspect_err(|e| log::info!("a trial may go on without Warble: {e}"));
     let until = Instant::now() + most;
     let end = loop {
         match child.try_wait() {
@@ -187,5 +237,71 @@ mod tests {
         assert_eq!(ends("2"), Trial::Fails { answers: true });
         assert_eq!(std::fs::read_dir(dir.join("VelopackTemp")).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// This test starts itself once more, and that one is ended in the middle of a trial.
+    #[test]
+    fn a_trial_ends_with_warble() {
+        const DIR: &str = "WARBLE_TEST_TRIAL";
+        let go = AtomicBool::new(false);
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            let busy = dir.join("busy");
+            let fill = |to: &Path| {
+                let to = to.join("long.cmd");
+                // The file grows for as long as this runs.
+                let again = format!(">> \"{}\" echo x", busy.display());
+                std::fs::write(&to, format!("@echo off\r\n:a\r\n{again}\r\nping -n 2 127.0.0.1 > nul\r\ngoto a\r\n"))?;
+                Ok(to)
+            };
+            in_folder("trial", fill, &dir.join("package"), &go);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("warble-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let busy = dir.join("busy");
+        let mut other = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "os::trial::tests::a_trial_ends_with_warble"])
+            .env(DIR, &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let soon = |is: &dyn Fn() -> bool| {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                is()
+            })
+        };
+        assert!(soon(&|| busy.exists()));
+        let left = format!("trial-{}.{}", other.id(), super::super::rescue::HALF);
+        assert!(dir.join("VelopackTemp").join(&left).exists());
+        let grows = || {
+            let had = std::fs::metadata(&busy).unwrap().len();
+            std::thread::sleep(Duration::from_secs(3));
+            std::fs::metadata(&busy).unwrap().len() > had
+        };
+        assert!(grows(), "the trial runs");
+        assert!(!is_left(&left), "its Warble is still there");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        drop(other);
+        assert!(!grows(), "the trial has ended, too");
+        assert!(soon(&|| is_left(&left)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_folders_of_trials_go() {
+        for (name, goes) in [
+            ("trial-0.copy", true),
+            ("own-0.copy", true),
+            ("trial-.copy", false),
+            ("trial-0", false),
+            ("something", false),
+            ("tmp_a.copy", false),
+        ] {
+            assert_eq!(is_left(name), goes, "{name}");
+        }
+        assert!(is_warble(std::process::id()));
     }
 }

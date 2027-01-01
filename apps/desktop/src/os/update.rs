@@ -880,7 +880,7 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
     }
 }
 
-/// Takes away what an installer that was ended halfway had unpacked, which can be two whole versions. Nothing is there to
+/// Takes away what an installer or a trial that was ended halfway had unpacked, which can be two whole versions. Nothing is there to
 /// bring back any more, because this version runs, and the lock shows that no other installer is at work.
 #[cfg(not(target_os = "linux"))]
 fn sweep() {
@@ -902,19 +902,31 @@ fn sweep() {
 
 #[cfg(not(target_os = "linux"))]
 fn is_unpacked(f: &std::fs::DirEntry) -> bool {
-    f.file_name().to_string_lossy().starts_with("tmp_")
+    let name = f.file_name();
+    let name = name.to_string_lossy();
+    #[cfg(windows)]
+    if super::trial::is_left(&name) {
+        return true;
+    }
+    name.starts_with("tmp_")
 }
 
 /// The `AppImage` is never unpacked.
 #[cfg(target_os = "linux")]
 fn sweep() {}
 
+/// What an `AppImage` that is tried is called until that is done.
+const TRIED: &str = "trial-";
 /// How long something that another copy may be waiting for stays.
 const OTHERS: Duration = Duration::from_hours(30 * 24);
 /// The same for a download that was cut off.
 const HALF: Duration = Duration::from_hours(7 * 24);
 
 fn is_left(name: &str, age: Duration, own: Option<&Version>, keep: Keep, next: Option<&Version>) -> bool {
+    // Nobody else uses this folder on Linux, and no trial is under way while this copy clears up.
+    if cfg!(target_os = "linux") && name.starts_with(TRIED) {
+        return true;
+    }
     let half = name.strip_suffix(".partial");
     // A download that goes on was written to a moment ago.
     if half.is_some() && age <= SILENT * 2 {
@@ -1183,7 +1195,7 @@ fn tried_from(package: &Path, files: &[File], v: &Version, own: &Path, stop: &At
     use std::os::unix::fs::PermissionsExt;
 
     // If Warble is ended in between, this goes like a download that was cut off.
-    let new = package.with_file_name(format!("trial-{}.partial", std::process::id()));
+    let new = package.with_file_name(format!("{TRIED}{}.partial", std::process::id()));
     let unpack = || -> Res {
         let _ = std::fs::remove_file(&new);
         velopack::bundle::load_bundle_from_file(package)?
@@ -1224,6 +1236,14 @@ fn try_out(image: &Path, most: Duration, stop: &AtomicBool) -> Trial {
     for v in ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
         c.env_remove(v);
     }
+    let own = rustix::process::getpid();
+    let bind = move || {
+        // The system ends it together with this one, also if that crashes or is ended.
+        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+        if rustix::process::getppid() == Some(own) { Ok(()) } else { Err(rustix::io::Errno::SRCH.into()) }
+    };
+    // SAFETY: it only makes two calls to the system, which are allowed between the start of a program and its first step.
+    unsafe { c.pre_exec(bind) };
     let until = Instant::now() + most;
     let started = loop {
         match c.spawn() {
@@ -1379,6 +1399,7 @@ mod tests {
         assert!(!is_left(&name("1.1.0"), now, Some(&own), Keep::Halves, None));
         assert!(is_left(&name("1.1.0"), OTHERS * 2, Some(&own), Keep::Halves, None), "nobody waits for that long");
         let partial = name("1.1.0").replace(".nupkg", ".partial");
+        assert_eq!(is_left("trial-7.partial", now, Some(&own), Keep::Halves, None), cfg!(target_os = "linux"));
         assert!(!is_left(&partial, Duration::from_secs(20), Some(&own), Keep::Halves, None));
         assert!(
             !is_left(&partial, Duration::from_hours(1), Some(&own), Keep::Halves, None),
@@ -1524,6 +1545,46 @@ mod tests {
         assert!(web.save(&from, most, &to).is_err());
         assert_eq!(std::fs::metadata(&to).unwrap().len(), 30_030);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This test starts itself once more, and that one is ended in the middle of a trial.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_trial_ends_with_warble() {
+        const DIR: &str = "WARBLE_TEST_TRIAL";
+        if let Some(dir) = std::env::var_os(DIR) {
+            try_out(&Path::new(&dir).join("long"), Duration::from_mins(1), &AtomicBool::new(false));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("warble-bound-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (long, number) = (dir.join("long"), dir.join("number"));
+        std::fs::write(&long, format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", number.display())).unwrap();
+        std::fs::set_permissions(&long, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "os::update::tests::a_trial_ends_with_warble"])
+            .env(DIR, &dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let soon = |is: &dyn Fn() -> bool| {
+            (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                is()
+            })
+        };
+        let id = || std::fs::read_to_string(&number).ok()?.trim().parse::<u32>().ok();
+        assert!(soon(&|| id().is_some()));
+        // One that has ended may stay in the list until the system takes it out.
+        let runs = || {
+            let about = std::fs::read_to_string(format!("/proc/{}/stat", id().unwrap())).unwrap_or_default();
+            about.rsplit_once(") ").is_some_and(|(_, s)| !s.starts_with(['Z', 'X']))
+        };
+        assert!(runs());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(soon(&|| !runs()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
