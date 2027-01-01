@@ -172,6 +172,9 @@ struct Found {
 }
 
 const FOUND: &str = "copies found";
+/// The numbers of the last copies that this device wrote, oldest first.
+const WRITTEN: &str = "copies written";
+const MOST_WRITTEN: usize = 64;
 /// How long a copy that was asked for may take.
 const ASKED: Duration = Duration::from_secs(600);
 /// From how many devices such copies wait.
@@ -372,6 +375,10 @@ impl Node {
         let old: u64 = self.store.get("copy number")?.unwrap_or(0);
         let number = (clock().max(0) as u64).max(old + 1);
         self.store.set("copy number", &number)?;
+        let mut written = self.written(old);
+        written.push(number);
+        written.drain(..written.len().saturating_sub(MOST_WRITTEN));
+        self.store.set(WRITTEN, &written)?;
         let sig = self.me.key.sign(Use::Record, &Copy::print(&me, number, &sealed));
         let copy = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
         let mine = Mine { copy, made: clock(), all: whole, main, friends };
@@ -516,6 +523,8 @@ impl Node {
             }
         } else if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine)) {
             self.send(d, &Wire::WantCopy { who, number: *n });
+        } else if let Some(number) = self.before_this(numbers, known) {
+            self.send(d, &Wire::WantCopy { who, number });
         }
         if let Err(e) = self.choose_holders() {
             tracing::warn!("who holds the copy for friends isn't settled: {e}");
@@ -524,6 +533,24 @@ impl Node {
         if mine > numbers.iter().copied().max().unwrap_or(0) && self.holds_mine(d) {
             self.give_copy(*d);
         }
+    }
+
+    /// The numbers of the last copies that this device wrote. Before there was a list of them, only the last was noted.
+    fn written(&self, last: u64) -> Vec<u64> {
+        let all: Vec<u64> = self.store.get(WRITTEN).ok().flatten().unwrap_or_default();
+        if all.is_empty() { vec![last] } else { all }
+    }
+
+    /// The newest copy that came after one of this device's own and that it knows nothing of. It wrote that one itself if
+    /// its files were set back to an older state since, and then only this copy tells what its person did in between, such
+    /// as joining a room or blocking someone. Another device of theirs that is here tells all that itself.
+    fn before_this(&self, numbers: &[u64], known: u64) -> Option<u64> {
+        if self.own_cards().iter().any(|c| self.net.link(&c.what.id()).is_some()) {
+            return None;
+        }
+        let written = self.written(self.store.get("copy number").ok().flatten().unwrap_or(0));
+        let first = written.first().copied().unwrap_or(0);
+        numbers.iter().copied().filter(|n| *n > known.max(first) && !written.contains(n)).max()
     }
 
     pub fn on_want_copy(&mut self, d: &Hash, who: Hash, number: u64) -> Res {
@@ -592,6 +619,8 @@ impl Node {
             let Some(r) = r else { return Ok(()) };
             self.store.set("copy taken", &c.number)?;
             self.take_copied(r.keeps, by)?;
+            // Now the friends are to hold both together.
+            self.hold.due = true;
             return self.lost(&r.rooms, r.cards);
         };
         let Some(r) = r.or_else(|| open(words.open(&me.0, &c.sealed.copy).ok())) else { return Ok(()) };
@@ -1189,7 +1218,7 @@ fn take_over(store: &Store, old: &Store) -> Res {
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
     note_old(store, trace)?;
-    for name in ["port", "relay port", "copy number", MINE, WHO_HOLDS, crate::own::FORMER] {
+    for name in ["port", "relay port", "copy number", WRITTEN, MINE, WHO_HOLDS, crate::own::FORMER] {
         store.unset(name)?;
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;
