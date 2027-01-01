@@ -726,6 +726,7 @@ impl Node {
             n.hub.hush(&who, true);
         }
         // What changed right before this was closed may not be in the copy that friends hold.
+        n.load_hold()?;
         n.hold.due = true;
         n.load_doors()?;
         n.sweep_files()?;

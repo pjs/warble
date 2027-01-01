@@ -4,7 +4,7 @@
 //! What is kept for a person in case their own devices are away or lost: the copy of their lists that friends hold,
 //! direct messages that wait with a bot, and backup files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -34,8 +34,20 @@ const COPY_WAITS: Duration = Duration::from_secs(60);
 const COPY_EACH: Duration = Duration::from_secs(5);
 /// Up to so many linked devices get it at once.
 const FEW: usize = 16;
+/// How long it may take until friends hold what matters little, such as how far a chat was read.
+const SMALL_WAITS: i64 = 3_600_000;
 const DAY: i64 = 86_400_000;
 const MONTH: i64 = 30 * DAY;
+/// How many friends hold a copy. In a big room, one for everybody would be a lot of traffic each time.
+const HOLDERS: usize = 16;
+/// How many of them there are in each room if possible, and how many at most because of that. Whoever comes back meets the
+/// people of one room first.
+const HOLD_IN_EACH: usize = 3;
+const MOST_HOLDERS: usize = 32;
+/// Someone who wasn't seen for this long makes room for another friend.
+const AWAY: i64 = 14 * DAY;
+/// How long the key for copies stays after one was taken in. Whoever answered first may have held an old one.
+const SEED_STAYS: i64 = DAY;
 /// The largest copy a friend holds.
 const MOST: usize = 4 << 20;
 const BAG: usize = 2 << 20;
@@ -76,6 +88,55 @@ struct Trail {
     /// The hash of what is sealed, so that a device can tell without the recovery code whether it still counts.
     of: Hash,
     sealed: Vec<u8>,
+}
+
+/// The last copy this device made.
+#[derive(Serialize, Deserialize)]
+struct Mine {
+    copy: Copy,
+    made: i64,
+    /// What is in it, and the part of it that friends should have soon.
+    all: Hash,
+    main: Hash,
+    /// Which devices of others in each room are in it, and whether it says where they are.
+    friends: HashMap<Hash, Vec<(Hash, bool)>>,
+}
+
+const MINE: &str = "my copy";
+/// The friends who hold it.
+const WHO_HOLDS: &str = "copy holders";
+/// On which of the last 32 days people were here: the last one, and a bit for each.
+const DAYS: &str = "days here";
+
+/// Chooses who holds a copy. Those who did before go on, as long as they fit. Of the others, the ones who were here on
+/// more days come first. `rooms` has the other people in each room.
+fn choose(
+    me: &Hash,
+    rooms: &[BTreeSet<Hash>],
+    had: &[Hash],
+    fits: impl Fn(&Hash) -> bool,
+    days: impl Fn(&Hash) -> u32,
+) -> Vec<Hash> {
+    let all: BTreeSet<Hash> = rooms.iter().flatten().copied().collect();
+    if all.len() <= HOLDERS {
+        return all.into_iter().collect();
+    }
+    let mut out: Vec<Hash> = had.iter().filter(|w| all.contains(w) && fits(w)).copied().collect();
+    let mut others: Vec<Hash> = all.into_iter().filter(|w| !out.contains(w) && fits(w)).collect();
+    // Among equals, everyone chooses different ones.
+    others.sort_by_cached_key(|w| (std::cmp::Reverse(days(w)), Hash::of("warble holder", &[&me.0, &w.0])));
+    let mut rooms: Vec<&BTreeSet<Hash>> = rooms.iter().collect();
+    rooms.sort_by_key(|r| r.len());
+    for r in rooms {
+        let there = out.iter().filter(|w| r.contains(w)).count();
+        let more = HOLD_IN_EACH.saturating_sub(there).min(MOST_HOLDERS.saturating_sub(out.len()));
+        let new: Vec<Hash> = others.iter().filter(|w| r.contains(w)).take(more).copied().collect();
+        others.retain(|w| !new.contains(w));
+        out.extend(new);
+    }
+    let more = HOLDERS.saturating_sub(out.len());
+    out.extend(others.into_iter().take(more));
+    out
 }
 
 /// How many devices of others in each room are in a copy.
@@ -131,11 +192,15 @@ pub struct Hold {
     /// A device was removed, so what this person's devices share needs a new key once the removed one can't read it.
     pub ring_due: bool,
     made: Option<Instant>,
-    mine: Option<Copy>,
+    /// Only something small changed, and this is when a new copy takes it in.
+    later: Option<Instant>,
+    mine: Option<Mine>,
+    /// Which friends hold that copy.
+    holders: Vec<Hash>,
+    /// On which days people were here.
+    days: HashMap<Hash, (i64, u32)>,
     /// Who still gets that copy, and when. Over a public relay it isn't sent while there may be more urgent things.
     owed: HashMap<Hash, Instant>,
-    /// Which devices of others in each room are in the last copy, and whether it says where they are.
-    friends: HashMap<Hash, Vec<(Hash, bool)>>,
     /// Up to which operation each chat was left with the bot.
     given: HashMap<Hash, Hash>,
     /// When the copies that were found were looked at last.
@@ -215,6 +280,16 @@ impl Node {
         Ok(())
     }
 
+    /// What this device knew about its copy when it was closed.
+    pub fn load_hold(&mut self) -> Res {
+        let fits = |m: &Mine| m.copy.who == self.me.id && m.copy.by.what.id() == self.me.device;
+        self.hold.mine = self.store.get(MINE)?.filter(fits);
+        self.hold.holders = self.store.get(WHO_HOLDS)?.unwrap_or_default();
+        self.hold.days = self.store.get(DAYS)?.unwrap_or_default();
+        Ok(())
+    }
+
+    /// Makes a new copy for friends if what is in it changed.
     fn write_copy(&mut self) -> Res {
         self.leave_trail()?;
         let ring = self.ring()?;
@@ -230,23 +305,46 @@ impl Node {
             rooms.push(*id);
             let list = p.room.list();
             let mut all: Vec<_> = list.devices().filter(|(_, c)| c.person != me).collect();
+            let had = self.hold.mine.as_ref().and_then(|m| m.friends.get(id)).map_or(&[][..], Vec::as_slice);
+            let stays = |d: &Hash, c: &DeviceCard| had.iter().any(|(h, _)| h == d) && self.is_around(&c.person);
             // Once for each, because links come and go meanwhile.
-            all.sort_by_cached_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
+            all.sort_by_cached_key(|(d, c)| {
+                (!stays(d, c), !self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open))
+            });
             let mut some = vec![];
             for (d, c) in all.into_iter().take(FRIENDS) {
                 let at: Option<Here> = self.store.get(&format!("at {}", d.hex()))?;
                 some.push((*d, at.is_some()));
                 cards.entry(*d).or_insert_with(|| (c.clone(), at.unwrap_or_default()));
             }
+            some.sort();
             friends.insert(*id, some);
         }
-        self.hold.friends = friends;
-        let r = Record { keeps: self.keeps.snapshot(), rooms, cards: cards.into_values().collect() };
+        let mut cards: Vec<_> = cards.into_values().collect();
+        cards.sort_by_key(|(c, _)| c.id());
+        let r = Record { keeps: self.keeps.snapshot(), rooms, cards };
+        let all = pack(&r);
+        let print = |b: &[u8]| Hash::of("warble record", &[b, &pack(&self.me.card), &self.account.copy]);
+        // Where someone is can also be found out in other ways, but only if the copy names them.
+        let keeps: Vec<_> = r.keeps.iter().filter(|(n, ..)| !n.starts_with("read/")).collect();
+        let named: Vec<_> = r.cards.iter().map(|(c, at)| (c, *at != Here::default())).collect();
+        let (whole, main) = (print(&all), print(&pack(&(keeps, &r.rooms, named))));
+        self.hold.later = None;
+        if let Some(m) = &self.hold.mine {
+            let age = clock() - m.made;
+            if m.all == whole {
+                return Ok(());
+            }
+            if m.main == main && (0..SMALL_WAITS).contains(&age) {
+                self.hold.later = Some(Instant::now() + Duration::from_millis((SMALL_WAITS - age) as u64));
+                return Ok(());
+            }
+        }
         let k = new_key();
         let sealed = Sealed {
             ring: seal::seal(&ring, &me.0, &k),
             copy: seal::seal_to(&self.account.copy, &me.0, &k)?,
-            body: seal::seal(&k, &me.0, &[&[FORM][..], &pack(&r)].concat()),
+            body: seal::seal(&k, &me.0, &[&[FORM][..], &all].concat()),
         };
         if sealed.body.len() > MOST {
             return Err("the copy for friends is too big".into());
@@ -255,11 +353,73 @@ impl Node {
         let number = (clock().max(0) as u64).max(old + 1);
         self.store.set("copy number", &number)?;
         let sig = self.me.key.sign(Use::Record, &Copy::print(&me, number, &sealed));
-        let c = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
-        self.hold.mine = Some(c);
+        let copy = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
+        let mine = Mine { copy, made: clock(), all: whole, main, friends };
+        self.store.set(MINE, &mine)?;
+        self.hold.mine = Some(mine);
+        self.choose_holders()?;
         for l in self.net.links() {
-            if !self.is_shut_out(&l.device()) {
+            if self.holds_mine(&l.device()) {
                 self.give_copy(l.device());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether someone is here, or was not long ago.
+    fn is_around(&self, who: &Hash) -> bool {
+        self.is_online(who) || clock() - self.last_seen(who) < AWAY
+    }
+
+    /// Whether a device is to have the copy of this person's own lists.
+    fn holds_mine(&self, d: &Hash) -> bool {
+        let holds = |w: &Hash| *w == self.me.id || self.hold.holders.contains(w);
+        self.known.get(d).is_some_and(|k| holds(&k.person) && !self.is_out(&k.person, d))
+    }
+
+    /// Looks at who holds the copy. Gives those who didn't before.
+    fn choose_holders(&mut self) -> Res<Vec<Hash>> {
+        if self.account.bot.is_some() {
+            return Ok(vec![]);
+        }
+        let today = clock() / DAY;
+        let mut days = self.hold.days.clone();
+        for w in self.net.links().iter().filter_map(|l| Some(self.known.get(&l.device())?.person)) {
+            let (last, bits) = days.entry(w).or_insert((today, 0));
+            *bits = bits.checked_shl((today - *last).clamp(0, 32) as u32).unwrap_or(0) | 1;
+            *last = today;
+        }
+        days.retain(|_, (last, _)| today - *last < 32);
+        if days != self.hold.days {
+            self.store.set(DAYS, &days)?;
+            self.hold.days = days;
+        }
+        let places = self.places.values().filter(|p| p.kind != warble_sync::members::Kind::Own);
+        let rooms: Vec<BTreeSet<Hash>> = places
+            .filter(|p| p.room.is_member(&self.me))
+            .map(|p| {
+                p.room.list().members.keys().filter(|w| **w != self.me.id && !self.has_blocked(w)).copied().collect()
+            })
+            .collect();
+        let seen = |w: &Hash| {
+            let (last, bits) = self.hold.days.get(w).copied().unwrap_or((today, 0));
+            bits.checked_shl((today - last).clamp(0, 32) as u32).unwrap_or(0).count_ones()
+        };
+        let now = choose(&self.me.id, &rooms, &self.hold.holders, |w| self.is_around(w), seen);
+        let new = now.iter().filter(|w| !self.hold.holders.contains(w)).copied().collect();
+        if now != self.hold.holders {
+            self.store.set(WHO_HOLDS, &now)?;
+            self.hold.holders = now;
+        }
+        Ok(new)
+    }
+
+    /// Someone may have left or stayed away, so that others hold the copy from now on.
+    fn give_new_holders(&mut self) -> Res {
+        let new = self.choose_holders()?;
+        for d in self.net.links().iter().map(|l| l.device()) {
+            if self.known.get(&d).is_some_and(|k| new.contains(&k.person)) && self.holds_mine(&d) {
+                self.give_copy(d);
             }
         }
         Ok(())
@@ -273,8 +433,8 @@ impl Node {
             let last = self.hold.owed.values().max().copied();
             let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
             self.hold.owed.entry(d).or_insert(next);
-        } else if let Some(c) = &self.hold.mine {
-            self.send(&d, &Wire::Copy(Box::new(c.clone())));
+        } else if let Some(m) = &self.hold.mine {
+            self.send(&d, &Wire::Copy(Box::new(m.copy.clone())));
         }
     }
 
@@ -282,8 +442,8 @@ impl Node {
         let due: Vec<Hash> = self.hold.owed.iter().filter(|(_, t)| **t <= Instant::now()).map(|(d, _)| *d).collect();
         for d in due {
             self.hold.owed.remove(&d);
-            if let Some(c) = self.hold.mine.as_ref().filter(|_| !self.is_shut_out(&d)) {
-                self.send(&d, &Wire::Copy(Box::new(c.clone())));
+            if let Some(m) = self.hold.mine.as_ref().filter(|_| self.holds_mine(&d)) {
+                self.send(&d, &Wire::Copy(Box::new(m.copy.clone())));
             }
         }
     }
@@ -294,13 +454,14 @@ impl Node {
         let Some(p) = self.places.get(room).filter(|p| p.kind != warble_sync::members::Kind::Own) else { return };
         let list = p.room.list();
         let there = list.devices().filter(|(_, c)| c.person != self.me.id).count();
-        let some = self.hold.friends.get(room).map_or(&[][..], Vec::as_slice);
+        let some = self.hold.mine.as_ref().and_then(|m| m.friends.get(room)).map_or(&[][..], Vec::as_slice);
         self.hold.due |= some.len() < there.min(FRIENDS) || some.iter().any(|(d, _)| list.device(d).is_none());
     }
 
     /// Somebody said where they are.
     pub fn friend_is_somewhere(&mut self, d: &Hash) {
-        self.hold.due |= self.hold.friends.values().flatten().any(|(f, at)| f == d && !at);
+        let named = self.hold.mine.iter().flat_map(|m| m.friends.values().flatten());
+        self.hold.due |= named.into_iter().any(|(f, at)| f == d && !at);
     }
 
     /// Tells a device which copies there are of its person's lists.
@@ -308,7 +469,7 @@ impl Node {
         let Some(who) = self.known.get(d).map(|k| k.person).filter(|w| !self.is_out(w, d)) else { return };
         let mut numbers: Vec<u64> = self.copies(&who).iter().map(|c| c.number).collect();
         if who == self.me.id {
-            numbers.extend(self.hold.mine.as_ref().map(|c| c.number));
+            numbers.extend(self.hold.mine.as_ref().map(|m| m.copy.number));
         }
         self.send(d, &Wire::Copies { who, numbers });
     }
@@ -322,7 +483,7 @@ impl Node {
             return;
         }
         let known: u64 = self.store.get("copy taken").ok().flatten().unwrap_or(0);
-        let mine = self.hold.mine.as_ref().map_or(0, |c| c.number);
+        let mine = self.hold.mine.as_ref().map_or(0, |m| m.copy.number);
         let waits = self.store.get::<Vec<u8>>("copy seed").ok().flatten().is_some();
         if waits {
             // The one with the highest number may not count, so this device asks for all that it hasn't seen.
@@ -336,7 +497,11 @@ impl Node {
         } else if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine)) {
             self.send(d, &Wire::WantCopy { who, number: *n });
         }
-        if self.hold.mine.as_ref().is_some_and(|c| !numbers.contains(&c.number)) {
+        if let Err(e) = self.choose_holders() {
+            tracing::warn!("who holds the copy for friends isn't settled: {e}");
+        }
+        // Another device of this person may have given it a newer one.
+        if mine > numbers.iter().copied().max().unwrap_or(0) && self.holds_mine(d) {
             self.give_copy(*d);
         }
     }
@@ -345,7 +510,7 @@ impl Node {
         // Only that person's own devices get it.
         if self.known.get(d).is_some_and(|k| k.person == who) {
             let mut all = self.copies(&who);
-            all.extend(self.hold.mine.clone().filter(|c| c.who == who));
+            all.extend(self.hold.mine.as_ref().map(|m| m.copy.clone()).filter(|c| c.who == who));
             if let Some(c) = all.into_iter().find(|c| c.number == number) {
                 self.send(d, &Wire::Copy(Box::new(c)));
             }
@@ -447,9 +612,14 @@ impl Node {
             self.hold.asked.0.clear();
         }
         let known: u64 = self.store.get("copy taken")?.unwrap_or(0);
-        // One was taken in, and no newer one is on its way, so the key for them has done its work.
-        if known > 0 && !self.hold.asked.0.iter().any(|n| *n > known) {
-            self.store.unset("copy seed")?;
+        // One was taken in, and no newer one came or is on its way, so the key for them has done its work.
+        if known > 0 && self.store.get::<Vec<u8>>("copy seed")?.is_some() {
+            let first: i64 = self.store.get("copy taken at")?.unwrap_or_else(clock);
+            self.store.set("copy taken at", &first)?;
+            let over = !(0..SEED_STAYS).contains(&(clock() - first));
+            if over && !self.hold.asked.0.iter().any(|n| *n > known) {
+                self.store.unset("copy seed")?;
+            }
         }
         let Some(mut found) = self.store.get::<Vec<Found>>(FOUND)? else { return Ok(()) };
         let me = self.me.id;
@@ -513,6 +683,7 @@ impl Node {
     }
 
     pub fn hold_tick(&mut self) -> Res {
+        self.hold.due |= self.hold.later.is_some_and(|t| t <= Instant::now());
         if self.hold.due
             && self.account.bot.is_none()
             && self.hold.made.is_none_or(|t| t.elapsed() > Duration::from_secs(30))
@@ -523,6 +694,7 @@ impl Node {
         self.give_copies();
         if self.hold.sorted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.sort_found()?;
+            self.give_new_holders()?;
         }
         self.leave_with_bots()
     }
@@ -972,7 +1144,7 @@ fn take_over(store: &Store, old: &Store) -> Res {
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
     note_old(store, trace)?;
-    for name in ["port", "relay port", "copy number", crate::own::FORMER] {
+    for name in ["port", "relay port", "copy number", MINE, WHO_HOLDS, crate::own::FORMER] {
         store.unset(name)?;
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;
@@ -996,5 +1168,39 @@ mod tests {
         assert!(half().is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn people(n: std::ops::Range<u8>) -> BTreeSet<Hash> {
+        n.map(|i| Hash([i; 48])).collect()
+    }
+
+    #[test]
+    fn a_few_friends_hold_a_copy() {
+        let me = Hash([255; 48]);
+        let pick =
+            |rooms: &[BTreeSet<Hash>], had: &[Hash]| choose(&me, rooms, had, |_| true, |w| u32::from(w.0[0] == 77));
+        // With few friends, all of them do, whether they are here or not.
+        let few = [people(0..9), people(5..HOLDERS as u8)];
+        assert_eq!(choose(&me, &few, &[], |_| false, |_| 0).len(), HOLDERS);
+
+        // The big room doesn't push out the small ones, and who is here often comes first.
+        let many = [people(0..200), people(200..204), people(204..205)];
+        let first = pick(&many, &[]);
+        assert_eq!(first.len(), HOLDERS);
+        assert!(first.contains(&Hash([77; 48])) && first.contains(&Hash([204; 48])));
+        assert_eq!(first.iter().filter(|w| many[1].contains(w)).count(), HOLD_IN_EACH);
+
+        // They stay, whoever else comes. Only the one who is gone is replaced.
+        assert_eq!(pick(&[people(0..220), many[1].clone(), many[2].clone()], &first), first);
+        let gone = first[0];
+        let next = choose(&me, &many, &first, |w| *w != gone, |_| 0);
+        assert_eq!(next.len(), HOLDERS);
+        assert!(!next.contains(&gone) && first[1..].iter().all(|w| next.contains(w)));
+
+        // Many small rooms get some in each, up to a limit.
+        let rooms: Vec<_> = (0..50).map(|i| people(i * 4..i * 4 + 4)).collect();
+        assert_eq!(pick(&rooms, &[]).len(), MOST_HOLDERS);
+        // Not everybody picks the same people out of a big room.
+        assert_ne!(choose(&Hash([254; 48]), &many, &[], |_| true, |_| 0), choose(&me, &many, &[], |_| true, |_| 0));
     }
 }

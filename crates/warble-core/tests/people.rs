@@ -1145,6 +1145,86 @@ fn forged(by: &Account, number: u64, keeps: Vec<(String, Moment, Option<Vec<u8>>
     (who, number, by.4.clone(), Key::from_seed(&by.1).sign(Use::Record, &print), sealed)
 }
 
+/// A copy is large, so friends get a new one only when something in it is new.
+#[test]
+fn friends_keep_the_copy_they_have() {
+    common::log();
+    let [mut alice, mut bob, carol] = ["Alice", "Bob", "Carol"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    bob.join(&alice.invite(room, true));
+    let (id, friend, blocked) = (alice.id(), bob.id(), carol.id());
+    let pause = || std::thread::sleep(std::time::Duration::from_secs(5));
+    let held = |bob: Pc| {
+        let (name, dir) = bob.off();
+        let c: Copy = open(&dir).get(&format!("copy {} new", id.hex())).unwrap().expect("he holds one");
+        (c.1, Pc::at(&name, dir))
+    };
+    let start = |p: Pc| {
+        let mut p = p.again();
+        p.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
+        pause();
+        p
+    };
+    let alice = start(alice);
+    let (first, bob) = held(bob);
+    bob.say(room, "something to read");
+    let mut alice = start(alice);
+    alice.reads(room, "something to read");
+    alice.send(Cmd::Look(Some(room)));
+    pause();
+    let alice = start(alice);
+    let (second, bob) = held(bob);
+    assert_eq!(first, second, "nothing that matters changed");
+
+    let alice = start(alice);
+    alice.send(Cmd::Block { who: blocked, yes: true });
+    pause();
+    let _alice = start(alice);
+    assert!(held(bob).0 > second, "she blocked someone");
+}
+
+/// The first friend to answer was away for long and holds an old copy. The newer one still counts when it comes, even if
+/// the key for a person's devices is another one by then.
+#[test]
+fn a_newer_copy_comes_after_an_old_one() {
+    common::log();
+    let [mut alice, mut bob, mut carol, mut dave] = ["Alice", "Bob", "Carol", "Dave"].map(Pc::person);
+    let room = alice.make_room("Lounge");
+    for p in [&mut bob, &mut carol, &mut dave] {
+        p.join(&alice.invite(room, true));
+    }
+    let (words, id) = (words(&mut alice), alice.id());
+    let (friend, other, blocked) = (bob.id(), carol.id(), dave.id());
+    let laptop = link(&mut alice, "Laptop");
+    let device = laptop.me.as_ref().unwrap().device;
+    drop(laptop.off());
+    let mut alice = alice.again();
+    alice.until("he is there", |p| p.people.get(&friend).is_some_and(|b| b.online));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let bob = bob.off();
+
+    alice.send(Cmd::RemoveDevice(device));
+    alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    alice.send(Cmd::Block { who: blocked, yes: true });
+    alice.until("he is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let mut alice = alice.again();
+    alice.until("she is there", |p| p.people.get(&other).is_some_and(|b| b.online));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    drop(alice.off());
+    let carol = carol.off();
+
+    let mut bob = Pc::at(&bob.0, bob.1);
+    let mut new = come_back(&words, id, room, &mut bob);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    new.see();
+    assert!(!new.people.get(&blocked).is_some_and(|c| c.blocked), "his copy is from before");
+    // Longer than it takes until the copies are looked at again.
+    std::thread::sleep(std::time::Duration::from_secs(62));
+    let _carol = Pc::at(&carol.0, carol.1);
+    new.within(60, "he is blocked again", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
+}
+
 /// Whoever has a stolen device that was removed can still write a copy for the recovery code, with a higher number than
 /// the real one, and a friend's app may hand it over.
 #[test]

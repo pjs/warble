@@ -2818,6 +2818,7 @@ impl Room {
                 }
             }
         }
+        self.note_resets(cx, &new);
         if all.len() < MANY_MORE {
             all.iter().for_each(|d| self.send_changes(cx, *d, new.clone()));
         } else {
@@ -2829,7 +2830,6 @@ impl Room {
             self.spread(cx.tick, &Msg::Changes(new), &all);
         }
         self.hello_soon(cx);
-        self.note_resets(cx, &new);
         if now.fingerprint() != was.fingerprint() {
             // An answer that didn't go with the list before may go with this one.
             self.answers.clear();
