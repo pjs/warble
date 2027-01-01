@@ -409,3 +409,50 @@ fn what_opens_the_microphone() {
         assert!(if *opens { open > 1200 } else { open < 15 }, "{name} opens it for {open} of 1500 units");
     }
 }
+
+/// A microphone and speakers that don't belong together have clocks that differ by up to about 200 millionths.
+#[test]
+fn echo_across_two_clocks() {
+    use crate::echo::tests::talk;
+    use crate::mic::Mic;
+    let far = talk(7, 4100);
+    let run = |ppm: f64| {
+        let mut m = Mic::new(Cleanup::default());
+        let (mut played, mut left, mut back, mut open) = (0, 0.0, 0.0, 0);
+        for i in 0..4000usize {
+            // Where the speakers are when the microphone begins and ends a unit, in samples.
+            let begins = (i * UNIT) as f64 * (1.0 + ppm / 1e6);
+            while ((played + 1) * UNIT) as f64 <= begins + 1.5 * UNIT as f64 {
+                m.hears_speakers(&far[played * UNIT..(played + 1) * UNIT]);
+                played += 1;
+            }
+            let at = |j: usize| {
+                let t = begins + j as f64 - 40.0 * 48.0;
+                if t < 0.0 {
+                    return 0.0;
+                }
+                let (a, f) = (t as usize, t.fract() as f32);
+                (far[a] * (1.0 - f) + far[a + 1] * f) * 0.5
+            };
+            let mut pcm: Vec<f32> = (0..UNIT).map(at).collect();
+            let before = power(&pcm);
+            let gate = m.run(&mut pcm, false);
+            if i >= 1000 {
+                back += before;
+                left += power(&pcm);
+                open += u32::from(gate != Gate::Shut);
+            }
+        }
+        (10.0 * (left / back).log10(), open as f32 / 30.0)
+    };
+    std::thread::scope(|s| {
+        for ppm in [-200.0, -100.0, 100.0, 200.0] {
+            let run = &run;
+            s.spawn(move || {
+                let (left, open) = run(ppm);
+                println!("{ppm}: {left} dB stay, open {open} % of the time");
+                assert!(left < -30.0 && open < 2.0, "{ppm}: {left} dB stay, open {open} % of the time");
+            });
+        }
+    });
+}

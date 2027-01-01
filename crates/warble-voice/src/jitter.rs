@@ -31,6 +31,9 @@ const SPARE: f64 = 1.0;
 const MOST_EARLY: usize = 300;
 /// For how many units to come it has to fit together with what the speakers take at once.
 const AHEAD: u32 = 100;
+/// What could have been heard so many milliseconds ago is left out, and all up to what could have been this long ago.
+const OLD: f64 = 400.0;
+const OLD_ENOUGH: f64 = 10.0;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
@@ -47,6 +50,8 @@ struct Packet {
     data: Vec<u8>,
     units: u32,
     end: bool,
+    /// When it came.
+    at: f64,
 }
 
 /// How a sound has been arriving, for whoever sends it.
@@ -184,7 +189,7 @@ impl Incoming {
         }
         self.measure(now);
         self.health.came += units as u32;
-        let p = Packet { data: data.to_vec(), units: units as u32, end: head & END != 0 };
+        let p = Packet { data: data.to_vec(), units: units as u32, end: head & END != 0, at: now };
         self.early.insert(seq, p);
         if self.early.len() > MOST_EARLY {
             self.early.pop_first();
@@ -288,6 +293,10 @@ impl Incoming {
             }
             e.remove();
         }
+        let Some(next) = self.leave_behind(next) else {
+            self.ended = true;
+            return false;
+        };
         let mut fresh = vec![];
         if let Some(p) = self.early.remove(&next) {
             if self.dec.decode(&p.data, &mut fresh).is_err() {
@@ -319,6 +328,20 @@ impl Incoming {
         }
         self.pcm.extend(fresh);
         true
+    }
+
+    /// After the speakers stood still, nobody wants to hear all that was said meanwhile. Goes on with what is said now,
+    /// or with nothing. What the line held up that long is another matter: it has only just come.
+    fn leave_behind(&mut self, next: u32) -> Option<u32> {
+        let waited = |seq: u32, p: &Packet| self.began - self.due(seq).max(p.at);
+        if self.early.first_key_value().is_none_or(|(seq, p)| waited(*seq, p) < OLD) {
+            return Some(next);
+        }
+        let now = self.early.iter().find(|(seq, p)| waited(**seq, p) <= OLD_ENOUGH).map(|(seq, _)| *seq);
+        self.early = now.map_or_else(BTreeMap::new, |n| self.early.split_off(&n));
+        self.pcm.clear();
+        self.next = now;
+        now
     }
 
     /// How many samples of each side can go when `fresh` follows what is decoded already, so that all that comes after is
@@ -592,6 +615,50 @@ mod tests {
             let r = power(&heard) / power(&hum(1000, 2));
             assert!(r > 0.5, "after {still} units, it is {r} as loud");
         }
+    }
+
+    #[test]
+    fn nothing_old_is_heard_after_the_speakers_stood_still() {
+        let pcm = hum(100, 1);
+        let mut e = Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap();
+        let mut pack = |c: &[f32], end| {
+            let mut p = vec![wrap(Level::Full, end)];
+            e.encode(c, &mut p).unwrap();
+            p
+        };
+        let packets: Vec<_> = pcm.chunks(UNIT).map(|c| pack(c, false)).collect();
+        let last = pack(&pcm[..UNIT], true);
+        // They talk on, or stop while the speakers stand still.
+        for stops in [u32::MAX, 400] {
+            let mut b = Incoming::new().unwrap();
+            for i in 0..1000 {
+                let now = f64::from(i) * 10.0;
+                if i <= stops {
+                    b.put(i, if i == stops { &last } else { &packets[i as usize % 100] }, now);
+                }
+                if (200..500).contains(&i) {
+                    continue;
+                }
+                let on = b.take(&mut [0.0; UNIT * 2], now);
+                if i >= 501 {
+                    assert_eq!(on, stops > 1000, "at {i}");
+                    let late = i - b.next.unwrap_or(i);
+                    assert!(late < 5, "{late} units late at {i}");
+                }
+            }
+        }
+        // The line holds everything up for a while. That is heard all the same.
+        let (mut b, mut heard) = (Incoming::new().unwrap(), 0);
+        for i in 0..1000u32 {
+            let now = f64::from(i) * 10.0;
+            if i < 200 {
+                b.put(i, &packets[i as usize % 100], now);
+            } else if i >= 270 {
+                b.put(i - 70, &packets[i as usize % 100], now);
+            }
+            heard += u32::from(b.take(&mut [0.0; UNIT * 2], now));
+        }
+        assert!(heard > 900, "{heard} units are heard");
     }
 
     #[test]
