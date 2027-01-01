@@ -28,6 +28,8 @@ const DEAF: i64 = 30 * DAY;
 /// How long a version that couldn't be put in place waits at least, and how often a start tries it.
 const PAUSE: i64 = 10 * 60_000;
 const TRIES: u32 = 3;
+/// How long after the last check a version may have been withdrawn without this copy knowing.
+const LONG: i64 = DAY;
 
 /// How this crate reaches the web.
 pub trait Web {
@@ -89,10 +91,15 @@ pub struct State {
     tried: String,
     tries: u32,
     tried_at: i64,
+    /// The version that wasn't installed at a start, so that a check could come first.
+    waited: String,
 }
 
 pub struct Book {
     path: PathBuf,
+    /// The notice has a file of its own, so that a damaged one of everything else can't bring back a key that was
+    /// replaced.
+    notice: PathBuf,
     state: State,
     channel: Channel,
     version: Version,
@@ -116,11 +123,11 @@ impl Book {
         (root, key): (&str, &str),
         place: Place,
     ) -> Res<Self> {
-        let path = dir.join("updates.json");
+        let (path, notice) = (dir.join("updates.json"), dir.join("updates-notice.txt"));
         let state: State = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let version = Version::parse(version)?;
         let read = |t: &str| ReleaseKey::from_pem(t).ok();
-        let mut me = Self { path, state, channel, version, root: read(root), key: read(key), place };
+        let mut me = Self { path, notice, state, channel, version, root: read(root), key: read(key), place };
         if me.state.number.is_none() {
             me.state.number = Some((u16::from_le_bytes(warble_crypto::random()) % 100) as u8);
             me.state.checked = now;
@@ -130,6 +137,16 @@ impl Book {
                 Some(Ok(n)) => me.follow(n),
                 _ => me.state.notice = None,
             }
+        }
+        let kept = std::fs::read_to_string(&me.notice).ok();
+        if let Some(t) = &kept
+            && let Err(e) = me.notice(t)
+        {
+            log::warn!("the notice that was kept isn't right: {e}");
+        }
+        // The first versions kept it only with the rest.
+        if kept != me.state.notice {
+            me.keep_notice();
         }
         // What was ready is installed by now, or something newer is. Its list goes to friends from now on.
         if let Some(t) = me.state.ready.clone()
@@ -151,18 +168,17 @@ impl Book {
     }
 
     fn save(&self) {
-        let new = self.path.with_extension("new");
-        let r = serde_json::to_vec(&self.state)
-            .map_err(std::io::Error::other)
-            .and_then(|b| {
-                let mut f = std::fs::File::create(&new)?;
-                f.write_all(&b)?;
-                // Otherwise there may be an empty file with the right name after a power cut.
-                f.sync_all()
-            })
-            .and_then(|()| std::fs::rename(&new, &self.path));
+        let r = serde_json::to_vec(&self.state).map_err(std::io::Error::other).and_then(|b| write(&self.path, &b));
         if let Err(e) = r {
             log::warn!("what is known about updates couldn't be saved: {e}");
+        }
+    }
+
+    fn keep_notice(&self) {
+        if let Some(t) = &self.state.notice
+            && let Err(e) = write(&self.notice, t.as_bytes())
+        {
+            log::warn!("the notice about updates couldn't be saved: {e}");
         }
     }
 
@@ -178,10 +194,11 @@ impl Book {
     // ---- the root key ----
 
     fn follow(&mut self, n: Notice) {
-        // Warble Dev has a key of its own, which no notice names.
-        if self.channel == Channel::Stable
-            && let Some(k) = n.key
-        {
+        let key = match self.channel {
+            Channel::Stable => n.key,
+            Channel::Dev => n.dev,
+        };
+        if let Some(k) = key {
             self.key = Some(k);
         }
         if let Some(a) = n.news {
@@ -202,7 +219,15 @@ impl Book {
         }
         log::info!("notice {} names where updates come from now", n.number);
         self.state.notice = Some(text.to_owned());
+        self.keep_notice();
+        let before = self.key.clone();
         self.follow(n);
+        if self.key != before {
+            // The numbers of news start anew with each key. Otherwise a last one with the highest number of all would keep
+            // out everything that comes after it.
+            self.state.news = 0;
+            self.state.offered.clear();
+        }
         // Whatever the old key signed doesn't count any more.
         self.state.ready = self.state.ready.take().filter(|t| self.list(t).is_ok());
         self.state.own = self.state.own.take().filter(|t| self.list(t).is_ok());
@@ -247,22 +272,29 @@ impl Book {
         if self.key.is_none() {
             return Err("this copy knows no update key".into());
         }
-        let best = match self.channel {
+        let offered = match self.channel {
             Channel::Stable => self.read_news(web)?,
             Channel::Dev => self.read_releases(web)?,
         };
         self.state.checked = now;
         self.save();
+        if let Some(l) = self.ready()
+            && !offered.contains(&l.version)
+        {
+            log::info!("version {} isn't offered any more, so it isn't installed", l.version);
+            self.drop_ready();
+        }
         if self.own().is_none()
             && let Ok(f) = self.get(web, &self.version)
         {
             self.state.own = Some(f.list.signed.whole);
             self.save();
         }
-        best.filter(|v| *v > self.version).map(|v| self.get(web, &v)).transpose()
+        offered.last().filter(|v| **v > self.version).map(|v| self.get(web, v)).transpose()
     }
 
-    fn read_news(&mut self, web: &dyn Web) -> Res<Option<Version>> {
+    /// The versions that this copy may get, and the newest comes last.
+    fn read_news(&mut self, web: &dyn Web) -> Res<Vec<Version>> {
         let key = self.key.as_ref().ok_or("this copy knows no update key")?;
         let t = web.text(&format!("{}/{}.txt", self.place.news, self.channel), LONGEST)?;
         let n = News::open(&t, self.channel, key)?;
@@ -271,10 +303,10 @@ impl Book {
         }
         self.state.news = n.number;
         self.state.offered = n.offers.keys().map(Version::to_string).collect();
-        Ok(n.best(self.state.number.unwrap_or(99)).cloned())
+        Ok(n.all(self.state.number.unwrap_or(99)).cloned().collect())
     }
 
-    fn read_releases(&mut self, web: &dyn Web) -> Res<Option<Version>> {
+    fn read_releases(&mut self, web: &dyn Web) -> Res<Vec<Version>> {
         #[derive(Deserialize)]
         struct Release {
             tag_name: String,
@@ -284,7 +316,7 @@ impl Book {
         let mut all: Vec<Version> = all.iter().filter_map(of).collect();
         all.sort();
         self.state.offered = all.iter().map(Version::to_string).collect();
-        Ok(all.pop())
+        Ok(all)
     }
 
     fn get(&self, web: &dyn Web, v: &Version) -> Res<Found> {
@@ -323,6 +355,19 @@ impl Book {
         Some(l)
     }
 
+    /// Whether a check should come before the version that is ready is installed, because it may have been withdrawn since
+    /// the last one. That is so for one start only. So the start never waits for the web, and a computer without it gets
+    /// the update at the next one.
+    pub fn wants_check(&mut self, now: i64) -> bool {
+        let Some(v) = self.ready().map(|l| l.version.to_string()) else { return false };
+        if now - self.state.checked <= LONG || self.state.waited == v {
+            return false;
+        }
+        self.state.waited = v;
+        self.save();
+        true
+    }
+
     /// This version is put in place now.
     pub fn tries(&mut self, l: &List, now: i64) {
         let v = l.version.to_string();
@@ -356,4 +401,14 @@ impl Book {
         let hidden = |(v, t): (&String, &i64)| now - t > LATE && !self.state.offered.contains(v);
         self.trusts() && (now - self.state.checked > DEAF || self.state.seen.iter().any(hidden))
     }
+}
+
+/// Writes a file that is either the old one or the new one, whatever happens.
+fn write(path: &Path, b: &[u8]) -> std::io::Result<()> {
+    let new = path.with_extension("new");
+    let mut f = std::fs::File::create(&new)?;
+    f.write_all(b)?;
+    // Otherwise there may be an empty file with the right name after a power cut.
+    f.sync_all()?;
+    std::fs::rename(&new, path)
 }
