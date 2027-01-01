@@ -5,6 +5,7 @@
 //! typing, and hands out shapes to draw.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::css::Sheet;
@@ -16,6 +17,9 @@ use crate::layout::{Boxes, shift};
 use crate::style::{Cursor, Len, Move, Overflow, Position};
 use crate::text::{Face, Fit, Layout, Run, Text};
 use crate::tree::{NONE, Node, Tree, flag};
+
+/// A list that has no more than this left below counts as being at its end.
+pub const NEAR: f32 = 140.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
@@ -59,13 +63,18 @@ struct Pressed {
 /// A place in the text of the page: which paragraph, and where in it.
 type Spot = (u64, usize, usize);
 
+/// The elements around a place, from the inside out, and which child of each leads there.
+type Trail = Vec<(u64, usize)>;
+
 pub struct Ui<S> {
     pub tree: Tree<S>,
     pub text: Rc<RefCell<Text>>,
     pub size: (f32, f32),
     pub focus: Option<u64>,
+    /// Whether what is typed goes to this window.
+    pub awake: bool,
     /// Whether the focused element shows its ring.
-    ring: bool,
+    pub ring: bool,
     hover: Vec<u64>,
     pub pointer: Option<Point>,
     pub mods: Mods,
@@ -80,15 +89,33 @@ pub struct Ui<S> {
     over: Option<u64>,
     rest: Option<(u64, f64)>,
     pub tip: Option<u64>,
+    /// The window it is in.
+    pub name: Rc<str>,
+    /// The processor has to draw everything, as there is no graphics card.
+    pub weak: bool,
+    /// Nobody can see it at the moment, so what moves on and on can stand still.
+    pub still: bool,
+    turned: f64,
     /// When a moving picture shows its next frame.
     pub(crate) next: std::cell::Cell<f64>,
     /// Text dragged along with the pointer.
     pub carried: Option<String>,
     want_focus: Option<(String, bool)>,
-    want_scroll: Option<String>,
+    /// The windows and menus that are open inside this one, and what had the keyboard before each of them.
+    over_all: Vec<(u64, (Vec<u64>, bool, Trail))>,
+    /// Where the keyboard was when what it was on went away. The next Tab goes on from there.
+    trail: Trail,
+    /// The text field that the mouse took the keyboard from.
+    wrote: Option<u64>,
+    /// Where lists stood that another screen took the place of.
+    rests: Vec<(u64, u64, f32)>,
+    /// What to scroll to, and whether it goes to the middle.
+    want_scroll: Option<(String, bool)>,
     want_select: Option<(String, std::ops::Range<usize>)>,
     /// What waits for the focus to be where it was asked to be.
     want_then: Vec<Ask>,
+    /// See [`Ui::has_finished`].
+    finished: bool,
 }
 
 impl<S> Ui<S> {
@@ -98,6 +125,7 @@ impl<S> Ui<S> {
             text,
             size: (0.0, 0.0),
             focus: None,
+            awake: true,
             ring: false,
             hover: Vec::new(),
             pointer: None,
@@ -111,35 +139,155 @@ impl<S> Ui<S> {
             over: None,
             rest: None,
             tip: None,
+            name: "main".into(),
+            weak: false,
+            still: false,
+            turned: 0.0,
             next: std::cell::Cell::new(f64::INFINITY),
             carried: None,
             want_focus: None,
+            over_all: Vec::new(),
+            trail: Trail::new(),
+            wrote: None,
+            rests: Vec::new(),
             want_scroll: None,
             want_select: None,
             want_then: Vec::new(),
+            finished: false,
         }
     }
 
     /// Shows a new screen.
     pub fn show(&mut self, root: El<S>, now: f64) {
-        let held = self.hold_scroll();
+        let mut held = self.hold_scroll();
         let opener = root.attrs.iter().find(|(n, _)| *n == "data-opener").and_then(|(_, v)| v.parse().ok());
         let root = self.with_tip(root);
+        let trail = self.focus.and_then(|f| self.tree.index(f)).map(|i| self.trail_of(i));
         self.tree.build(root);
         // Whatever opened a menu stays lit until the menu closes.
         if let Some(i) = opener.and_then(|id| self.tree.index(id)) {
             self.tree.nodes[i].attrs.push(("data-open", crate::css::atom("data-open"), String::new()));
         }
+        self.come_back(&mut held);
         self.stale = false;
         self.dirty = true;
-        if self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus())) {
+        let lost = self.focus.is_some_and(|f| self.tree.index(f).is_none_or(|i| !self.tree.nodes[i].takes_focus()));
+        if lost {
             self.focus = None;
+            self.trail = trail.unwrap_or_default();
         }
         self.settle(now);
         if self.let_go(&held) {
             self.place();
         }
+        let open = self.take_back();
+        let was = (self.focus.and_then(|f| self.tree.index(f)), self.ring);
         self.wishes(now);
+        self.hand_over(open, was, now);
+        // A button in a window that turned grey or went away under the keyboard leaves it to the window.
+        if lost && self.focus.is_none() {
+            let takes = |id: &u64| self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].takes_focus());
+            self.focus = self.over_all.iter().rev().map(|(id, _)| *id).find(takes);
+        }
+    }
+
+    /// What an element is in, from the inside out, and which of the children leads there.
+    fn trail_of(&self, i: usize) -> Trail {
+        let nodes = &self.tree.nodes;
+        let (mut at, mut out) = (i as u32, Trail::new());
+        while nodes[at as usize].parent != NONE {
+            let p = &nodes[nodes[at as usize].parent as usize];
+            out.push((p.id, p.kids.iter().position(|k| *k == at).unwrap_or(0)));
+            at = nodes[at as usize].parent;
+        }
+        out
+    }
+
+    /// The first element that comes after the place where something was that had the keyboard.
+    fn after_trail(&self) -> Option<usize> {
+        let (i, n) = self.trail.iter().find_map(|(id, n)| Some((self.tree.index(*id)?, *n)))?;
+        let kids = &self.tree.nodes[i].kids;
+        // What is there now took its place. If nothing did, it is whatever comes after all of what it was in.
+        let after = || (i + 1..self.tree.nodes.len()).find(|k| !self.is_in(*k, i));
+        kids.get(n).map(|k| *k as usize).or_else(after)
+    }
+
+    /// When a window or a menu closes, what had the keyboard before gets it back, or what that was in, because some
+    /// buttons only show while the mouse or the keyboard is there. Gives back the windows and menus that are open.
+    fn take_back(&mut self) -> Vec<(usize, u64)> {
+        let nodes = &self.tree.nodes;
+        let open: Vec<(usize, u64)> = (0..nodes.len())
+            .filter(|&i| nodes[i].seen && nodes[i].takes_focus())
+            .filter(|&i| matches!(nodes[i].attr("role"), Some("dialog" | "menu")))
+            .map(|i| (i, nodes[i].id))
+            .collect();
+        for n in (0..self.over_all.len()).rev() {
+            if open.iter().any(|(_, id)| *id == self.over_all[n].0) {
+                continue;
+            }
+            let (_, (back, ring, trail)) = self.over_all.remove(n);
+            let takes = |id: &u64| {
+                self.tree.index(*id).is_some_and(|i| self.tree.nodes[i].seen && self.tree.nodes[i].takes_focus())
+            };
+            if self.focus.is_none()
+                && let Some(id) = back.into_iter().find(takes)
+            {
+                (self.focus, self.ring) = (Some(id), ring);
+                self.dirty = true;
+            } else if self.focus.is_none() {
+                self.trail = trail;
+            }
+        }
+        open
+    }
+
+    /// A window or a menu that opens takes the keyboard, so that nothing is typed into what lies under it.
+    fn hand_over(&mut self, open: Vec<(usize, u64)>, (was, ring): (Option<usize>, bool), now: f64) {
+        for (i, id) in open {
+            if self.over_all.iter().any(|(o, _)| *o == id) {
+                continue;
+            }
+            // Someone who was writing and clicked on a button goes on writing afterwards.
+            let under = self.over_all.last().and_then(|(o, _)| self.tree.index(*o));
+            let wrote = self.wrote.and_then(|w| self.tree.index(w)).filter(|_| was.is_some() && !ring);
+            let wrote = wrote.filter(|w| under.is_none_or(|u| self.is_in(*w, u)));
+            let mut back: Vec<u64> = wrote.map(|w| self.tree.nodes[w].id).into_iter().collect();
+            let mut at = was.map_or(NONE, |f| f as u32);
+            while at != NONE {
+                let n = &self.tree.nodes[at as usize];
+                back.extend(n.takes_focus().then_some(n.id));
+                at = n.parent;
+            }
+            let trail = was.map(|i| self.trail_of(i)).unwrap_or_default();
+            self.over_all.push((id, (back, ring, trail)));
+            if self.focus.and_then(|f| self.tree.index(f)).is_some_and(|f| f != i && self.is_in(f, i)) {
+                continue;
+            }
+            let first = (i..self.tree.nodes.len())
+                .find(|&n| self.tree.nodes[n].attr("data-first").is_some() && self.is_in(n, i));
+            let to = &self.tree.nodes[first.unwrap_or(i)];
+            // Whoever opened a list with the keyboard sees where in it they are.
+            let menu = first.is_some() && self.tree.nodes[i].attr("role") == Some("menu");
+            (self.focus, self.ring) = (Some(to.id), self.ring && menu);
+            if let Some(e) = self.tree.keep.get_mut(&to.id).and_then(|k| k.edit.as_mut()) {
+                e.touched = now;
+            }
+            if menu && let Some(n) = first {
+                self.reveal(n, false);
+            }
+        }
+    }
+
+    /// Whether one element is another one, or in it.
+    fn is_in(&self, what: usize, of: usize) -> bool {
+        let mut at = what as u32;
+        while at != NONE {
+            if at as usize == of {
+                return true;
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        false
     }
 
     /// The label of whatever the pointer rests on.
@@ -177,8 +325,11 @@ impl<S> Ui<S> {
     /// Brings the screen up to the present. Call before drawing.
     pub fn frame(&mut self, now: f64) {
         let gliding = self.glide();
-        if self.dirty || self.tree.moving || gliding {
+        if self.dirty || self.tree.moving || gliding || self.tree.turning && !self.tree.turn(now) {
             self.settle(now);
+        }
+        if self.tree.turning {
+            self.turned = now;
         }
         self.watch_tip(now);
         if gliding {
@@ -206,7 +357,25 @@ impl<S> Ui<S> {
             self.tree.keep.entry(n.id).or_default().size = (n.rect.w, n.rect.h);
             self.tell(*i, On::Size, self.cx(now), state);
         }
-        !changed.is_empty()
+        let mut moved = Vec::new();
+        for (i, n) in self.tree.nodes.iter().enumerate().filter(|(_, n)| n.seen && n.handler(On::End).is_some()) {
+            let to = self.scroll_of(n);
+            let k = self.tree.keep.entry(n.id).or_default();
+            if k.near.replace(to.y <= NEAR) != Some(to.y <= NEAR) {
+                moved.push((i, to));
+            }
+        }
+        for (i, scroll) in &moved {
+            self.tell(*i, On::End, Cx { scroll: *scroll, ..self.cx(now) }, state);
+        }
+        !(changed.is_empty() && moved.is_empty())
+    }
+
+    /// How far a list is from its start and from its end, or will be once it stops moving.
+    fn scroll_of(&self, n: &Node<S>) -> Point {
+        let room = Self::room(n).1;
+        let y = self.tree.keep.get(&n.id).map_or(0.0, |k| k.goal.unwrap_or(k.scroll.1));
+        Point::new(y, room - y)
     }
 
     /// When the next frame is due even if nothing happens.
@@ -215,12 +384,19 @@ impl<S> Ui<S> {
             return Some(now);
         }
         let tip = self.rest.filter(|_| self.tip.is_none()).map(|(_, since)| since + 0.38);
-        let caret = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref()).map(|e| {
-            let t = now - e.touched;
-            now + 0.53 - t.rem_euclid(0.53)
-        });
-        let next = tip.into_iter().chain(caret).fold(self.next.get(), f64::min);
+        let edit = self.field().and_then(|i| self.tree.keep.get(&self.tree.nodes[i].id)?.edit.as_ref());
+        let caret = edit.filter(|_| self.awake).and_then(|e| e.blinks(now).1);
+        // What turns for as long as it takes may turn for hours, and every frame of it is work.
+        let turn = self.tree.turning.then_some(self.turned + if self.weak { 0.1 } else { 0.03 });
+        let on = turn.into_iter().chain([self.next.get()]).filter(|_| !self.still);
+        let next = tip.into_iter().chain(caret).chain(on).fold(f64::INFINITY, f64::min);
         next.is_finite().then_some(next)
+    }
+
+    /// Whether something in it moves on and on.
+    #[cfg(windows)]
+    pub fn goes_on(&self) -> bool {
+        self.tree.turning || self.next.get().is_finite()
     }
 
     fn flags(&mut self) {
@@ -290,8 +466,40 @@ impl<S> Ui<S> {
         (x, y)
     }
 
+    /// How far the text of a field can scroll inside it.
+    fn field_room(&self, i: usize) -> f32 {
+        let n = &self.tree.nodes[i];
+        let Body::Field(f) = &n.body else { return 0.0 };
+        let b = crate::style::Basis::default();
+        let px = |k: usize| n.style.pad[k].px(n.rect.w, &b).unwrap_or(0.0) + n.style.border[k];
+        let lines = self.field_lines(i).0;
+        // The caret after the last letter needs a place too.
+        let room = if f.multiline {
+            lines.height - (n.rect.h - px(0) - px(2))
+        } else {
+            lines.width + 2.0 - (n.rect.w - px(1) - px(3))
+        };
+        room.max(0.0)
+    }
+
+    /// A field that grew with its text doesn't have to scroll any more.
+    fn settle_fields(&mut self) {
+        for i in 0..self.tree.nodes.len() {
+            let id = self.tree.nodes[i].id;
+            let edit = |t: &Tree<S>| t.keep.get(&id).and_then(|k| k.edit.as_ref()).map_or(0.0, |e| e.scroll);
+            if !matches!(self.tree.nodes[i].body, Body::Field(_)) || edit(&self.tree) <= 0.0 {
+                continue;
+            }
+            let room = self.field_room(i);
+            if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()) {
+                e.scroll = e.scroll.min(room);
+            }
+        }
+    }
+
     /// Moves everything to where it is seen: scrolled, shifted, and next to what it belongs to.
     fn place(&mut self) {
+        self.settle_fields();
         let count = self.tree.nodes.len();
         // Boxes come from the layout as if nothing was scrolled. What is added on the way down is kept per node.
         let mut offset = vec![Point::default(); count];
@@ -318,13 +526,15 @@ impl<S> Ui<S> {
             shifted.push(i);
             if n.style.scrolls() {
                 let room = Self::room(n);
-                let (id, stick) = (n.id, n.stick);
+                let (id, stick, open) = (n.id, n.stick, n.open);
                 if let Some(k) = self.tree.keep.get_mut(&id) {
+                    k.at_end &= !open;
                     if stick && k.at_end {
                         k.scroll.1 = room.1;
                         k.goal = None;
                     }
                     k.scroll = (k.scroll.0.clamp(0.0, room.0), k.scroll.1.clamp(0.0, room.1));
+                    k.placed = k.scroll.1;
                 }
             }
         }
@@ -411,7 +621,12 @@ impl<S> Ui<S> {
     fn hold_scroll(&self) -> Vec<(u64, u64, f32)> {
         let mut out = Vec::new();
         for n in self.tree.nodes.iter().filter(|n| n.stick && n.seen) {
-            if self.tree.keep.get(&n.id).is_some_and(|k| k.at_end) {
+            let Some(k) = self.tree.keep.get(&n.id).filter(|k| !k.at_end) else { continue };
+            // The boxes may still stand where they were before the last bit of scrolling.
+            let since = k.scroll.1 - k.placed;
+            if let Some(m) = k.mark.and_then(|m| self.tree.index(m)) {
+                let m = &self.tree.nodes[m];
+                out.push((n.id, m.id, m.rect.y - since));
                 continue;
             }
             let mut todo: Vec<u32> = n.kids.iter().rev().copied().collect();
@@ -419,8 +634,8 @@ impl<S> Ui<S> {
             while let Some(k) = todo.pop() {
                 let kid = &self.tree.nodes[k as usize];
                 if kid.attr("data-hold").is_some() {
-                    if kid.rect.bottom() > n.rect.y + 60.0 {
-                        out.push((n.id, kid.id, kid.rect.y));
+                    if kid.rect.bottom() - since > n.rect.y + 60.0 {
+                        out.push((n.id, kid.id, kid.rect.y - since));
                         break;
                     }
                 } else if depth < 3 {
@@ -432,6 +647,21 @@ impl<S> Ui<S> {
         out
     }
 
+    /// Where a list stood when another screen took its place is where it is again after that, unless another list like it
+    /// was shown meanwhile.
+    fn come_back(&mut self, held: &mut Vec<(u64, u64, f32)>) {
+        if !self.tree.nodes.iter().any(|n| n.stick) {
+            self.rests.append(held);
+            return;
+        }
+        for (list, kid, y) in std::mem::take(&mut self.rests) {
+            if let Some(k) = self.tree.keep.get_mut(&list) {
+                k.at_end = false;
+                held.push((list, kid, y));
+            }
+        }
+    }
+
     fn let_go(&mut self, held: &[(u64, u64, f32)]) -> bool {
         let mut any = false;
         for (list, kid, y) in held {
@@ -440,6 +670,7 @@ impl<S> Ui<S> {
                 && (now - y).abs() > 0.5
             {
                 k.scroll.1 += now - y;
+                k.goal = k.goal.map(|g| g + now - y);
                 any = true;
             }
         }
@@ -455,8 +686,8 @@ impl<S> Ui<S> {
             self.want_focus = None;
             self.asks.append(&mut self.want_then);
         }
-        if let Some(id) = self.want_scroll.take() {
-            self.scroll_to(&id);
+        if let Some((id, middle)) = self.want_scroll.take() {
+            self.scroll_to(&id, middle);
             self.want_scroll = None;
         }
         if let Some((id, r)) = self.want_select.take()
@@ -470,8 +701,13 @@ impl<S> Ui<S> {
     }
 
     /// What has this name. If a dialog and the page under it use the same one, the dialog's counts.
-    fn by_name(&self, id: &str) -> Option<usize> {
+    pub(crate) fn by_name(&self, id: &str) -> Option<usize> {
         self.tree.nodes.iter().rposition(|n| n.attr("id") == Some(id))
+    }
+
+    /// Where the element with this id was drawn last.
+    pub fn place_of(&self, id: &str) -> Option<Rect> {
+        self.by_name(id).map(|i| self.tree.nodes[i].rect)
     }
 
     pub fn focus_on(&mut self, id: &str, all: bool, now: f64) -> bool {
@@ -479,6 +715,10 @@ impl<S> Ui<S> {
             self.want_focus = Some((id.to_owned(), all));
             return false;
         };
+        // What only holds others together hands it on to the first of them.
+        let nodes = &self.tree.nodes;
+        let first = || (i + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, i));
+        let i = if nodes[i].takes_focus() { i } else { first().unwrap_or(i) };
         let id = self.tree.nodes[i].id;
         self.focus = Some(id);
         self.ring = false;
@@ -492,12 +732,12 @@ impl<S> Ui<S> {
         true
     }
 
-    pub fn scroll_to(&mut self, id: &str) -> bool {
+    pub fn scroll_to(&mut self, id: &str, middle: bool) -> bool {
         let Some(i) = self.by_name(id) else {
-            self.want_scroll = Some(id.to_owned());
+            self.want_scroll = Some((id.to_owned(), middle));
             return false;
         };
-        self.reveal(i, true);
+        self.reveal(i, middle);
         true
     }
 
@@ -507,6 +747,7 @@ impl<S> Ui<S> {
             let (id, room) = (n.id, Self::room(n).1);
             if let Some(k) = self.tree.keep.get_mut(&id) {
                 k.at_end = true;
+                (k.goal, k.mark) = (None, None);
                 k.scroll.1 = room;
             }
             self.dirty = true;
@@ -515,7 +756,12 @@ impl<S> Ui<S> {
 
     /// Scrolls until an element can be seen.
     pub(crate) fn reveal(&mut self, i: usize, middle: bool) {
-        let r = self.tree.nodes[i].rect;
+        self.bring(i, middle, 6.0);
+    }
+
+    /// Scrolls to an element, with some room between it and the edges.
+    fn bring(&mut self, i: usize, middle: bool, gap: f32) {
+        let (r, mark) = (self.tree.nodes[i].rect, self.tree.nodes[i].id);
         let mut at = self.tree.nodes[i].parent;
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
@@ -524,13 +770,14 @@ impl<S> Ui<S> {
                 if let Some(k) = self.tree.keep.get_mut(&id) {
                     let by = if middle {
                         r.center().y - view.center().y
-                    } else if r.y < view.y {
-                        r.y - view.y - 6.0
-                    } else if r.bottom() > view.bottom() {
-                        r.bottom() - view.bottom() + 6.0
+                    } else if r.y < view.y + (gap - 6.0) {
+                        r.y - view.y - gap
+                    } else if r.bottom() > view.bottom() - (gap - 6.0) {
+                        r.bottom() - view.bottom() + gap
                     } else {
                         0.0
                     };
+                    (k.goal, k.mark) = (None, middle.then_some(mark));
                     k.scroll.1 = (k.scroll.1 + by).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
                 }
@@ -559,6 +806,18 @@ impl<S> Ui<S> {
     }
 
     // ---- finding things ----
+
+    /// The part of an element that can be seen. If it was scrolled away, it is a thin line at the edge there, so that it
+    /// doesn't lie over what is next to the list.
+    pub(crate) fn in_sight(&self, i: usize) -> Rect {
+        let (r, c) = (self.tree.nodes[i].rect, self.clip(i));
+        let within = |from: f32, to: f32, low: f32, high: f32| {
+            let from = from.clamp(low, (high - 1.0).max(low));
+            (from, to.clamp(from + 1.0, high.max(from + 1.0)) - from)
+        };
+        let ((x, w), (y, h)) = (within(r.x, r.right(), c.x, c.right()), within(r.y, r.bottom(), c.y, c.bottom()));
+        Rect::new(x, y, w, h)
+    }
 
     /// The part of the window an element can be seen in.
     fn clip(&self, i: usize) -> Rect {
@@ -597,6 +856,19 @@ impl<S> Ui<S> {
             out.sort_by_key(|k| level(*k));
         }
         out
+    }
+
+    /// Whether something under a point goes along with whatever pulls at it, such as a slider.
+    pub fn goes_along(&self, p: Point) -> bool {
+        let mut at = self.at(p).map_or(NONE, |i| i as u32);
+        while at != NONE {
+            let n = &self.tree.nodes[at as usize];
+            if matches!(n.body, Body::Slider { .. }) || n.handler(On::Drag).is_some() {
+                return true;
+            }
+            at = n.parent;
+        }
+        false
     }
 
     /// The topmost element under a point.
@@ -640,7 +912,9 @@ impl<S> Ui<S> {
                 }
             }
         }
-        (n.seen && n.rect.has(p) && clip.has(p)).then_some(i)
+        // The box around a link that goes over two lines also holds words that aren't part of it.
+        let inline = n.style.display == crate::style::Display::Inline;
+        (n.seen && !inline && n.rect.has(p) && clip.has(p)).then_some(i)
     }
 
     fn path(&self, i: Option<usize>) -> Vec<u64> {
@@ -711,6 +985,7 @@ impl<S> Ui<S> {
 
     pub(crate) fn cx(&self, now: f64) -> Cx {
         Cx {
+            win: self.name.clone(),
             window: Point::new(self.size.0, self.size.1),
             pointer: self.pointer.unwrap_or_default(),
             mods: self.mods,
@@ -742,6 +1017,14 @@ impl<S> Ui<S> {
                 cx.pass = what == On::Key;
                 cx.id = n.id;
                 cx.context = what == On::Menu && !cx.keyboard;
+                cx.name.clear();
+                if matches!(what, On::Click | On::Menu) {
+                    self.words(at as usize, true, &mut cx.name);
+                }
+                if what == On::Menu && n.is_field() {
+                    let caret = || self.tree.keep.get(&n.id)?.edit.as_ref().map(|e| e.caret);
+                    cx.letter = if cx.keyboard { caret() } else { Some(self.field_at(at as usize, cx.pointer)) };
+                }
                 cx.boxes.clear();
                 let mut up = at;
                 while up != NONE && matches!(what, On::Click | On::Menu | On::Down) {
@@ -788,17 +1071,32 @@ impl<S> Ui<S> {
         match a {
             // The screen is about to change, and what this is about may only be there afterwards.
             Ask::Focus(id, all) if self.stale => self.want_focus = Some((id, all)),
-            Ask::ScrollTo(id) if self.stale => self.want_scroll = Some(id),
+            Ask::ScrollTo(id) if self.stale => self.want_scroll = Some((id, true)),
+            Ask::Show(id) if self.stale => self.want_scroll = Some((id, false)),
             Ask::Paste | Ask::Type(_) if self.stale && self.want_focus.is_some() => self.want_then.push(a),
             Ask::Focus(id, all) => {
+                self.finish(state, now);
                 self.focus_on(&id, all, now);
             }
             Ask::Blur => self.set_focus(None, false, state, now),
             Ask::Select(id, range) => self.want_select = Some((id, range)),
-            Ask::Step(by) => self.step(by),
+            Ask::Step(by) => {
+                if !self.turn_in_grid(if by < 0 { &Key::Up } else { &Key::Down }, state, now) {
+                    self.step(by);
+                }
+            }
             Ask::Type(t) => self.type_text(&t, state, now),
+            Ask::Press(p) => {
+                // It stands for a line in a menu. Nobody holds these keys, so nobody lets them go.
+                let held = self.mods;
+                self.event(Event::Press(p), state, now);
+                self.mods = held;
+            }
             Ask::ScrollTo(id) => {
-                self.scroll_to(&id);
+                self.scroll_to(&id, true);
+            }
+            Ask::Show(id) => {
+                self.scroll_to(&id, false);
             }
             Ask::ScrollEnd(id) => self.scroll_end(&id),
             a => return Some(a),
@@ -817,14 +1115,25 @@ impl<S> Ui<S> {
                     self.crossed(&was, state, now);
                 }
             }
-            Event::Down(b, clicks) => self.down(b, clicks, state, now),
+            Event::Down(b, clicks) => {
+                self.finish(state, now);
+                self.down(b, clicks, state, now);
+            }
             Event::Up(b) => self.up(b, state, now),
             Event::Wheel(by, glide) => self.wheel(by, glide, state, now),
-            Event::Press(p) => self.press(p, state, now),
+            Event::Press(p) => {
+                // An input method keeps the keys that it needs, so this one is for Warble.
+                if p.mods.main() || p.mods.alt || !matches!(p.key, Key::Char(_) | Key::Other) {
+                    self.finish(state, now);
+                }
+                self.press(p, state, now);
+            }
             Event::Text(t) => {
                 self.with_edit(now, |e, _| e.pending.clear());
                 self.type_text(&t, state, now);
             }
+            // On Wayland, one comes after every picture, and mostly there is nothing in it.
+            Event::Pending(t) if self.pending() == Some(&*t) => {}
             Event::Pending(t) => {
                 self.with_edit(now, |e, _| e.pending = t);
                 self.stale = true;
@@ -869,7 +1178,7 @@ impl<S> Ui<S> {
                 if let Some(k) = self.tree.keep.get_mut(&list) {
                     k.scroll.1 = ((p.y - view.y - grab) / (view.h - bar - 4.0).max(1.0) * room).clamp(0.0, room);
                     k.at_end = k.scroll.1 >= room - 2.0;
-                    k.goal = None;
+                    (k.goal, k.mark) = (None, None);
                 }
                 self.dirty = true;
                 self.scrolled(i, state, now);
@@ -944,7 +1253,7 @@ impl<S> Ui<S> {
         let mut focus = None;
         while at != NONE {
             let n = &self.tree.nodes[at as usize];
-            if button == Button::Left && focus.is_none() && n.takes_focus() {
+            if button == Button::Left && focus.is_none() && n.takes_focus() && n.attr("data-roam").is_none() {
                 focus = Some(at as usize);
             }
             if button == Button::Left
@@ -1001,7 +1310,7 @@ impl<S> Ui<S> {
         if let Some(s) = slider {
             self.slide(s, p, state, now);
         }
-        self.tell(hit, On::Down, self.cx(now), state);
+        self.tell(hit, On::Down, Cx { right: button == Button::Right, ..self.cx(now) }, state);
     }
 
     fn up(&mut self, button: Button, state: &mut S, now: f64) {
@@ -1039,6 +1348,13 @@ impl<S> Ui<S> {
         }
     }
 
+    /// The press goes on somewhere else, such as when the system moves the window along with the mouse. Nothing here comes
+    /// of it any more.
+    pub fn moved_away(&mut self) {
+        (self.pressed, self.carried, self.over) = (None, None, None);
+        self.dirty = true;
+    }
+
     fn wheel(&mut self, by: Point, glide: bool, state: &mut S, now: f64) {
         let Some(mut at) = self.pointer.and_then(|p| self.at(p)).map(|i| i as u32) else { return };
         while at != NONE {
@@ -1047,6 +1363,14 @@ impl<S> Ui<S> {
             let id = n.id;
             let sideways = by.x.abs() > by.y.abs() || (ry == 0.0 && rx > 0.0);
             let up = n.parent;
+            if !sideways && matches!(&n.body, Body::Field(f) if f.multiline) {
+                let room = self.field_room(at as usize);
+                if let Some(e) = self.tree.keep.get_mut(&id).and_then(|k| k.edit.as_mut()).filter(|_| room > 0.0) {
+                    e.scroll = (e.scroll + by.y).clamp(0.0, room);
+                    self.dirty = true;
+                    return;
+                }
+            }
             if (sideways && rx > 0.0) || (!sideways && ry > 0.0) {
                 let Some(k) = self.tree.keep.get_mut(&id) else { return };
                 if sideways {
@@ -1054,6 +1378,7 @@ impl<S> Ui<S> {
                     k.scroll.0 = (k.scroll.0 + d).clamp(0.0, rx);
                 } else {
                     let to = (k.goal.unwrap_or(k.scroll.1) + by.y).clamp(0.0, ry);
+                    k.mark = None;
                     if glide {
                         k.goal = Some(to);
                     } else {
@@ -1075,9 +1400,7 @@ impl<S> Ui<S> {
         if n.handler(On::Scroll).is_none() {
             return;
         }
-        let room = Self::room(n).1;
-        let y = self.tree.keep.get(&n.id).map_or(0.0, |k| k.goal.unwrap_or(k.scroll.1));
-        let cx = Cx { scroll: Point::new(y, room - y), ..self.cx(now) };
+        let cx = Cx { scroll: self.scroll_of(n), ..self.cx(now) };
         self.tell(i, On::Scroll, cx, state);
     }
 
@@ -1101,12 +1424,26 @@ impl<S> Ui<S> {
         if self.focus == id && self.ring == ring {
             return;
         }
+        if self.focus != id {
+            self.finish(state, now);
+        }
         let was = std::mem::replace(&mut self.focus, id);
+        self.trail.clear();
         self.ring = ring;
         self.dirty = true;
         if was != id {
-            self.tell_id(was, On::Blur, self.cx(now), state);
-            self.tell_id(id, On::Focus, self.cx(now), state);
+            let is_field =
+                |id: Option<u64>| id.and_then(|id| self.tree.index(id)).is_some_and(|i| self.tree.nodes[i].is_field());
+            if ring || is_field(id) {
+                self.wrote = None;
+            } else if is_field(was) {
+                self.wrote = was;
+            }
+            for (id, what) in [(was, On::Blur), (id, On::Focus)] {
+                if let Some(i) = id.and_then(|id| self.tree.index(id)) {
+                    self.tell(i, what, self.cx(now), state);
+                }
+            }
         }
     }
 
@@ -1115,6 +1452,25 @@ impl<S> Ui<S> {
     fn field(&self) -> Option<usize> {
         let i = self.tree.index(self.focus?)?;
         self.tree.nodes[i].is_field().then_some(i)
+    }
+
+    /// What an input method has begun to write in the field that has the keyboard.
+    fn pending(&self) -> Option<&str> {
+        let n = &self.tree.nodes[self.field()?];
+        Some(&self.tree.keep.get(&n.id)?.edit.as_ref()?.pending)
+    }
+
+    /// Takes what an input method has begun to write as it stands, because the keyboard is about to go somewhere else.
+    fn finish(&mut self, state: &mut S, now: f64) {
+        let Some(t) = self.pending().filter(|t| !t.is_empty()).map(str::to_owned) else { return };
+        self.with_edit(now, |e, _| e.pending.clear());
+        self.type_text(&t, state, now);
+        self.finished = true;
+    }
+
+    /// Whether that has just happened. Then the input method has to begin anew.
+    pub fn has_finished(&mut self) -> bool {
+        std::mem::take(&mut self.finished)
     }
 
     /// Whether the keyboard goes into a text field, and where its caret is.
@@ -1239,12 +1595,28 @@ impl<S> Ui<S> {
         let picks = self.picks();
         let mut out = String::new();
         for (i, p, r) in picks {
-            let para = &self.tree.nodes[i].paras[p];
-            let whole: String = para.runs.iter().map(|r| if r.space.is_some() { "\u{a0}" } else { &*r.text }).collect();
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(whole.get(r).unwrap_or_default());
+            let mut at = 0;
+            for run in self.tree.nodes[i].paras[p].runs.iter() {
+                let Some((_, h, _)) = run.space else {
+                    let (from, to) = (r.start.max(at), r.end.min(at + run.text.len()));
+                    out.push_str(run.text.get(from.saturating_sub(at)..to.saturating_sub(at)).unwrap_or_default());
+                    at += run.text.len();
+                    continue;
+                };
+                // A box among the words, such as a small picture, goes by its name. One without a height is only room
+                // around something.
+                if h > 0.0 && r.start <= at && r.end > at {
+                    let n = &self.tree.nodes[run.node as usize];
+                    match n.attr("data-copy") {
+                        Some(t) => out.push_str(t),
+                        None => self.words(run.node as usize, true, &mut out),
+                    }
+                }
+                at += '\u{a0}'.len_utf8();
+            }
         }
         let out = out.replace('\u{a0}', " ");
         (!out.trim().is_empty()).then_some(out)
@@ -1289,9 +1661,17 @@ impl<S> Ui<S> {
                     self.ring = true;
                     let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
                     self.tell(i, On::Click, cx, state);
+                } else if p.key == Key::Enter
+                    && !p.repeat
+                    && let Some(i) = self.focus.and_then(|f| self.tree.index(f))
+                    && self.tree.nodes[i].attr("data-roam").is_some()
+                {
+                    let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
+                    self.tell(i, On::Menu, cx, state);
                 }
             }
-            Key::Menu => {
+            // Many keyboards have no key for menus.
+            k if *k == Key::Menu || *k == Key::F(10) && p.mods.shift => {
                 if let Some(i) = self.focus.and_then(|f| self.tree.index(f)) {
                     let cx = Cx { keyboard: true, pointer: self.tree.nodes[i].rect.center(), ..self.cx(now) };
                     self.tell(i, On::Menu, cx, state);
@@ -1305,10 +1685,128 @@ impl<S> Ui<S> {
                     let cx = Cx { value: (value + by).clamp(min, max), keyboard: true, ..self.cx(now) };
                     self.ring = true;
                     self.tell(i, On::Input, cx, state);
+                } else if !self.turn_in_grid(&p.key, state, now) {
+                    self.turn(matches!(p.key, Key::Left | Key::Up), state, now);
                 }
             }
+            Key::Home | Key::End if !main && !p.mods.alt => self.far(p.key == Key::Home, state, now),
             _ => {}
         }
+    }
+
+    /// Picks the choice before or after the one that has the keyboard.
+    fn turn(&mut self, back: bool, state: &mut S, now: f64) {
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)) else { return };
+        let all = self.choices(i);
+        if let Some(at) = all.iter().position(|n| *n == i) {
+            self.choose(all[(at + if back { all.len() - 1 } else { 1 }) % all.len()], state, now);
+            return;
+        }
+        let Some(i) = self.roamed(i) else { return };
+        let all = self.roams(i);
+        let at = all.iter().position(|n| *n == i);
+        let to = at.and_then(|at| if back { at.checked_sub(1) } else { Some(at + 1) });
+        if let Some(to) = to.and_then(|to| all.get(to)) {
+            self.roam_to(*to, state, now);
+        }
+    }
+
+    /// The entries of the grid that this one belongs to, such as all emoji. Tab stops at one of them.
+    fn grid(&self, i: usize) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let mut at = nodes[i].parent;
+        while at != NONE && nodes[at as usize].attr("data-grid").is_none() {
+            at = nodes[at as usize].parent;
+        }
+        if at == NONE {
+            return vec![];
+        }
+        let all = at as usize + 1..nodes.len();
+        all.take_while(|n| self.is_in(*n, at as usize)).filter(|n| nodes[*n].takes_focus() && nodes[*n].seen).collect()
+    }
+
+    /// Goes to the entry of a grid beside, above or below the one that has the keyboard.
+    fn turn_in_grid(&mut self, key: &Key, state: &mut S, now: f64) -> bool {
+        let Some(i) = self.focus.and_then(|f| self.tree.index(f)) else { return false };
+        let all = self.grid(i);
+        let Some(at) = all.iter().position(|n| *n == i) else { return false };
+        let nodes = &self.tree.nodes;
+        let c = nodes[i].rect.center();
+        let up = *key == Key::Up;
+        let to = match key {
+            Key::Left => at.checked_sub(1).map(|n| all[n]),
+            Key::Right => all.get(at + 1).copied(),
+            _ => {
+                // How far away the row is comes first, then how far to the side.
+                let far = |n: &usize| {
+                    let o = nodes[*n].rect.center();
+                    (if up { c.y - o.y } else { o.y - c.y }, (o.x - c.x).abs())
+                };
+                let there = all.iter().copied().filter(|n| far(n).0 > 1.0);
+                there.min_by(|a, b| {
+                    let (a, b) = (far(a), far(b));
+                    if (a.0 - b.0).abs() > 1.0 { a.0.total_cmp(&b.0) } else { a.1.total_cmp(&b.1) }
+                })
+            }
+        };
+        if let Some(to) = to {
+            self.roam_to(to, state, now);
+        }
+        true
+    }
+
+    /// The entries of the long list that this one belongs to, such as the messages of a chat. Tab stops at one of them,
+    /// and the arrow keys go from one to the next.
+    fn roams(&self, i: usize) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        if nodes[i].attr("data-roam").is_none() || nodes[i].parent == NONE {
+            return vec![];
+        }
+        let kids = nodes[nodes[i].parent as usize].kids.iter().map(|k| *k as usize);
+        kids.filter(|k| nodes[*k].attr("data-roam").is_some() && nodes[*k].seen).collect()
+    }
+
+    fn roam_to(&mut self, i: usize, state: &mut S, now: f64) {
+        self.set_focus(Some(self.tree.nodes[i].id), true, state, now);
+        // Its buttons show above it.
+        self.bring(i, false, 24.0);
+    }
+
+    /// The entry of a long list that something is in.
+    fn roamed(&self, i: usize) -> Option<usize> {
+        let mut at = i as u32;
+        while at != NONE {
+            if self.tree.nodes[at as usize].attr("data-roam").is_some() {
+                return Some(at as usize);
+            }
+            at = self.tree.nodes[at as usize].parent;
+        }
+        None
+    }
+
+    /// The choices next to each other that this one belongs to.
+    fn choices(&self, i: usize) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let is = |i: usize, role| nodes[i].attr("role") == Some(role);
+        if !is(i, "radio") {
+            return vec![];
+        }
+        let mut group = i;
+        while !is(group, "radiogroup") {
+            match nodes[group].parent {
+                NONE => return vec![],
+                up => group = up as usize,
+            }
+        }
+        let fine = |n: &usize| is(*n, "radio") && nodes[*n].takes_focus() && self.is_in(*n, group);
+        (group..nodes.len()).filter(fine).collect()
+    }
+
+    fn choose(&mut self, to: usize, state: &mut S, now: f64) {
+        let nodes = &self.tree.nodes;
+        let cx = Cx { keyboard: true, pointer: nodes[to].rect.center(), ..self.cx(now) };
+        self.set_focus(Some(nodes[to].id), true, state, now);
+        self.tell(to, On::Click, cx, state);
     }
 
     fn edit_key(&mut self, p: &Press, state: &mut S, now: f64) -> bool {
@@ -1388,34 +1886,70 @@ impl<S> Ui<S> {
         true
     }
 
+    /// The buttons of the menu that is open.
+    fn in_menu(&self) -> Vec<usize> {
+        let nodes = &self.tree.nodes;
+        let Some(menu) = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("menu")) else { return vec![] };
+        let fine = |&i: &usize| nodes[i].tag == "button" && nodes[i].takes_focus() && self.is_in(i, menu);
+        (menu..nodes.len()).filter(fine).collect()
+    }
+
     /// Moves the focus this many buttons on in the menu that is open.
     pub fn step(&mut self, by: i32) {
-        let nodes = &self.tree.nodes;
-        let Some(menu) = nodes.iter().rposition(|n| n.seen && n.attr("role") == Some("menu")) else { return };
-        let inside = |mut i: usize| loop {
-            if i == menu {
-                return true;
-            }
-            match nodes[i].parent {
-                NONE => return false,
-                p => i = p as usize,
-            }
-        };
-        let all: Vec<usize> =
-            (0..nodes.len()).filter(|&i| nodes[i].tag == "button" && nodes[i].takes_focus() && inside(i)).collect();
-        if all.is_empty() {
-            return;
-        }
-        let now = self.focus.and_then(|f| all.iter().position(|&i| nodes[i].id == f));
+        let all = self.in_menu();
+        let now = self.focus.and_then(|f| all.iter().position(|&i| self.tree.nodes[i].id == f));
         let next = match now {
             Some(n) => (n as i32 + by).rem_euclid(all.len() as i32) as usize,
-            None if by < 0 => all.len() - 1,
+            None if by < 0 => all.len().saturating_sub(1),
             None => 0,
         };
-        self.focus = Some(nodes[all[next]].id);
+        // From the field above a grid, it is the first one in there.
+        let nodes = &self.tree.nodes;
+        let grid = |n: &usize| nodes[*n].seen && nodes[*n].attr("data-grid").is_some();
+        let first = || {
+            let g = (0..nodes.len()).rfind(grid).filter(|_| all.is_empty() && by > 0)?;
+            (g + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, g))
+        };
+        if let Some(i) = all.get(next).copied().or_else(first) {
+            self.step_to(i);
+        }
+    }
+
+    fn step_to(&mut self, i: usize) {
+        self.focus = Some(self.tree.nodes[i].id);
         self.ring = true;
         self.dirty = true;
-        self.reveal(all[next], false);
+        self.reveal(i, false);
+    }
+
+    /// Goes to the first or the last one of a menu, of the choices next to each other, or of what a slider has.
+    fn far(&mut self, back: bool, state: &mut S, now: f64) {
+        let at = self.focus.and_then(|f| self.tree.index(f));
+        if let Some(i) = at
+            && let Body::Slider { min, max, .. } = self.tree.nodes[i].body
+        {
+            let cx = Cx { value: if back { min } else { max }, keyboard: true, ..self.cx(now) };
+            self.ring = true;
+            self.tell(i, On::Input, cx, state);
+            return;
+        }
+        let all = self.in_menu();
+        if let Some(i) = if back { all.first() } else { all.last() } {
+            self.step_to(*i);
+            return;
+        }
+        let Some(i) = at else { return };
+        let all = self.choices(i);
+        if let Some(to) = if back { all.first() } else { all.last() } {
+            if *to != i {
+                self.choose(*to, state, now);
+            }
+            return;
+        }
+        let all = self.roamed(i).map(|i| self.roams(i)).unwrap_or_default();
+        if let Some(to) = if back { all.first() } else { all.last() } {
+            self.roam_to(*to, state, now);
+        }
     }
 
     /// Moves the focus to the next element that can take it, staying inside a window or a menu that is open.
@@ -1433,10 +1967,28 @@ impl<S> Ui<S> {
             }
             false
         };
+        // Of a long list, it is the entry that has the focus, or the last one.
+        let mine = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| self.roamed(i));
+        let here = self.focus.and_then(|f| self.tree.index(f));
+        let mut skip = HashSet::new();
+        for g in (0..nodes.len()).filter(|n| nodes[*n].seen && nodes[*n].attr("data-grid").is_some()) {
+            let all = (g + 1..nodes.len()).find(|n| nodes[*n].takes_focus() && self.is_in(*n, g)).map(|n| self.grid(n));
+            let all = all.unwrap_or_default();
+            let stop = here.filter(|h| all.contains(h)).or(all.first().copied());
+            skip.extend(all.into_iter().filter(|n| Some(*n) != stop));
+        }
+        let stops = |i: usize| {
+            !skip.contains(&i) && nodes[i].attr("data-roam").is_none()
+                || match mine.filter(|m| nodes[*m].parent == nodes[i].parent) {
+                    Some(m) => m == i,
+                    None => self.roams(i).last() == Some(&i),
+                }
+        };
         let all: Vec<usize> = (0..nodes.len())
             .filter(|i| {
                 let n = &nodes[*i];
                 n.takes_focus()
+                    && stops(*i)
                     && n.seen
                     && n.style.visible
                     && n.rect.w > 0.0
@@ -1447,14 +1999,22 @@ impl<S> Ui<S> {
         if all.is_empty() {
             return;
         }
-        let at = self.focus.and_then(|f| self.tree.index(f)).and_then(|i| all.iter().position(|a| *a == i));
+        let at = here.and_then(|i| all.iter().position(|a| *a == i));
+        let from = here.or_else(|| self.after_trail()).unwrap_or(0);
         let next = match (at, back) {
             (Some(i), false) => (i + 1) % all.len(),
             (Some(i), true) => (i + all.len() - 1) % all.len(),
-            (None, false) => 0,
-            (None, true) => all.len() - 1,
+            (None, false) => all.iter().position(|a| *a >= from).unwrap_or(0),
+            (None, true) => all.iter().rposition(|a| *a < from).unwrap_or(all.len() - 1),
         };
-        let i = all[next];
+        let mut i = all[next];
+        // On the way back into a long list, the entry as a whole comes before whatever is in it.
+        if back && let Some(m) = self.roamed(i) {
+            let new = mine.is_none_or(|w| self.tree.nodes[w].parent != self.tree.nodes[m].parent);
+            if new && self.tree.nodes[m].takes_focus() {
+                i = m;
+            }
+        }
         let id = self.tree.nodes[i].id;
         self.set_focus(Some(id), true, state, now);
         self.reveal(i, false);
@@ -1583,7 +2143,8 @@ pub fn field_runs(text: &str, ink: &[crate::el::Ink], face: &Face) -> Vec<Run> {
     let mut at = 0;
     for (n, i) in ink.iter().enumerate() {
         let (s, e) = (i.range.start.max(at).min(text.len()), i.range.end.min(text.len()));
-        if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        // That is only a line, which doesn't change the letters.
+        if i.class == "wrong" || s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
             continue;
         }
         if s > at {

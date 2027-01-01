@@ -44,6 +44,17 @@ impl Kill {
         self.child.end();
     }
 
+    /// How it ended, for the log.
+    fn how(&self) -> String {
+        // It closes its end a moment before it is gone.
+        std::thread::sleep(Duration::from_millis(20));
+        #[cfg(unix)]
+        let end = self.child.lock().unwrap_or_else(PoisonError::into_inner).try_wait().ok().flatten();
+        #[cfg(windows)]
+        let end = self.child.code().map(|c| format!("code {c:#x}"));
+        end.map_or_else(String::new, |e| format!(": {e}"))
+    }
+
     fn due(&self, at: Option<Instant>) {
         *self.due.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
@@ -133,7 +144,19 @@ impl Opener {
         };
         #[cfg(windows)]
         let h = {
-            let (to, from, child) = box_::spawn(&self.0.exe, &self.0.args).map_err(|e| gone(e.into()))?;
+            // Now and then, the system doesn't find the container that it has just made. A moment later, it does.
+            let mut tries = 0;
+            let (to, from, child) = loop {
+                match box_::spawn(&self.0.exe, &self.0.args) {
+                    Ok(h) => break h,
+                    Err(e) if tries < 4 => {
+                        tracing::debug!("the helper that opens files didn't start yet: {e}");
+                        std::thread::sleep(Duration::from_millis(50 << (2 * tries)));
+                        tries += 1;
+                    }
+                    Err(e) => return Err(gone(e.into())),
+                }
+            };
             Helper {
                 to: Some(Box::new(BufWriter::new(to))),
                 from: Box::new(BufReader::with_capacity(1 << 20, from)),
@@ -181,7 +204,11 @@ impl Opener {
             match h.next(of) {
                 Ok(Say::Done) => break Ok(()),
                 Ok(s) => each(s),
-                Err(Fail::Gone) => return Err(Fail::Gone),
+                Err(Fail::Gone) => {
+                    // Without this line, nobody could tell why pictures don't show on a computer where it never runs.
+                    tracing::warn!("the helper that opens files ended before it was done{}", h.kill.how());
+                    return Err(Fail::Gone);
+                }
                 Err(e) => break Err(e),
             }
         };
@@ -213,11 +240,22 @@ impl Opener {
     pub fn shrink(&self, of: &dyn Source, side: u32) -> Result<Vec<u8>, Fail> {
         let mut png = vec![];
         self.run(of, &Job::Shrink { size: of.size(), side }, |s| {
-            if let Say::Png(b) = s {
+            if let Say::Small(b) = s {
                 png = b;
             }
         })?;
         if png.is_empty() { Err(Fail::Broken) } else { Ok(png) }
+    }
+
+    /// Makes a picture small enough to go along with a message, in the shape that it has. Gives a JPEG.
+    pub fn still(&self, of: &dyn Source, side: u32, most: usize) -> Result<Vec<u8>, Fail> {
+        let mut out = vec![];
+        self.run(of, &Job::Still { size: of.size(), side, most: most as u32 }, |s| {
+            if let Say::Small(b) = s {
+                out = b;
+            }
+        })?;
+        if out.is_empty() || out.len() > most { Err(Fail::Broken) } else { Ok(out) }
     }
 
     /// Says what a file is.
@@ -245,6 +283,7 @@ mod box_ {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
 
     use windows::Win32::Foundation::{
         CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, HLOCAL, LocalFree, SetHandleInformation,
@@ -256,6 +295,7 @@ mod box_ {
         SECURITY_CAPABILITIES,
     };
     use windows::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    use windows::Win32::System::Diagnostics::Debug as dbg;
     use windows::Win32::System::JobObjects as job;
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading as thr;
@@ -272,6 +312,14 @@ mod box_ {
     unsafe impl Sync for Child {}
 
     impl Child {
+        /// How it ended, if it has.
+        pub fn code(&self) -> Option<u32> {
+            let mut code = 0;
+            // SAFETY: the handle is open until this is dropped.
+            unsafe { thr::GetExitCodeProcess(self.process, &mut code) }.ok()?;
+            (code != 259).then_some(code)
+        }
+
         pub fn end(&self) {
             // SAFETY: both handles are open until this is dropped.
             unsafe {
@@ -319,7 +367,11 @@ mod box_ {
         }
     }
 
+    /// Whether a helper has started. The first ones would get into each other's way while the container is made.
+    static KNOWN: Mutex<bool> = Mutex::new(false);
+
     pub fn spawn(exe: &Path, args: &[String]) -> Result<(File, File, Child)> {
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
         let path: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut line: Vec<u16> = [u16::from(b'"')]
             .into_iter()
@@ -331,11 +383,17 @@ mod box_ {
         // SAFETY: every structure says how large it is and lives until the process has started. What is opened here is
         // closed here, unless it is handed on.
         unsafe {
+            // Should it not be able to start, that goes into the log and not into a box of the system.
+            dbg::SetErrorMode(dbg::THREAD_ERROR_MODE(dbg::GetErrorMode()) | dbg::SEM_FAILCRITICALERRORS);
             let name = w!("io.github.pjs.warble.open");
-            let sid = CreateAppContainerProfile(name, w!("Warble"), w!("Opens files for Warble"), None)
-                .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))?;
+            let sid = if *known {
+                DeriveAppContainerSidFromAppContainerName(name)?
+            } else {
+                CreateAppContainerProfile(name, w!("Warble"), w!("Opens files for Warble"), None)
+                    .or_else(|_| DeriveAppContainerSidFromAppContainerName(name))?
+            };
             // Where everyone may read programs already, this isn't needed and may be refused.
-            if let Err(e) = allow(PCWSTR(path.as_ptr()), sid) {
+            if !*known && let Err(e) = allow(PCWSTR(path.as_ptr()), sid) {
                 tracing::debug!("the helper's rights stay as they are: {e}");
             }
             let how = SECURITY_ATTRIBUTES {
@@ -390,6 +448,8 @@ mod box_ {
             let _ = CloseHandle(out_w);
             // From here on both ends are closed with the files.
             let (to, from) = (File::from_raw_handle(in_w.0), File::from_raw_handle(out_r.0));
+            // An update may have put another file in its place, so after a failure all of it is done again.
+            *known = started.is_ok();
             started?;
             let j = job::CreateJobObjectW(None, None)?;
             let mut limits = job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();

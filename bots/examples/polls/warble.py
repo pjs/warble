@@ -101,7 +101,9 @@ class RoomActions(RoomBase):
         return self._bot._do("react", None, room=self, message=message, emoji=emoji, on=on)
 
     def ask(self, title, *, text="", to=(), picture=None, buttons=(), fields=(), open=False, voice=False, watch=None):
-        """Posts a question that people answer with buttons or fields. Gives its id."""
+        """Posts a question that people answer with buttons or fields. With both, each answer holds the button and
+        the fields as they are by then. Gives its id.
+        """
         return self._bot._do(
             "ask",
             "id",
@@ -406,7 +408,7 @@ class CommandEvent(Answerable):
 
 @dataclass
 class AnswerEvent(Event):
-    """Someone answered a question of the bot, or changed their answer."""
+    """Someone answered a question of the bot, changed their answer, or took it back."""
 
     #: Where.
     room: Room
@@ -417,11 +419,14 @@ class AnswerEvent(Event):
     #: Who.
     by: Person
 
-    #: The button they pressed, counted from 0, or nothing if they took it back.
+    #: The button they pressed, counted from 0, or nothing if they pressed none.
     button: int | None = None
 
     #: What they filled in.
     values: dict[str, Any] = field(default_factory=dict)
+
+    #: They took their answer back if this is false.
+    on: bool = False
 
 
 @dataclass
@@ -521,7 +526,7 @@ class StreamEndedEvent(Event):
 
 @dataclass
 class CallEvent(Event):
-    """Someone calls the bot. Pick up by joining voice in their chat, or `decline`."""
+    """Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`."""
 
     #: The chat with them.
     room: Room
@@ -670,7 +675,7 @@ class Actions:
         return self._do("watch", None, person=person, on=on)
 
     def status(self, text):
-        """Sets the note below the bot's name."""
+        """Sets the note on the bot's card."""
         return self._do("status", None, text=text)
 
     def log(self, text):
@@ -717,6 +722,7 @@ class Bot(Actions):
         self.owner = None
         #: It runs in a pretend room, for a test.
         self.test = False
+        self._failed = False
         #: The rooms the bot is in and its chats with single people, by their ids.
         self.rooms = {}
         self._commands = {}
@@ -820,6 +826,9 @@ class Bot(Actions):
                 continue
             if e is None:
                 self._save()
+                # A test ends well only if everything in it did.
+                if self.test and self._failed:
+                    sys.exit(1)
                 return
             self._happens(e)
 
@@ -885,6 +894,7 @@ class Bot(Actions):
             return True
         except Exception:
             traceback.print_exc()
+            self._failed = True
             return False
 
     def _save(self):

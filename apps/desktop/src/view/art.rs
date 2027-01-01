@@ -48,7 +48,7 @@ pub fn icon_named(name: &str) -> Option<&'static str> {
 }
 
 /// The letter a name starts with.
-fn initial(name: &str) -> String {
+pub fn initial(name: &str) -> String {
     name.trim().chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 

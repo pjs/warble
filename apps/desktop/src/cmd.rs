@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::model::{Filled, Id, Notify, Role};
+use crate::model::{Filled, Id, Notify, Role, Unsent};
 
 /// What the rest of the app does for a click. Where you are in voice, who you call, whether you are muted and what your
 /// status says are not here, because those are compared with what was said last.
@@ -21,8 +21,16 @@ pub enum Cmd {
     FixClock,
     /// Opens the privacy settings of the system for the mic or the screen.
     OpenSystemSettings(&'static str),
+    /// A file was taken out of a message again. If it was made here for that, it goes away.
+    Unattach(std::path::PathBuf),
+    /// Puts a word into the dictionary.
+    AddWord(String),
     InstallTalkHelper,
     RemoveTalkHelper,
+    /// Lets the desktop show the shortcuts that it gave out.
+    OpenDeskKeys,
+    /// Asks the desktop for the shortcuts again, after it gave none.
+    AskKeys,
     /// Hides the window and keeps running.
     Hide,
 
@@ -31,12 +39,17 @@ pub enum Cmd {
         name: String,
         face: Picked,
     },
+    /// A device that was linked to others knows now whether it starts with the computer.
+    Settled,
     Name(String),
     Face(Picked),
     /// Asks for the 24 words.
     Seed,
-    /// The words were written down. The passphrase locks them on this computer, where the system has no lock of its own.
+    /// The words were written down. The passphrase locks the identity on this computer, where the system has no lock of
+    /// its own.
     SeedSaved(Option<String>),
+    /// The same, with the system's own lock.
+    SeedLocked,
     Unlock(String),
     Recover(String),
     /// Signs in with the words that another device shows.
@@ -185,11 +198,15 @@ pub enum Cmd {
         text: String,
         re: Option<Id>,
         files: Vec<PathBuf>,
+        /// What goes back into the message box if it can't be said.
+        was: Unsent,
     },
     Edit {
         chat: Id,
         msg: Id,
         text: String,
+        /// It links to something else than before.
+        new_link: bool,
     },
     Delete {
         chat: Id,
@@ -202,6 +219,10 @@ pub enum Cmd {
         yes: bool,
     },
     Older(Id),
+    /// The next ones, while the newest are not loaded.
+    Newer(Id),
+    /// Back to the newest ones.
+    Newest(Id),
     /// Loads the messages around one that is not here yet.
     Around {
         chat: Id,
@@ -212,6 +233,11 @@ pub enum Cmd {
         chat: Option<Id>,
     },
     GetFile {
+        chat: Id,
+        msg: Id,
+        at: usize,
+    },
+    StopFile {
         chat: Id,
         msg: Id,
         at: usize,
@@ -343,6 +369,8 @@ pub enum RoomSet {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BotSet {
     On(bool),
+    /// Turns it on for the first time, in these rooms.
+    Start(Vec<Id>),
     Rooms(Vec<Id>),
     Name(String),
     Remove,

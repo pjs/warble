@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) The Warble Contributors
 
-//! The H.264 encoder in the graphics card, through Media Foundation: NVENC, AMF and Quick Sync all sit behind it.
+//! The video encoders in the graphics card, through Media Foundation: NVENC, AMF and Quick Sync all sit behind it.
 
 use std::mem::ManuallyDrop;
 use std::sync::Once;
@@ -12,16 +12,34 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMe
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
-use crate::code::{Encode, Made, Plan};
+use crate::av1;
+use crate::code::{AV1, Encode, Made, Plan};
 use crate::{Picture, Res, say};
 
-pub fn encoder(plan: Plan) -> Res<Box<dyn Encode>> {
+/// Whether this Windows has Media Foundation. The N editions come without it. Warble loads it only when it is used, so it
+/// has to ask here first.
+pub fn has_media_foundation() -> bool {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::core::w;
+    static THERE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // SAFETY: these are parts of Windows, and they stay loaded.
+        [w!("mfplat.dll"), w!("mf.dll"), w!("mfreadwrite.dll")]
+            .into_iter()
+            .all(|n| unsafe { LoadLibraryExW(n, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok())
+    });
+    *THERE
+}
+
+pub fn encoder(plan: Plan, codec: u8) -> Res<Box<dyn Encode>> {
     static START: Once = Once::new();
+    if !has_media_foundation() {
+        return Err("this Windows has no Media Foundation".into());
+    }
     // SAFETY: COM and Media Foundation may be started from any thread, and stay on until the program ends.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         START.call_once(|| drop(mf::MFStartup(mf::MF_VERSION, mf::MFSTARTUP_FULL)));
-        Ok(Box::new(Card::new(plan).map_err(say("Media Foundation"))?))
+        Ok(Box::new(Card::new(plan, codec).map_err(say("Media Foundation"))?))
     }
 }
 
@@ -30,6 +48,7 @@ struct Card {
     events: mf::IMFMediaEventGenerator,
     api: Option<mf::ICodecAPI>,
     plan: Plan,
+    codec: u8,
     /// How many pictures it wants right now.
     hungry: u32,
     ready: u32,
@@ -45,14 +64,18 @@ fn pair(a: u32, b: u32) -> u64 {
     u64::from(a) << 32 | u64::from(b)
 }
 
+fn format(codec: u8) -> GUID {
+    if codec == AV1 { mf::MFVideoFormat_AV1 } else { mf::MFVideoFormat_H264 }
+}
+
 type Win<T> = windows::core::Result<T>;
 
 impl Card {
     /// # Safety
     /// Media Foundation must be running.
-    unsafe fn new(plan: Plan) -> Win<Self> {
+    unsafe fn new(plan: Plan, codec: u8) -> Win<Self> {
         let kind = |sub: GUID| mf::MFT_REGISTER_TYPE_INFO { guidMajorType: mf::MFMediaType_Video, guidSubtype: sub };
-        let (input, output) = (kind(mf::MFVideoFormat_NV12), kind(mf::MFVideoFormat_H264));
+        let (input, output) = (kind(mf::MFVideoFormat_NV12), kind(format(codec)));
         let flags = mf::MFT_ENUM_FLAG_HARDWARE | mf::MFT_ENUM_FLAG_SORTANDFILTER;
         let (mut all, mut n) = (std::ptr::null_mut(), 0);
         // SAFETY: the list has `n` entries, which are taken out before its memory is freed.
@@ -66,7 +89,7 @@ impl Card {
         let mut last = windows::core::Error::from(mf::MF_E_TOPO_CODEC_NOT_FOUND);
         for a in found {
             // SAFETY: the caller keeps Media Foundation running.
-            match unsafe { Self::open(&a, plan) } {
+            match unsafe { Self::open(&a, plan, codec) } {
                 Ok(me) => return Ok(me),
                 Err(e) => last = e,
             }
@@ -74,7 +97,7 @@ impl Card {
         Err(last)
     }
 
-    unsafe fn open(a: &mf::IMFActivate, plan: Plan) -> Win<Self> {
+    unsafe fn open(a: &mf::IMFActivate, plan: Plan, codec: u8) -> Win<Self> {
         // SAFETY: plain calls on objects that live here.
         unsafe {
             let it: mf::IMFTransform = a.ActivateObject()?;
@@ -104,13 +127,26 @@ impl Card {
             };
             let out = mf::MFCreateMediaType()?;
             common(&out)?;
-            out.SetGUID(&mf::MF_MT_SUBTYPE, &mf::MFVideoFormat_H264)?;
+            out.SetGUID(&mf::MF_MT_SUBTYPE, &format(codec))?;
             out.SetUINT32(&mf::MF_MT_AVG_BITRATE, plan.kbps * 1000)?;
-            out.SetUINT32(&mf::MF_MT_MPEG2_PROFILE, mf::eAVEncH264VProfile_ConstrainedBase.0 as u32)?;
-            if it.SetOutputType(0, &out, 0).is_err() {
-                out.SetUINT32(&mf::MF_MT_MPEG2_PROFILE, mf::eAVEncH264VProfile_Main.0 as u32)?;
-                it.SetOutputType(0, &out, 0)?;
+            // The simplest kind that the card knows. There is only one of AV1 that everyone plays, and some don't name it.
+            let profiles = if codec == AV1 {
+                [Some(mf::eAVEncAV1VProfile_Main_420_8.0), None]
+            } else {
+                [mf::eAVEncH264VProfile_ConstrainedBase.0, mf::eAVEncH264VProfile_Main.0].map(Some)
+            };
+            let mut set = Ok(());
+            for p in profiles {
+                match p {
+                    Some(p) => out.SetUINT32(&mf::MF_MT_MPEG2_PROFILE, p as u32)?,
+                    None => out.DeleteItem(&mf::MF_MT_MPEG2_PROFILE)?,
+                }
+                set = it.SetOutputType(0, &out, 0);
+                if set.is_ok() {
+                    break;
+                }
             }
+            set?;
             let input = mf::MFCreateMediaType()?;
             common(&input)?;
             input.SetGUID(&mf::MF_MT_SUBTYPE, &mf::MFVideoFormat_NV12)?;
@@ -126,6 +162,7 @@ impl Card {
                 events,
                 api,
                 plan,
+                codec,
                 hungry: 0,
                 ready: 0,
                 header: vec![],
@@ -220,7 +257,8 @@ impl Card {
             b.Lock(&mut at, None, Some(&mut len))?;
             let mut data = std::slice::from_raw_parts(at, len as usize).to_vec();
             b.Unlock()?;
-            if key && !has_header(&data) {
+            let has = if self.codec == AV1 { av1::has_header(&data) } else { has_header(&data) };
+            if key && !has {
                 // Some keep the description of the stream to themselves.
                 if self.header.is_empty()
                     && let Ok(t) = self.it.GetOutputCurrentType(0)
@@ -229,19 +267,24 @@ impl Card {
                     self.header = vec![0; n as usize];
                     t.GetBlob(&mf::MF_MT_MPEG_SEQUENCE_HEADER, &mut self.header, None)?;
                 }
-                data.splice(0..0, self.header.iter().copied());
+                let header = if self.codec == AV1 { av1::header(&self.header) } else { &self.header };
+                data.splice(0..0, header.iter().copied());
             }
             Ok(Some((key, data)))
         }
     }
 }
 
-/// Whether a frame begins by saying how it is to be read.
+/// Whether a frame of H.264 begins by saying how it is to be read.
 fn has_header(b: &[u8]) -> bool {
     b.windows(4).take(64).any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == 7)
 }
 
 impl Encode for Card {
+    fn codec(&self) -> u8 {
+        self.codec
+    }
+
     fn encode(&mut self, p: &Picture, key: bool, at: u32) -> Res<Option<Made>> {
         let work = |me: &mut Self| -> Win<Option<Made>> {
             if key && let Some(api) = &me.api {
@@ -269,7 +312,7 @@ impl Encode for Card {
     }
 
     fn name(&self) -> &'static str {
-        "The graphics card"
+        if self.codec == AV1 { "The graphics card, AV1" } else { "The graphics card" }
     }
 }
 

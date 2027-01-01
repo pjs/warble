@@ -17,6 +17,7 @@ use crate::app::{App, Os, Place, act};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Door, Scan, since};
 use crate::model::{Art, Att, Id, ME, Portrait, Role, Source};
+use crate::os::NoCamera;
 use crate::{dlg, links, t, when};
 
 pub fn show(a: &App) -> Option<El<App>> {
@@ -25,7 +26,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Search(s) => super::search::search(a, s),
         Dlg::New { join, name, icon, link } => new(a, *join, name, icon, link),
         Dlg::JoinAs { door, name, face, step } => join_as(a, door, name, face, *step),
-        Dlg::Waiting { room, names, admin, long } => waiting(room, names, *admin, *long),
+        Dlg::Waiting { room, names, admin } => waiting(a, room, names, *admin),
         Dlg::Invite { room, history, all, fresh } => invite(a, room, *history, *all, *fresh),
         Dlg::Side { room, side: of, name } => side(a, room, of.as_ref(), name),
         Dlg::Switch(to) => switch(a, Some(to), None),
@@ -35,7 +36,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Unlock { room, who, msg } => unlock(a, room, who, msg),
         Dlg::Leave { room, delete, own } => leave(a, room, *delete, *own),
         Dlg::LeaveOwn { room } => leave_own(a, room),
-        Dlg::Hand { room, who, words } => hand(a, room, who.as_ref(), words.as_ref()),
+        Dlg::Hand { room, who, words, bad } => hand(a, room, who.as_ref(), words.as_ref(), *bad),
         Dlg::Remove { who, room, clear, since, too } => remove(a, who, room, *clear, *since, too),
         Dlg::Block { who } => block(a, who),
         Dlg::DeleteMessage { chat, msg } => delete_message(a, chat, msg),
@@ -45,7 +46,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::ScreenBlocked => screen_blocked(),
         Dlg::MicBlocked => mic_blocked(a),
         Dlg::TalkCommands => talk_commands(),
-        Dlg::TalkHelper { game } => talk_helper(game.as_deref()),
+        Dlg::TalkHelper { game } => talk_helper(a, game.as_ref()),
         Dlg::NewDm { text } => new_dm(a, text),
         Dlg::MyLink { ask } => my_link(a, *ask),
         Dlg::Verify { who, qr } => verify(a, who, *qr),
@@ -53,7 +54,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::Recovery { step, words, pass, .. } => recovery(a, *step, words, pass),
         Dlg::LinkDevice { step, words, digits } => link_device(a, *step, *words, digits),
         Dlg::RemoveDevice { id } => remove_device(a, id),
-        Dlg::Reset { words } => reset(words),
+        Dlg::Reset { words } => reset(a, words),
         Dlg::Address => address(),
         Dlg::Export { history, pass, see } => export(a, *history, pass.as_deref(), *see),
         Dlg::Import { pass, bad, .. } => import(a, pass, *bad),
@@ -68,6 +69,7 @@ pub fn show(a: &App) -> Option<El<App>> {
         Dlg::BotLog { id } => bots::log(a, id),
         Dlg::BotGone { id } => bots::gone(a, id),
         Dlg::RunAs => bots::run_as(a),
+        Dlg::StopBeingBot => bots::stop_being(a),
     };
     Some(e.key(d.name()))
 }
@@ -120,11 +122,12 @@ impl Foot {
 
     pub fn ok(self, d: Dialog, label: String, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
         let skip = self.skip.unwrap_or_else(|| act(|a, _| a.shut()));
-        d.foot(self.left)
-            .foot(span("f1"))
-            .foot(btn("g", self.no).click(move |a, c| skip(a, c)))
-            .foot(btn(self.class, label).attr("id", "ok").disabled(self.off).click(f))
-            .show()
+        // They have names of their own, so that neither takes over the colors of something that was in its place before.
+        let ok = btn(self.class, label).key("ok").attr("id", "ok").disabled(self.off).click(f);
+        // Enter says yes, but never to something that can't be undone.
+        let ok = if self.class == "p" && !self.off { ok.attr("data-first", "1") } else { ok };
+        let no = btn("g", self.no).key("no").click(move |a, c| skip(a, c));
+        d.foot(self.left).foot(span("f1").key("rest")).foot(no).foot(ok).show()
     }
 }
 
@@ -138,6 +141,14 @@ pub fn enter(e: El<App>, f: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
     })
 }
 
+/// The same as [`copy`], for something that must not stay in the system's clipboard history or go to other devices.
+fn copy_secret(text: String, label: String, class: &str) -> El<App> {
+    btn_i(class, "copy", label).click(move |a, c| {
+        c.ask(warble_ui::Ask::CopySecret(text.clone()));
+        a.toast(t!("Copied")).icon = Some("check");
+    })
+}
+
 /// A button that copies something and says so.
 pub fn copy(text: impl Into<String>, label: String, class: &str) -> El<App> {
     let text = text.into();
@@ -148,10 +159,12 @@ pub fn copy(text: impl Into<String>, label: String, class: &str) -> El<App> {
 }
 
 fn link_box(url: &str, label: String) -> El<App> {
-    div("row box")
-        .css("gap:8px;padding:6px 6px 6px 14px")
-        .kid(span("mono el f1").attr("data-pick", "").kid(url))
-        .kid(copy(url, label, "p"))
+    let text = if url.is_empty() {
+        span("t3 el f1").kid(t!("Making your link"))
+    } else {
+        span("mono el f1").attr("data-pick", "").kid(url)
+    };
+    div("row box").css("gap:8px;padding:6px 6px 6px 14px").kid(text).kid(copy(url, label, "p").disabled(url.is_empty()))
 }
 
 /// A field that is part of a box with other things in it.
@@ -161,6 +174,26 @@ pub fn bare_input(value: &str, hint: String, name: String) -> El<App> {
 
 const FACES: [&str; 7] = ["peak", "moon", "shroom", "cat", "frank", "planet", "leaf"];
 const ICONS: [&str; 6] = ["moon-star", "flame", "waves", "dices", "hammer", "house"];
+
+/// What a screen reader calls one of the pictures.
+fn called(preset: &str) -> String {
+    match preset {
+        "peak" => t!("Mountain"),
+        "moon" => t!("Moon"),
+        "shroom" => t!("Mushroom"),
+        "cat" => t!("Cat"),
+        "frank" => t!("Two halves"),
+        "planet" => t!("Planet"),
+        "leaf" => t!("Leaf"),
+        "moon-star" => t!("Moon and star"),
+        "flame" => t!("Flame"),
+        "waves" => t!("Waves"),
+        "dices" => t!("Dice"),
+        "hammer" => t!("Hammer"),
+        "house" => t!("House"),
+        other => other.to_owned(),
+    }
+}
 
 /// A picture for yourself or for a room: a few that come with Warble, the first letter, or one of your own.
 pub fn portraits(now: &Portrait, room: bool, name: &str, set: impl Fn(&mut App, Portrait) + 'static) -> El<App> {
@@ -188,7 +221,7 @@ pub fn portraits(now: &Portrait, room: bool, name: &str, set: impl Fn(&mut App, 
         .css("gap:8px;flex-wrap:wrap")
         .role("radiogroup")
         .label(if room { t!("Room icon") } else { t!("Picture") })
-        .kids(list.iter().map(|n| one(Portrait::Preset(n), (*n).to_owned())))
+        .kids(list.iter().map(|n| one(Portrait::Preset(n), called(n))))
         .kid(one(Portrait::Letter, t!("First letter")))
         .kid(own)
         .kid(
@@ -230,7 +263,10 @@ fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> 
         &join,
         vec![(false, t!("Create"), None), (true, t!("Join with an invite"), None)],
         t!("New or join"),
-        |a, j| dlg!(a, Dlg::New { join, .. } => *join = j),
+        |a, j| {
+            dlg!(a, Dlg::New { join, .. } => *join = j);
+            a.asks.push(warble_ui::Ask::Focus("first".into(), false));
+        },
     );
     let d = dialog(title, 440.0).kid(div("").kid(tabs));
     if !join {
@@ -273,6 +309,7 @@ fn new(a: &App, join: bool, name: &str, icon: &Portrait, link: &str) -> El<App> 
                     .kid(enter(
                         input("in", link, format!("https://{}/#room/…", links::SITE))
                             .cls_if(wrong || old.is_some(), "bad")
+                            .attr_if(wrong || old.is_some(), "aria-invalid", "true")
                             .attr("id", "first")
                             .label(t!("Invite link"))
                             .css("font-family:var(--mono);font-size:13px")
@@ -324,9 +361,17 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
         )
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::JoinAs { face, .. } => *face = p)));
     if step == 1 {
+        let strange = a.waiting.as_ref().is_some_and(|w| w.strange);
+        // The room behind this is another one. Nobody should end up in its voice because they clicked too early.
         return d
+            .stays()
+            .kid(strange.then(|| div("hint warnt").css("margin-top:14px").kid(other_version())))
+            .kid(is_late(a).then(|| div("hint").css("margin-top:14px").kid(no_answer(&door.by))))
             .foot(span("spin"))
-            .foot(span("t2 f1").kid(t!("Looking for someone in the room")))
+            .foot(span("t2 f1").kid(match a.waiting.as_ref().and_then(|w| w.got) {
+                Some(n) => getting(n),
+                None => t!("Looking for someone in the room"),
+            }))
             .foot(btn("g", t!("Cancel")).click(|a, _| {
                 a.send(Cmd::StopJoining);
                 dlg!(a, Dlg::JoinAs { step, .. } => *step = 0);
@@ -336,8 +381,38 @@ fn join_as(a: &App, door: &Door, name: &str, who: &Portrait, step: u8) -> El<App
     Foot::new().off(name.trim().is_empty()).ok(d, t!("Join room"), |a, _| a.join_room())
 }
 
-fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
-    let title = if !admin {
+/// It goes on looking all the same, because they may update while it does.
+fn other_version() -> String {
+    t!("Someone is there, but their version of Warble doesn’t fit yours. Update Warble on both computers.")
+}
+
+fn getting(percent: u8) -> String {
+    t!("Getting the room, {n}%", n = percent)
+}
+
+/// Whether an invite has been tried for so long that something may be wrong with it.
+fn is_late(a: &App) -> bool {
+    a.waiting.as_ref().is_some_and(|w| !w.strange && w.late <= a.now)
+}
+
+/// Nobody can tell whether the others are away or the invite is of no use any more.
+fn no_answer(by: &str) -> String {
+    let why = t!("Nobody has answered yet. They may be offline, or this invite may have been used already.");
+    let ask = if by.is_empty() {
+        t!("If this takes too long, ask your friend for a new link.")
+    } else {
+        t!("If this takes too long, ask {name} for a new link.", name = by)
+    };
+    format!("{why} {ask}")
+}
+
+fn waiting(a: &App, room: &str, names: &[String], admin: bool) -> El<App> {
+    let long = a.waiting.as_ref().and_then(|w| w.since).is_some_and(|at| a.clock - at > 86_400_000);
+    let strange = !admin && a.waiting.as_ref().is_some_and(|w| w.strange);
+    let got = a.waiting.as_ref().and_then(|w| w.got);
+    let title = if let Some(n) = got {
+        getting(n)
+    } else if !admin {
         t!("Waiting for a member to let you in")
     } else if names.is_empty() {
         t!("Waiting for an admin to let you in")
@@ -345,7 +420,15 @@ fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
         t!("Waiting for {names} to let you in", names = either(names))
     };
     dialog(room, 420.0)
-        .sub(if admin { t!("An admin has to let you in.") } else { t!("Nobody from this room is online yet.") })
+        .sub(if got.is_some() {
+            t!("You’re in. It’s a big room, so this takes a moment.")
+        } else if admin {
+            t!("An admin has to let you in.")
+        } else if strange {
+            other_version()
+        } else {
+            t!("Nobody from this room is online yet.")
+        })
         .icon(door_face(room))
         .kid(
             div("box row").css("padding:14px 16px;gap:14px;margin-top:6px").kid(span("spin")).kid(
@@ -354,6 +437,7 @@ fn waiting(room: &str, names: &[String], admin: bool, long: bool) -> El<App> {
                     .kid(div("t3 sm").kid(t!("You can close this. The room will appear in your sidebar."))),
             ),
         )
+        .kid((!admin && is_late(a)).then(|| para("hint").kid(no_answer(""))))
         .kid(long.then(|| {
             para("hint")
                 .kid(t!("It’s been a day. The invite may have been turned off, so ask your friend for a new one."))
@@ -465,7 +549,10 @@ pub fn invites(a: &App, room: &Id, size: f32) -> Vec<El<App>> {
                         .kid(div("").kid(if &*i.by == ME { t!("Yours") } else { a.name(&i.by) }))
                         .kid(div("ld").kid(words)),
                 )
-                .kid(btn("s g dt", t!("Turn off")).click(move |a, _| a.turn_off_invite(&r, &id)))
+                .kid(
+                    (&*i.by == ME || a.admin(room))
+                        .then(|| btn("s g dt", t!("Turn off")).click(move |a, _| a.turn_off_invite(&r, &id))),
+                )
         })
         .collect()
 }
@@ -499,6 +586,7 @@ fn side(a: &App, room: &Id, rename: Option<&Id>, name: &str) -> El<App> {
             .kid(enter(
                 input("in", name, "")
                     .cls_if(taken, "bad")
+                    .attr_if(taken, "aria-invalid", "true")
                     .attr("id", "first")
                     .label(t!("Name"))
                     .field(|f| f.max = Some(32))
@@ -522,6 +610,7 @@ fn switch(a: &App, to: Option<&Place>, call: Option<&Id>) -> El<App> {
     } else {
         t!("You’ll leave voice in {name}.", name = a.voice.as_ref().map(place).unwrap_or_default())
     };
+    let text = if a.streams() { format!("{text} {}", t!("Your screen won’t be shared any more.")) } else { text };
     let title = match (to, call) {
         (_, Some(u)) => t!("Call {name}?", name = a.name(u)),
         (Some(p), _) => t!("Switch to {name}?", name = place(p)),
@@ -557,8 +646,8 @@ fn nick(a: &App, room: &Id, name: &str, who: &Portrait) -> El<App> {
             |a, _| a.save_nick(false),
         ))
         .kid(portraits(who, false, name, |a, p| dlg!(a, Dlg::Nick { face, .. } => *face = p)));
-    let left =
-        (!r.nick.is_empty()).then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
+    let left = (!r.nick.is_empty() || r.face.is_some())
+        .then(|| btn("g", t!("Use {name}", name = a.name(ME))).click(|a, _| a.save_nick(true)));
     Foot::new().off(name.trim().is_empty()).left(left).ok(d, t!("Save"), |a, _| a.save_nick(false))
 }
 
@@ -586,7 +675,7 @@ fn code(a: &App, room: &Id) -> El<App> {
 }
 
 fn unlock(a: &App, room: &Id, who: &Id, msg: &Id) -> El<App> {
-    let n = a.name(who);
+    let n = a.name_in(who, room);
     let (r, u, m) = (room.clone(), who.clone(), msg.clone());
     let d = dialog(t!("Share earlier messages with {name}?", name = n), 440.0)
         .sub(t!("{name} will be able to read everything sent before joining. You can’t undo this.", name = n));
@@ -599,10 +688,15 @@ fn leave(a: &App, room: &Id, delete: bool, own: bool) -> El<App> {
         .members
         .iter()
         .filter(|(u, _)| a.person(u).bot.as_ref().is_some_and(|b| &*b.owner == ME))
-        .map(|(u, _)| a.name(u))
+        .map(|(u, _)| a.name_in(u, room))
         .collect();
-    let mut text = if own {
-        t!("Nobody will be the owner. The admins keep running the room.")
+    let last = a.is_last_in(room);
+    let mut text = if last {
+        t!("Nobody else is in it, so the room ends for good.")
+    } else if own && r.members.iter().any(|(_, role)| *role == Role::Admin) {
+        t!("Nobody will be the owner until you come back. The admins keep running the room.")
+    } else if own {
+        t!("Nobody will be the owner until you come back, and there are no admins to run the room.")
     } else {
         t!("You’ll need a new invite to come back.")
     };
@@ -619,7 +713,7 @@ fn leave(a: &App, room: &Id, delete: bool, own: bool) -> El<App> {
             div("")
                 .css("display:contents")
                 .kid(span("b5").kid(t!("Delete its history from your devices")))
-                .kid(span("hint").css("display:block").kid(t!("Everyone else keeps theirs."))),
+                .kid((!last).then(|| span("hint").css("display:block").kid(t!("Everyone else keeps theirs.")))),
             |a, on| dlg!(a, Dlg::Leave { delete, .. } => *delete = on),
         )),
     );
@@ -637,28 +731,41 @@ fn delete_room(a: &App, room: &Id) -> El<App> {
 fn leave_own(a: &App, room: &Id) -> El<App> {
     let name = a.room(room).map(|r| r.name.clone()).unwrap_or_default();
     let (r1, r2) = (room.clone(), room.clone());
+    let admins = a.room(room).is_some_and(|r| r.members.iter().any(|(_, role)| *role == Role::Admin));
+    let sub = if admins {
+        t!("You own {name}. Pick a new owner, or leave it to the admins.", name = name)
+    } else {
+        t!("You own {name}, and it has no admins. Without a new owner, nobody can run it.", name = name)
+    };
     dialog(t!("Hand over the room first?"), 430.0)
-        .sub(t!("You own {name}. Pick a new owner, or leave it to the admins.", name = name))
+        .sub(sub)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
         .foot(span("f1"))
         .foot(btn("dt", t!("Leave anyway")).click(move |a, c| {
             a.ask(c, Dlg::Leave { room: r1.clone(), delete: false, own: true });
         }))
         .foot(btn("p", t!("Choose an owner")).click(move |a, c| {
-            a.ask(c, Dlg::Hand { room: r2.clone(), who: None, words: None });
+            a.ask(c, Dlg::Hand { room: r2.clone(), who: None, words: None, bad: false });
         }))
         .show()
 }
 
-fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>) -> El<App> {
+fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>, bad: bool) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
     if let (Some(w), Some(u)) = (words, to) {
         let d = dialog(t!("Enter your recovery code"), 560.0)
-            .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name(u)));
+            .sub(t!("This proves it’s you. {name} then accepts, and you become an admin.", name = a.name_in(u, room)));
         let d = d.kid(word_entry(w, 3, |a, f| {
-            if let Some(Dlg::Hand { words: Some(w), .. }) = &mut a.dlg {
+            if let Some(Dlg::Hand { words: Some(w), bad, .. }) = &mut a.dlg {
+                *bad = false;
                 f(w);
             }
+        }));
+        let d = d.kid(bad.then(|| {
+            div("hint badt")
+                .role("alert")
+                .css("margin-top:10px")
+                .kid(t!("That isn’t your recovery code. Check the words."))
         }));
         return Foot::new().off(!full(w)).ok(d, t!("Hand over"), |a, _| a.hand_over());
     }
@@ -673,7 +780,7 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>) -> El<
             .kid(face_with(a, u, Look { size: 26.0, presence: true, behind: Some("var(--pop)"), ..Look::default() }))
             .kid(
                 span("f1")
-                    .kid(a.name(u))
+                    .kid(a.name_in(u, room))
                     .kid((*role > Role::Member).then(|| span("t3 sm").kid(format!(" {}", t!("Admin"))))),
             )
             .kid(span("rd").cls_if(on, "on"))
@@ -690,10 +797,10 @@ fn hand(a: &App, room: &Id, to: Option<&Id>, words: Option<&Vec<String>>) -> El<
 /// Removing someone always turns off the room's invite links, because they may still have one.
 fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
-    let n = a.name(u);
+    let n = a.name_in(u, room);
     let owner = a.person(u).bot.as_ref().map(|b| b.owner.clone());
     let text = match &owner {
-        Some(o) => t!("{name} stays. Only an admin can let the bot back in.", name = a.name(o)),
+        Some(o) => t!("{name} stays. Only an admin can let the bot back in.", name = a.name_in(o, room)),
         None => t!(
             "{name} keeps what they already have, but gets nothing new. The room’s invite links stop working too.",
             name = n
@@ -712,7 +819,7 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
             .kid(face_with(a, b, Look { size: 20.0, behind: Some("var(--pop)"), ..Look::default() }))
             .kid(
                 span("f1")
-                    .kid(span("b5").kid(t!("{name} goes too", name = a.name(b))))
+                    .kid(span("b5").kid(t!("{name} goes too", name = a.name_in(b, room))))
                     .kid(span("hint").css("display:block").kid(why)),
             )
     });
@@ -721,7 +828,7 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
         let on = too.contains(&b);
         let words = div("")
             .css("display:contents")
-            .kid(span("b5").kid(t!("Remove {name} too", name = a.name(&b))))
+            .kid(span("b5").kid(t!("Remove {name} too", name = a.name_in(&b, room))))
             .kid(span("hint").css("display:block").kid(t!("{name} let them in.", name = n)));
         ck(on, words, move |a, on| {
             dlg!(a, Dlg::Remove { too, .. } => {
@@ -754,10 +861,14 @@ fn remove(a: &App, u: &Id, room: &Id, clear: bool, how_far: usize, too: &[Id]) -
 fn block(a: &App, u: &Id) -> El<App> {
     let n = a.name(u);
     let who = u.clone();
-    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(t!(
-        "You won’t see or hear {name} anywhere, and they can’t message you. They aren’t told. In rooms you share they can still see and hear you.",
+    let mut text = t!(
+        "You won’t see or hear {name} anywhere, or get their messages, unless you unblock them. They aren’t told. In rooms you share they can still see and hear you.",
         name = n
-    ));
+    );
+    if a.people.values().any(|p| p.bot.as_ref().is_some_and(|b| b.owner == *u)) {
+        text = format!("{text} {}", t!("Their bots are blocked, too."));
+    }
+    let d = dialog(t!("Block {name}?", name = n), 440.0).sub(text);
     Foot::new().danger().ok(d, t!("Block"), move |a, _| {
         a.shut();
         a.block(&who);
@@ -782,22 +893,64 @@ fn delete_message(a: &App, chat: &Id, msg: &Id) -> El<App> {
     })
 }
 
+/// The next picture of the chat, or the one before.
+fn beside(a: &App, back: bool) -> Option<(Id, usize)> {
+    let Some(Dlg::Image { chat, msg, at }) = &a.dlg else { return None };
+    let all = a.chat(chat)?.msgs.iter().flat_map(|m| m.files.iter().enumerate().map(move |(i, f)| (&m.id, i, f)));
+    let shown = all.filter(|(.., f)| matches!(f, Att::Picture(f) if f.picture.is_some()));
+    let all: Vec<(&Id, usize)> = shown.map(|(m, i, _)| (m, i)).collect();
+    let now = all.iter().position(|(m, i)| *m == msg && i == at)?;
+    let to = if back { now.checked_sub(1)? } else { now + 1 };
+    all.get(to).map(|(m, i)| ((*m).clone(), *i))
+}
+
+fn turn_image(a: &mut App, back: bool) {
+    let Some(to) = beside(a, back) else { return };
+    dlg!(a, Dlg::Image { msg, at, .. } => (*msg, *at) = to);
+}
+
 fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
     let Some(m) = a.chat(chat).and_then(|c| c.msg(msg)) else { return div("") };
     let Some(Att::Picture(f)) = m.files.get(at) else { return div("") };
-    let (c, id) = (chat.clone(), msg.clone());
+    let (c, id, c3, id3) = (chat.clone(), msg.clone(), chat.clone(), msg.clone());
     let (w, h) = f.shape.unwrap_or((1280, 720));
     let ratio = w as f32 / h.max(1) as f32;
     // As large as fits, whichever side is the tight one.
     let width = (a.size.0 * 0.86).min(1080.0).min((a.size.1 - 140.0) * ratio);
+    // The line above it has room for its words, however narrow the picture is.
+    let whole = width.max((a.size.0 * 0.86).min(420.0));
+    // At the edges of the window, where they stay however wide the pictures are.
+    let aside = 14.0 - (a.size.0 - whole) / 2.0;
+    let turn = |back: bool| {
+        let (icon, what) =
+            if back { ("chevron-left", t!("Previous picture")) } else { ("chevron-right", t!("Next picture")) };
+        let none = beside(a, back).is_none();
+        button("vb turn")
+            .css(format!("{}:{aside}px", if back { "left" } else { "right" }))
+            .disabled(none)
+            .label(what.clone())
+            .tip(what)
+            .kid(ic(icon, 22.0))
+            .click(move |a, _| turn_image(a, back))
+    };
+    let more = beside(a, true).is_some() || beside(a, false).is_some();
     div("scrim").css("background:rgba(12,12,11,.88);padding:0").on(On::Down, |a, _| a.shut()).kid(
         div("")
             .role("dialog")
             .label(f.name.clone())
             .attr("id", "dialog")
             .attr("tabindex", "-1")
-            .css(format!("width:{width}px;color:#fff;outline:none"))
+            .css(format!("position:relative;width:{whole}px;color:#fff;outline:none"))
             .on(On::Down, |_, _| {})
+            .on(On::Key, |a, c| {
+                let back = match c.key() {
+                    Some(Key::Left) => true,
+                    Some(Key::Right) => false,
+                    _ => return,
+                };
+                c.take();
+                turn_image(a, back);
+            })
             .kid(
                 div("row")
                     .css("gap:10px;padding-bottom:12px")
@@ -819,9 +972,21 @@ fn image(a: &App, chat: &Id, msg: &Id, at: usize) -> El<App> {
             )
             .kid(
                 div("")
-                    .css(format!("position:relative;aspect-ratio:{ratio};border-radius:var(--r3);overflow:hidden"))
-                    .kid(f.picture.as_ref().map(|p| still(p, "scene"))),
-            ),
+                    .css(format!(
+                        "position:relative;width:{width}px;margin:0 auto;aspect-ratio:{ratio};\
+                         border-radius:var(--r3);overflow:hidden"
+                    ))
+                    .kid(match &f.picture {
+                        Some(p) => still(p, "scene"),
+                        // The arrows lead to pictures that aren't on this PC as well.
+                        None => button("img")
+                            .css("width:100%;height:100%")
+                            .label(t!("Download {name}", name = f.name))
+                            .click(move |a, _| a.get_file(&c3, &id3, at))
+                            .kid(super::chat::missing(a, f)),
+                    }),
+            )
+            .kids(more.then(|| [turn(true), turn(false)]).into_iter().flatten()),
     )
 }
 
@@ -863,11 +1028,32 @@ fn talk_commands() -> El<App> {
 }
 
 /// Windows hides the keyboard from ordinary apps while a game runs as administrator. Warble itself never runs that way.
-fn talk_helper(game: Option<&str>) -> El<App> {
-    let title = match game {
-        Some(g) => t!("{game} hides your talk key", game = g),
+fn talk_helper(a: &App, game: Option<&(Option<String>, String)>) -> El<App> {
+    let title = match game.and_then(|g| g.0.as_deref()) {
+        Some(g) if a.prefs.push => t!("{game} hides your talk key", game = g),
+        Some(g) => t!("{game} hides your shortcuts", game = g),
         None => t!("Set up the talk key helper"),
     };
+    // Whoever has said no for a game isn't asked again whenever it runs.
+    let program = game.map(|g| g.1.clone()).filter(|p| !p.is_empty());
+    let enough = move |a: &mut App, _: &mut Cx| {
+        a.shut();
+        if let Some(p) = program.clone() {
+            a.set(|s| s.no_helper.push(p));
+        }
+    };
+    if !a.admin {
+        let text = if a.prefs.push {
+            t!(
+                "This game runs as administrator, so Windows keeps your keys from Warble. Only an administrator’s account can get around that, and yours isn’t one. In games like this, let Warble listen for your voice instead."
+            )
+        } else {
+            t!(
+                "Windows keeps your keys from Warble there, because this game runs as administrator. Only an administrator’s account can get around that, and yours isn’t one."
+            )
+        };
+        return dialog(title, 440.0).sub(text).foot(btn("p", t!("OK")).attr("id", "ok").click(enough)).show();
+    }
     let text = if game.is_some() {
         t!(
             "It runs as administrator, so Windows keeps your keys from Warble. A small helper can watch for the shortcuts you chose, and nothing else. Windows asks you once."
@@ -878,7 +1064,7 @@ fn talk_helper(game: Option<&str>) -> El<App> {
         )
     };
     let d = dialog(title, 440.0).sub(text);
-    Foot::new().no(t!("Not now")).ok(d, t!("Set up helper"), |a, _| {
+    Foot::new().no(t!("Not now")).skip(enough).ok(d, t!("Set up helper"), |a, _| {
         a.shut();
         a.send(Cmd::InstallTalkHelper);
     })
@@ -886,7 +1072,6 @@ fn talk_helper(game: Option<&str>) -> El<App> {
 
 fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<App> {
     let list: Vec<_> = a.sources.iter().filter(|s| s.kind == kind).collect();
-    let at = at.min(list.len().saturating_sub(1));
     let names = Dlg::qualities();
     let all: Vec<String> =
         names.iter().enumerate().map(|(i, (l, _))| if i == 0 { t!("Auto quality") } else { l.clone() }).collect();
@@ -923,20 +1108,29 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         |a, k| dlg!(a, Dlg::Share { kind, at, .. } => { *kind = k; *at = 0; }),
     );
     let cards = list.iter().enumerate().map(|(i, s)| {
-        let on = i == at;
+        let on = i == at && !s.gone;
         let ring = if on { "inset 0 0 0 2px var(--t1)" } else { "inset 0 0 0 1px transparent" };
         button("")
             .key(s.id.clone())
             .role("radio")
             .attr("aria-checked", on.to_string())
             .css(format!("border-radius:var(--r3);padding:5px;box-shadow:{ring}"))
+            .css_if(s.gone, "opacity:.4")
+            .disabled(s.gone)
             .kid(
                 div("")
                     .css("aspect-ratio:16/9;border-radius:8px;overflow:hidden;position:relative;box-shadow:0 0 0 1px var(--line);background:#0e0e0d")
-                    .kid(s.still.as_ref().map(|p| still(p, "scene"))),
+                    .kid(match &s.still {
+                        Some(p) => still(p, "scene"),
+                        // Some windows give no picture before they are shared.
+                        None => span("scene").css("display:grid;place-items:center;color:#8a8a86").kid(ic(
+                            if kind == Source::Screen { "monitor" } else { "app-window" },
+                            28.0,
+                        )),
+                    }),
             )
             .kid(div("el b5").css("padding:7px 4px 0").kid(s.title.clone()))
-            .kid(div("xs t3").css("padding:0 4px 4px").kid(s.about.clone()))
+            .kid(div("xs t3").css("padding:0 4px 4px").kid(if s.gone { t!("Closed") } else { s.about.clone() }))
             .click(move |a, c| {
                 dlg!(a, Dlg::Share { at, .. } => *at = i);
                 if c.clicks > 1 {
@@ -977,7 +1171,7 @@ fn share(a: &App, kind: Source, at: usize, sound: bool, quality: usize) -> El<Ap
         .foot(span("f1"))
         .foot(how)
         .foot(btn("g", t!("Cancel")).click(|a, _| a.shut()))
-        .foot(btn("p", t!("Share")).disabled(list.is_empty()).click(|a, _| a.start_share()))
+        .foot(btn("p", t!("Share")).disabled(list.get(at).is_none_or(|s| s.gone)).click(|a, _| a.start_share()))
         .show()
 }
 
@@ -1004,10 +1198,20 @@ fn new_dm(a: &App, text: &str) -> El<App> {
         .people
         .iter()
         .filter(|(u, p)| &***u != ME && !p.blocked && p.name.to_lowercase().contains(&want) && a.met(u))
+        // Whoever only asks to write with you isn't someone you know.
+        .filter(|(u, _)| !a.requests.contains(u))
         .map(|(u, _)| u)
         .collect();
-    us.sort_by_key(|u| (a.is_bot(u), a.name(u).to_lowercase()));
-    let none = us.is_empty() && !link;
+    us.sort_by_cached_key(|u| (a.is_bot(u), warble_core::by_name(&a.name(u))));
+    let none = (us.is_empty() && !link).then(|| {
+        if want.is_empty() {
+            t!("People from your rooms show here. To write to someone else, paste their link.")
+        } else {
+            t!("Nobody by that name in your rooms")
+        }
+    });
+    let first = us.first().filter(|_| !want.is_empty()).map(|u| (*u).clone());
+    let typed = link.then(|| text.trim().to_owned());
     let rows = us.into_iter().map(|u| {
         let room = a.rooms.iter().find(|(_, r)| r.role(u).is_some()).map(|(_, r)| r.name.clone());
         let u2 = u.clone();
@@ -1036,14 +1240,22 @@ fn new_dm(a: &App, text: &str) -> El<App> {
         list.kids(rows)
     };
     dialog(t!("New message"), 420.0)
-        .kid(
+        .kid(enter(
             input("in", text, t!("A name, or someone’s link"))
                 .attr("id", "first")
                 .label(t!("Name or link"))
                 .css("margin-top:4px")
                 .on(On::Input, |a, c| dlg!(a, Dlg::NewDm { text } => text.clone_from(&c.text))),
-        )
-        .kid(list.kid(none.then(|| para("t3").css("padding:12px").kid(t!("Nobody by that name in your rooms")))))
+            move |a, c| match (&typed, &first) {
+                (Some(url), _) => a.follow(c, url),
+                (None, Some(u)) => {
+                    a.shut();
+                    a.dm(u);
+                }
+                (None, None) => {}
+            },
+        ))
+        .kid(list.kid(none.map(|l| para("t3").css("padding:12px").kid(l))))
         .foot(btn_i("g", "qr-code", t!("Your link")).click(|a, c| a.ask(c, Dlg::MyLink { ask: false })))
         .foot(btn_i("g", "camera", t!("Scan")).click(|a, c| a.ask(c, Dlg::Scan(Scan::Link))))
         .foot(span("f1"))
@@ -1054,13 +1266,15 @@ fn my_link(a: &App, ask: bool) -> El<App> {
     let url = a.my_link.clone();
     let d = dialog(t!("Your link"), 420.0)
         .sub(t!("Anyone with it can ask to message you. It doesn’t show your IP address."))
-        .kid(
-            div("").css("display:grid;place-items:center;padding:10px 0 4px").kid(
-                div("")
-                    .css("box-shadow:0 0 0 1px var(--line);border-radius:var(--r3);background:#fff;padding:8px")
-                    .kid(qr(a.qr(&url), 172.0)),
+        .kid(div("").css("display:grid;place-items:center;padding:10px 0 4px").kid(
+            div("").css("box-shadow:0 0 0 1px var(--line);border-radius:var(--r3);background:#fff;padding:8px").kid(
+                if url.is_empty() {
+                    div("").css("width:172px;height:172px;display:grid;place-items:center").kid(span("spin"))
+                } else {
+                    qr(a.qr(&url), 172.0)
+                },
             ),
-        )
+        ))
         .kid(link_box(&url, t!("Copy")));
     if ask {
         return d
@@ -1086,7 +1300,11 @@ fn verify(a: &App, u: &Id, show: bool) -> El<App> {
     let inner = if show { qr(a.qr(&code.replace(' ', "")), 168.0) } else { fives(&code).css("font-size:19px") };
     let (u1, u2) = (u.clone(), u.clone());
     dialog(if done { t!("{name} is verified", name = n) } else { t!("Verify {name}", name = n) }, 460.0)
-        .sub(t!("Compare these numbers in person or on a call. If they match, you’re talking to the right person."))
+        .sub(if show {
+            t!("In person, one of you presses Scan and points the camera at the other’s code. If it matches, you’re talking to the right person.")
+        } else {
+            t!("Compare these numbers in person or on a call. If they match, you’re talking to the right person.")
+        })
         .kid(div("box").css("padding:20px 12px;margin-top:6px;height:208px;display:grid;place-items:center").kid(inner))
         .foot(
             btn_i("g", if show { "hash" } else { "qr-code" }, if show { t!("Numbers") } else { t!("QR code") })
@@ -1112,8 +1330,13 @@ fn scan(a: &App) -> El<App> {
     let frame = div("")
         .css("width:176px;height:176px;position:relative;color:#fff")
         .kids([(false, false), (true, false), (false, true), (true, true)].map(|(r, l)| corner(r, l)));
-    let words =
-        if a.camera_blocked { t!("Warble can’t use your camera") } else { t!("Hold the code inside the frame") };
+    let words = a.no_camera.map_or_else(
+        || t!("Hold the code inside the frame"),
+        |why| match why {
+            NoCamera::Missing => t!("No camera found"),
+            NoCamera::Blocked => t!("Warble can’t use your camera"),
+        },
+    );
     let mut view = div("").css(
         "aspect-ratio:4/3;border-radius:var(--r3);background:#1d1d1c;position:relative;overflow:hidden;display:grid;place-items:center;margin-top:6px",
     );
@@ -1128,16 +1351,30 @@ fn scan(a: &App) -> El<App> {
         .show()
 }
 
-/// The same card rings inside the window and, when that is closed or a game is in front, as the system's own notification.
+/// The same card rings inside the window and, when that is closed, as the system's own notification. Over a game it has a
+/// window of its own.
 pub fn ring(a: &App) -> Option<El<App>> {
+    ring_at(a, "left:calc(50% + var(--sbw) / 2 - 192px);top:60px")
+}
+
+/// How large the window is that has only this card in it, with room for its shadow.
+pub const RING: (f32, f32) = (416.0, 104.0);
+
+/// The same card in a window of its own, over a game.
+pub fn ring_alone(a: &App) -> Option<El<App>> {
+    ring_at(a, "right:16px;bottom:16px")
+}
+
+/// Where someone who is in voice goes away from when they answer.
+pub fn leaves(a: &App) -> Option<String> {
+    let v = a.voice.as_ref()?;
+    let room = || a.room(&v.room).map(|r| r.name.clone()).unwrap_or_default();
+    Some(t!("Answering leaves {name}", name = if v.side.is_empty() { room() } else { v.side.to_string() }))
+}
+
+fn ring_at(a: &App, place: &str) -> Option<El<App>> {
     let u = a.ringing.clone()?;
-    let text = match &a.voice {
-        Some(v) if v.side.is_empty() => {
-            t!("Answering leaves {name}", name = a.room(&v.room).map(|r| r.name.clone()).unwrap_or_default())
-        }
-        Some(v) => t!("Answering leaves {name}", name = v.side),
-        None => t!("Calling you"),
-    };
+    let text = leaves(a).unwrap_or_else(|| t!("Calling you"));
     let small = "width:36px;height:36px;border-radius:var(--r2)";
     let (u1, u2) = (u.clone(), u.clone());
     let look = Look { size: 44.0, rings: true, ..Look::default() };
@@ -1146,13 +1383,9 @@ pub fn ring(a: &App) -> Option<El<App>> {
             .key("ring")
             .role("alertdialog")
             .label(t!("{name} is calling", name = a.name(&u)))
-            .css("position:absolute;left:calc(50% + var(--sbw) / 2 - 192px);top:60px;z-index:61;width:384px;padding:14px;max-width:none")
+            .css(format!("position:absolute;{place};z-index:61;width:384px;padding:14px;max-width:none"))
             .kid(face_with(a, &u, look))
-            .kid(
-                div("f1")
-                    .kid(div("b6").css("font-size:15px").kid(a.name(&u)))
-                    .kid(div("t2 sm").kid(text)),
-            )
+            .kid(div("f1").kid(div("b6").css("font-size:15px").kid(a.name(&u))).kid(div("t2 sm").kid(text)))
             .kid(
                 button("leave no")
                     .css(small)
@@ -1187,16 +1420,24 @@ pub fn word_entry(
     edit: impl Fn(&mut App, &dyn Fn(&mut Vec<String>)) + 'static,
 ) -> El<App> {
     let edit: Words = Rc::new(edit);
+    let list = bip39::Language::English.word_list();
     let boxes = words.iter().enumerate().map(|(i, w)| {
+        // While someone is still at a word, only its start has to be right.
+        let over = words[i + 1..].iter().any(|w| !w.is_empty());
+        let fits = |x: &&str| if over { *x == w } else { x.starts_with(w.as_str()) };
+        let bad = !w.is_empty() && !list.iter().any(fits);
         let edit = edit.clone();
         let next = i + 1 < words.len();
         div("row in")
+            .cls_if(bad, "bad")
             .css("height:32px;padding:0 4px 0 8px;gap:6px")
             .kid(span("xs t3 num").css("width:16px").kid((i + 1).to_string()))
             .kid(
                 input("", w.clone(), "")
                     .attr("id", if i == 0 { "first".to_owned() } else { format!("word{i}") })
                     .label(t!("Word {n}", n = i + 1))
+                    .attr_if(bad, "aria-invalid", "true")
+                    .attr_if(bad, "aria-description", t!("This isn’t one of the words"))
                     .css("border:0;background:none;width:100%;min-width:0;font:500 13px/18px var(--mono)")
                     .on(On::Input, move |a, c| {
                         let typed: Vec<String> = c.text.split_whitespace().map(str::to_lowercase).collect();
@@ -1213,7 +1454,7 @@ pub fn word_entry(
                         });
                         // A space goes on to the next word, the way one would write them down.
                         if ends && next {
-                            c.focus(format!("word{}", i + 1));
+                            c.ask(warble_ui::Ask::Focus(format!("word{}", i + 1), true));
                         }
                     }),
             )
@@ -1246,9 +1487,9 @@ pub const CHECK: [usize; 3] = [3, 11, 19];
 /// What the system calls its own lock, where it has one.
 pub fn lock_name(a: &App) -> String {
     match a.os {
-        Os::Windows => "Windows Hello".into(),
-        Os::Mac => "Touch ID".into(),
-        Os::Linux => t!("a passphrase"),
+        Os::Windows if a.has_lock() => "Windows Hello".into(),
+        Os::Mac if a.has_lock() => "Touch ID".into(),
+        _ => t!("a passphrase"),
     }
 }
 
@@ -1258,16 +1499,33 @@ pub const LONG: usize = 12;
 fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
     let pc = a.os.pc();
     if step == 2 {
-        let linux = a.os == Os::Linux;
+        let own = !a.has_lock();
         let lock = lock_name(a);
-        let title = if linux { t!("Choose a passphrase") } else { t!("Lock it with {lock}", lock = lock) };
-        let d = dialog(title, 440.0).sub(if linux {
+        let title = if own { t!("Choose a passphrase") } else { t!("Lock it with {lock}", lock = lock) };
+        let d = dialog(title, 440.0).sub(if own {
             t!("Warble asks for it before anything that could let someone else be you, like adding a device or exporting a backup. Chat and calls never ask.")
         } else {
             t!("Warble asks for {lock} before anything that could let someone else be you, like adding a device or exporting a backup. Chat and calls never ask.", lock = lock)
         });
-        if !linux {
-            return d.foot(span("f1")).foot(btn("p", t!("Turn on")).click(|a, _| a.lock_identity(None))).show();
+        if !own {
+            let failed = a.lock_failed;
+            return d
+                .kid(failed.then(|| {
+                    div("hint badt")
+                        .css("margin-top:6px")
+                        .kid(t!("{lock} didn’t lock it. Try again, or use a passphrase.", lock = lock))
+                }))
+                .foot(failed.then(|| {
+                    btn("g", t!("Use a passphrase")).click(|a, c| {
+                        a.no_lock = true;
+                        c.focus("first");
+                    })
+                }))
+                .foot(span("f1"))
+                .foot(
+                    btn("p", if failed { t!("Try again") } else { t!("Turn on") }).click(|a, _| a.lock_identity(None)),
+                )
+                .show();
         }
         let d = d.kid(
             div("")
@@ -1318,7 +1576,7 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
                     .kid(ic("eye-off", 14.0))
                     .kid(t!("Hidden while you share your screen")),
             );
-        return Foot::new().no(t!("Later")).left(Some(copy(a.seed.join(" "), t!("Copy"), "g"))).ok(
+        return Foot::new().no(t!("Later")).left(Some(copy_secret(a.seed.join(" "), t!("Copy"), "g"))).ok(
             d,
             t!("I wrote them down"),
             |a, c| {
@@ -1339,8 +1597,10 @@ fn recovery(a: &App, step: u8, words: &[String; 3], pass: &str) -> El<App> {
             .kid(
                 input("in", words[j].clone(), "")
                     .cls_if(bad, "bad")
+                    .attr_if(bad, "aria-invalid", "true")
                     .attr("id", if j == 0 { "first".to_owned() } else { format!("check{j}") })
                     .label(t!("Word {n}", n = i + 1))
+                    .attr_if(bad, "aria-description", t!("This isn’t the right word"))
                     .css("font-family:var(--mono);font-size:13.5px")
                     .on(On::Input, move |a, c| {
                         dlg!(a, Dlg::Recovery { words, .. } => words[j].clone_from(&c.text));
@@ -1370,6 +1630,7 @@ fn lock(why: &str, pass: &str, bad: bool) -> El<App> {
             .kid(enter(
                 input("in", pass, "")
                     .cls_if(bad, "bad")
+                    .attr_if(bad, "aria-invalid", "true")
                     .attr("id", "first")
                     .label(t!("Passphrase"))
                     .field(|f| f.secret = true)
@@ -1458,9 +1719,13 @@ fn remove_device(a: &App, id: &Id) -> El<App> {
         .show()
 }
 
-fn reset(words: &[String]) -> El<App> {
+fn reset(a: &App, words: &[String]) -> El<App> {
+    let talks = a.voice.is_some() || a.call.is_some();
+    let bots = a.bots.iter().any(|b| !b.fresh);
     let d = dialog(t!("Reset your identity"), 560.0)
-        .sub(t!("Use this if a device was stolen. Your other devices are signed out, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
+        .sub(t!("Use this if a device was stolen. Your other devices are signed out once they reach someone you share a room with, and you get a new recovery code. You keep your rooms, but your message link changes, so replace it wherever you’ve posted it."))
+        .kid(talks.then(|| para("t2").kid(t!("You also leave voice, and can join again right after."))))
+        .kid(bots.then(|| para("t2").kid(t!("Your bots leave their rooms. You can turn them on again in Settings."))))
         .kid(span("lab").css("margin:6px 0 -8px").kid(t!("Enter your recovery code")))
         .kid(word_entry(words, 3, |a, f| dlg!(a, Dlg::Reset { words } => f(words))));
     Foot::new().danger().off(!full(words)).ok(d, t!("Reset identity"), |a, c| a.reset_identity(c))
@@ -1473,13 +1738,15 @@ fn address() -> El<App> {
     Foot::new().ok(d, t!("Change address"), |a, c| {
         a.lock(c, t!("Warble wants to change this device’s address."), |a, _| {
             a.send(Cmd::NewAddress);
+            a.shut();
             a.toast(t!("This device has a new address")).icon = Some("check");
         });
     })
 }
 
 fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
-    let first = pass.is_none() && !a.code_saved;
+    let first = a.code_here && !a.code_saved;
+    let lost = !a.code_here && !a.code_saved;
     let weak = pass.is_some_and(|p| p.chars().count() < LONG);
     let opts = div("opts")
         .kid(
@@ -1493,16 +1760,19 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
                     dlg!(a, Dlg::Export { history, .. } => *history = on);
                 })),
         )
-        .kid(div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
-            &pass.is_some(),
-            vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
-            t!("Unlock it with"),
-            |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
-        )));
+        .kid((!lost).then(|| {
+            div("li").kid(div("lt").kid(div("").kid(t!("Unlock it with")))).kid(seg(
+                &pass.is_some(),
+                vec![(false, t!("Recovery code"), None), (true, t!("Passphrase"), None)],
+                t!("Unlock it with"),
+                |a, p| dlg!(a, Dlg::Export { pass, .. } => *pass = p.then(String::new)),
+            ))
+        }));
     let d =
         dialog(t!("Export a backup"), 460.0).sub(t!("An encrypted file of your identity, rooms and people.")).kid(opts);
-    // A code nobody has written down can't open anything, so saving it comes first. Afterwards this comes back.
-    let d = if let Some(p) = pass {
+    // The backup doesn't hold the code, and one that nobody has written down can't open anything. So saving it comes first,
+    // and afterwards this comes back.
+    let d = if let Some(p) = pass.filter(|_| !first) {
         let hint = if p.is_empty() {
             t!("Four or more random words work well.")
         } else if weak {
@@ -1539,13 +1809,13 @@ fn export(a: &App, history: bool, pass: Option<&str>, see: bool) -> El<App> {
         )
     } else {
         d.kid(para("hint").key("code").kid(if first {
-            t!("You haven’t saved your recovery code yet. Save it first, or you won’t be able to open this file.")
+            t!("You haven’t saved your recovery code yet. Save it first, because the backup doesn’t contain it.")
         } else {
             t!("You’ll need your 24 words to open this file.")
         }))
     };
     let label = if first { t!("Save recovery code") } else { t!("Save file") };
-    Foot::new().off(weak).ok(d, label, move |a, c| {
+    Foot::new().off(weak && !first).ok(d, label, move |a, c| {
         if first {
             let back = a.dlg.clone();
             return a.ask(c, Dlg::recovery(back));
@@ -1581,6 +1851,7 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
             .kid(enter(
                 input("in", pass, "")
                     .cls_if(bad, "bad")
+                    .attr_if(bad, "aria-invalid", "true")
                     .attr("id", "first")
                     .label(name)
                     .field(|f| f.secret = secret)
@@ -1591,7 +1862,8 @@ fn import(a: &App, pass: &str, bad: bool) -> El<App> {
             ))
             .kid(bad.then(|| div("hint badt").css("margin-top:6px").kid(t!("That doesn’t open this file.")))),
     );
-    Foot::new().off(pass.trim().is_empty()).ok(d, t!("Open backup"), |a, _| a.import())
+    let d = if a.opening { d.foot(span("spin")) } else { d };
+    Foot::new().off(pass.trim().is_empty() || a.opening).ok(d, t!("Open backup"), |a, _| a.import())
 }
 
 fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
@@ -1600,7 +1872,7 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
         Portrait::Own(p, _) => own_emoji(name, p).css("width:48px;height:48px"),
         _ => ic_w("image-plus", 24.0, 1.55),
     };
-    let r = room.clone();
+    let (r, r2) = (room.clone(), room.clone());
     let d = dialog(t!("Add an emoji"), 400.0).kid(
         div("row")
             .css("gap:16px;margin-top:6px")
@@ -1611,7 +1883,7 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                     .kid(show)
                     .click(|a, _| a.pick_picture(|a, p| dlg!(a, Dlg::NewEmoji { face, .. } => *face = p))),
             )
-            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(
+            .kid(div("f1").kid(label("lab").kid(t!("Name"))).kid(enter(
                 input("in", name, "").attr("id", "first").label(t!("Name")).field(|f| f.max = Some(24)).on(
                     On::Input,
                     |a, c| {
@@ -1619,7 +1891,12 @@ fn new_emoji(room: &Id, name: &str, of: &Portrait) -> El<App> {
                         dlg!(a, Dlg::NewEmoji { name, .. } => *name = n);
                     },
                 ),
-            )),
+                move |a, _| {
+                    if fits {
+                        a.add_emoji(&r2);
+                    }
+                },
+            ))),
     );
     Foot::new().off(!fits).ok(d, t!("Add"), move |a, _| a.add_emoji(&r))
 }
@@ -1641,17 +1918,20 @@ fn old(a: &App, room: &Id) -> El<App> {
 }
 
 fn quit(a: &App) -> El<App> {
-    let text = if a.voice.is_some() || a.call.is_some() {
+    let text = if let (crate::app::View::Setup, Some((bot, _))) = (a.view, &a.filled.running) {
+        t!("{name} is offline until you open it again.", name = a.name(bot))
+    } else if a.voice.is_some() || a.call.is_some() {
         t!("You’ll leave voice, and friends can’t reach you until you open it again.")
     } else {
         t!("Friends can’t reach you until you open it again.")
     };
+    let file = a.giving.then(|| t!("You’re still sending a file. It goes on once you open Warble again."));
     let keep = match a.os {
         Os::Windows => t!("Keep it in the tray"),
         Os::Mac => t!("Keep it in the menu bar"),
         Os::Linux => t!("Keep it running"),
     };
-    let d = dialog(t!("Quit Warble?"), 400.0).sub(text);
+    let d = dialog(t!("Quit Warble?"), 400.0).sub(text).kid(file.map(|f| div("t2").css("margin-top:8px").kid(f)));
     Foot::new().left(Some(btn("g", keep).click(|a, _| a.hide()))).ok(d, t!("Quit"), |a, _| {
         a.shut();
         a.leave();

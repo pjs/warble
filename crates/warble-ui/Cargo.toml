@@ -17,7 +17,7 @@ bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
-pollster = "0.4"
+pollster = "1"
 resvg = { version = "0.51", default-features = false }
 taffy = "0.17"
 unicode-script = "0.5"
@@ -27,7 +27,37 @@ winit = "0.30"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAppearance",
+    "NSButton",
+    "NSControl",
+    "NSGraphics",
+    "NSTextInputContext",
+    "NSResponder",
+    "NSToolbar",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+    "objc2-quartz-core",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer"] }
+
+# The same ones that winit uses, for bringing a window to the front.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints]
 workspace = true

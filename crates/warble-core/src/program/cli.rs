@@ -13,16 +13,18 @@ use super::run::{self, FILE};
 use super::{make, pretend, read_toml};
 use crate::bots::slug;
 
+/// `BOT` stands for how it was called.
 const HELP: &str = "\
 Makes and tries bots. A bot is turned on in Warble, under Settings, Bots.
 
-  warble bot new <name>        Makes a small bot that works. It is in Python, or in another language with
+  BOT new <name>        Makes a small bot that works. It is in Python, or in another language with
                                --javascript or --rust.
-  warble bot check             Looks for mistakes in bot.toml and starts the program once.
-  warble bot test [step]...    Runs the bot in a pretend room. Each step is something someone does there, such as
-                               \"/roll 2d6\" or \"hello\". Without steps, it reads them line by line.
-  warble bot logs              Shows the end of the bot's log.
-  warble bot restart           Starts the bot again if it is on.
+  BOT check             Looks for mistakes in bot.toml and starts the program once.
+  BOT test [step]...    Runs the bot in a pretend room. Each step is something someone does there, such as
+                               \"/roll 2d6\" or \"hello\". Without steps, it reads them line by line. It ends with
+                               exit code 1 if something went wrong.
+  BOT logs              Shows the end of the bot's log.
+  BOT restart           Starts the bot again if it is on.
 
 They work on the bot in this folder, or on another one with --in <folder>. AGENTS.md in the folder of a new bot explains
 the rest.";
@@ -33,6 +35,8 @@ pub struct Places {
     pub bots: PathBuf,
     /// The folders with Warble's own data.
     pub data: Vec<PathBuf>,
+    /// How these commands are called, which depends on the program.
+    pub called: &'static str,
 }
 
 /// Runs a command. Gives the exit code.
@@ -41,7 +45,7 @@ pub fn run(mut args: Vec<String>, places: &Places) -> i32 {
     let dir = at.map(|i| PathBuf::from(args.drain(i..i + 2).nth(1).unwrap_or_default()));
     let what = if args.is_empty() { String::new() } else { args.remove(0) };
     let done = match &*what {
-        "new" => new(args, &dir.unwrap_or_else(|| places.bots.clone())),
+        "new" => new(args, &dir.unwrap_or_else(|| places.bots.clone()), places.called),
         "check" | "test" | "logs" | "restart" => find(dir, places).and_then(|dir| match &*what {
             "check" => check(&dir),
             "test" => test(&dir, args),
@@ -49,10 +53,10 @@ pub fn run(mut args: Vec<String>, places: &Places) -> i32 {
             _ => restart(&dir),
         }),
         "" | "help" | "--help" | "-h" => {
-            println!("{HELP}");
+            println!("{}", HELP.replace("BOT", places.called));
             Ok(())
         }
-        _ => Err(format!("warble bot doesn't know {what}.\n\n{HELP}")),
+        _ => Err(format!("BOT doesn't know {what}.\n\n{HELP}").replace("BOT", places.called)),
     };
     match done {
         Ok(()) => 0,
@@ -77,7 +81,7 @@ fn find(dir: Option<PathBuf>, places: &Places) -> Result<PathBuf, String> {
     Err(format!("There is no bot.toml in {}. Go to the folder of the bot, or name it with --in.", dir.display()))
 }
 
-fn new(args: Vec<String>, dir: &Path) -> Result<(), String> {
+fn new(args: Vec<String>, dir: &Path, called: &str) -> Result<(), String> {
     let (options, words): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| a.starts_with("--"));
     let language = match options.iter().map(|s| &**s).collect::<Vec<_>>()[..] {
         [] | ["--python"] => "python",
@@ -87,7 +91,7 @@ fn new(args: Vec<String>, dir: &Path) -> Result<(), String> {
     };
     let to = make::new_bot(dir, &words.join(" "), language).map_err(super::text)?;
     println!("The bot is in {}", to.display());
-    println!("Try it with: warble bot test --in \"{}\" \"/pick pizza, soup\"", to.display());
+    println!("Try it with: {called} test --in \"{}\" \"/pick pizza, soup\"", to.display());
     println!("To use it in a room, turn it on in Warble, under Settings, Bots.");
     Ok(())
 }

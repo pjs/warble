@@ -8,7 +8,7 @@
 //! whoever passes it on, a member or a relay, can't open it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,12 @@ use bytes::Bytes;
 use iroh::endpoint::RecvStream;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::runtime::Handle;
 use warble_crypto::media::{Base, Receiver, Sender};
-use warble_crypto::{Hash, pack, unpack};
-use warble_net::Net;
+use warble_crypto::{Hash, pack, unpack_open};
+use warble_net::{Link, Net};
+
+use crate::spread::{Copy, Own, Passing, Seat, Spread, Voices, left, next_hands};
 
 /// What a sound is.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -63,6 +65,21 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// The format that everyone plays. Others have numbers of their own, which only `warble-screen` knows.
+pub const H264: u8 = 1;
+
+/// What the people who watch one size of a stream need.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Watched {
+    pub on: bool,
+    /// Someone needs a picture that stands by itself.
+    pub key: bool,
+    /// The formats that all of them can play apart from H.264.
+    pub plays: u8,
+    /// By how much it has to stay below its usual rate, in percent, because the lines can't take more.
+    pub less: u8,
+}
+
 /// Takes what the others in the call send. It is called from the network's threads, so it must not wait.
 pub trait Sink: Send + Sync {
     fn sound(&self, from: &Hash, kind: Kind, level: u8, seq: u32, data: &[u8]);
@@ -86,21 +103,25 @@ pub enum Path {
 pub struct Route {
     pub to: Hash,
     pub path: Path,
+    /// Those who can pass things on between the two, if there is no straight link. The other one may go through another
+    /// one of them.
+    pub between: Vec<Hash>,
     /// They are in the same voice or side room and listen.
     pub voice: bool,
     /// They listen to the room itself.
     pub room: bool,
-    /// They watch this device's stream, at this level at best.
-    pub watches: Option<u8>,
+    /// Which kinds of sound from them are meant for this device: voice, the room, and a stream's.
+    pub hears: [bool; 3],
+    /// This device watches them.
+    pub shown: bool,
 }
 
 /// A call that this device passes on for others.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fan {
     pub call: Tag,
-    /// The devices that hear, each with where they are: the voice they hear and whose streams they watch.
-    pub to: Vec<Hash>,
-    pub watchers: HashMap<Tag, Vec<(Hash, u8)>>,
+    /// Who is to hear each device: its voice, and what it says to the room.
+    pub hears: HashMap<Tag, [Vec<Hash>; 2]>,
 }
 
 /// The first bytes of a hash, which are enough to tell the devices of a call apart.
@@ -113,11 +134,22 @@ pub fn tag(h: &Hash) -> Tag {
 /// What the first byte of a packet says.
 const FOR_YOU: u8 = 1;
 const PASS_ON: u8 = 2;
+/// One for everyone who is to hear it: the call, the level, the kind, and whether the host itself is among them.
 const FAN_OUT: u8 = 3;
 /// How well things arrive: from whom, for whom, and the best level the way can carry.
 const WISH: u8 = 4;
 /// A stream needs a picture that stands by itself.
 const KEY: u8 = 5;
+/// Like `PASS_ON`, for the sound of a stream. It doesn't go over a public relay, and only this tells that it is one.
+const PASS_STREAM: u8 = 6;
+/// The sound of a stream for whoever gets it, and for those they pass it on to: whose stream it is, how many are in the
+/// list, and the list.
+const SPREAD: u8 = 8;
+/// Someone who passes a stream on doesn't get it through to someone else in time: who says so, about whom, and how bad it
+/// is.
+const LATE: u8 = 9;
+/// No picture has come for a while: who says so, and when the last one they have was captured, if there was one.
+const NOTHING: u8 = 10;
 
 /// What is in front of the pictures of a stream, which each have a QUIC stream of their own.
 #[derive(Serialize, Deserialize)]
@@ -127,14 +159,17 @@ struct About {
     by: Tag,
     level: u8,
     key: bool,
+    /// How much this size takes, in kbps.
+    rate: u32,
     to: To,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 enum To {
-    You,
+    /// Whoever gets it, and those they pass it on to. After each of them stands how many of the next ones get it from that
+    /// one.
+    You(Vec<(Tag, u8)>),
     Device(Tag),
-    Everyone,
 }
 
 /// What stands in front of a sound once it is open.
@@ -187,9 +222,11 @@ impl Frame {
 
 /// How well sounds arrive from one other device.
 struct Ear {
-    first: u32,
-    top: u32,
+    /// The unit that comes after the newest packet, and whether silence follows it.
+    next: u32,
+    quiet: bool,
     got: u32,
+    lost: u32,
     since: Instant,
     /// The best level the way carries, and how long things have been good.
     level: u8,
@@ -198,16 +235,205 @@ struct Ear {
     by: Hash,
 }
 
-/// One device that watches this one.
-struct Watcher {
-    path: Path,
-    level: u8,
-    /// The best size they asked for.
-    most: u8,
-    queue: mpsc::Sender<(u8, bool, Bytes)>,
-    /// Something got lost, so it waits for a picture that stands by itself.
+impl Ear {
+    fn new(by: Hash) -> Self {
+        Self { next: 0, quiet: true, got: 0, lost: 0, since: Instant::now(), level: 0, good: 0, by }
+    }
+
+    /// Counts a packet that holds this many units, and those that are missing before it. The numbers run on while
+    /// someone is silent, so not every gap is a loss.
+    fn take(&mut self, seq: u32, long: u32, last: bool) {
+        self.got += 1;
+        if seq < self.next && self.next - seq < 100 {
+            // It was taken for lost.
+            self.lost = self.lost.saturating_sub(1);
+            return;
+        }
+        let gap = seq.saturating_sub(self.next) / long;
+        if !self.quiet && gap <= 30 {
+            self.lost += gap;
+        }
+        (self.next, self.quiet) = (seq.saturating_add(long), last);
+    }
+
+    /// Which level the way can carry, once there is enough to tell.
+    fn judge(&mut self, slow: bool, now: Instant) -> Option<u8> {
+        let all = self.got + self.lost;
+        if now - self.since < Duration::from_secs(2) || all < 50 {
+            return None;
+        }
+        let lost = self.lost as f32 / all as f32;
+        let want = if lost > 0.12 || slow {
+            2
+        } else if lost > 0.015 {
+            1
+        } else {
+            0
+        };
+        // It gets worse at once and better only after a while.
+        if want >= self.level {
+            (self.level, self.good) = (want, 0);
+        } else {
+            self.good += 1;
+            if self.good >= 5 {
+                (self.level, self.good) = (self.level - 1, 0);
+            }
+        }
+        (self.got, self.lost, self.since) = (0, 0, now);
+        Some(self.level)
+    }
+}
+
+/// The pictures of one stream on their way to one device.
+#[derive(Default)]
+struct Lane(Mutex<Going>);
+
+#[derive(Default)]
+struct Going {
+    began: BTreeMap<u64, Instant>,
+    count: u64,
+    last: Option<Instant>,
+    /// The shortest time that one took, in this stretch of time and in the one before.
+    best: [Option<Duration>; 2],
+    turn: Option<Instant>,
+    /// Since when all of them have been late, and since when none has got there at all.
+    late: Option<Instant>,
+    gone: Option<Instant>,
+    /// Something is missing there, so only a picture that stands by itself is of any use.
     lost: bool,
-    trouble: Instant,
+    news: Option<How>,
+    /// When it was last said that a picture that stands by itself has yet to come.
+    told: Option<Instant>,
+}
+
+/// How bad it is.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+enum How {
+    Late = 0,
+    /// They have to go on without some of them.
+    Missed = 1,
+    /// Nothing gets there any more.
+    Silent = 2,
+    NoWay = 3,
+    /// There is no room for it on the line of whoever is to pass it on.
+    Full = 4,
+}
+
+impl Lane {
+    fn going(&self) -> MutexGuard<'_, Going> {
+        self.0.lock().expect("nobody panics here")
+    }
+
+    /// Whether something is on its way there now, or was a moment ago.
+    fn is_used(&self, now: Instant) -> bool {
+        let g = self.going();
+        !g.began.is_empty() || g.last.is_some_and(|t| now - t < Duration::from_secs(1))
+    }
+
+    /// What there is to tell since the last time.
+    fn news(&self) -> Option<How> {
+        self.going().news.take()
+    }
+
+    /// Sends a picture, unless the ones before it are still on their way after far too long.
+    fn send(self: &Arc<Self>, rt: &Handle, l: Link, about: Vec<u8>, data: Bytes, key: bool) {
+        let (n, patient) = {
+            let mut g = self.going();
+            let Some(n) = g.begin(key, Instant::now()) else { return };
+            (n, patience(key) + g.usual())
+        };
+        let lane = self.clone();
+        rt.spawn(async move {
+            let there = l.fleeting(&about, &data, VIDEO, patient).await;
+            lane.going().done(n, there, key, Instant::now());
+        });
+    }
+}
+
+impl Going {
+    /// Whether the next one goes out, as which number.
+    fn begin(&mut self, key: bool, now: Instant) -> Option<u64> {
+        let usual = self.usual();
+        if self.began.values().next().is_some_and(|t| now - *t > usual + BEHIND) {
+            (self.lost, self.news) = (true, self.news.max(Some(How::Missed)));
+            return None;
+        }
+        self.lost &= !key;
+        if self.lost {
+            // Whoever shares may not know that yet.
+            if self.told.is_none_or(|t| now - t > Duration::from_millis(300)) {
+                (self.told, self.news) = (Some(now), self.news.max(Some(How::Missed)));
+            }
+            return None;
+        }
+        self.count += 1;
+        self.began.insert(self.count, now);
+        self.last = Some(now);
+        Some(self.count)
+    }
+
+    fn usual(&self) -> Duration {
+        self.best.iter().flatten().min().copied().unwrap_or(BEHIND)
+    }
+
+    /// Takes in that one is there, or that it has been given up.
+    fn done(&mut self, n: u64, there: bool, key: bool, now: Instant) {
+        let Some(took) = self.began.remove(&n).map(|t| now - t) else { return };
+        if !there {
+            let silent = now - *self.gone.get_or_insert(now) > Duration::from_millis(700);
+            self.lost = true;
+            self.news = self.news.max(Some(if silent { How::Silent } else { How::Missed }));
+            return;
+        }
+        self.gone = None;
+        if self.turn.is_none_or(|t| now - t > Duration::from_secs(15)) {
+            (self.best, self.turn) = ([None, self.best[0]], Some(now));
+        }
+        self.best[0] = Some(self.best[0].map_or(took, |b| b.min(took)));
+        // One that stands by itself is large, and those behind it have to wait for it.
+        let slow = took > self.usual() + SLOW * if key { 3 } else { 1 };
+        self.late = self.late.or(Some(now)).filter(|_| slow);
+        // Those right behind a large one come late, too, and that passes.
+        if self.late.is_some_and(|t| now - t > LONG) {
+            self.news = self.news.max(Some(How::Late));
+        }
+    }
+}
+
+fn log_lane(net: &Net, to: &Hash, lane: &Lane, how: How, full: Option<bool>) {
+    let (delay, rtt) = net.link(to).map_or_else(Default::default, |l| (l.delay(), l.rtt()));
+    let usual = lane.going().usual();
+    tracing::debug!(
+        "pictures to {}: {how:?}, usually {usual:?}, delay {delay:?} of {rtt:?}, line full {full:?}",
+        to.short()
+    );
+}
+
+/// Whether everything on this device's line takes longer, and not only what goes to a single one of these. With only one
+/// of them there is no telling.
+fn is_full<'a>(net: &Net, to: impl Iterator<Item = &'a Hash>) -> Option<bool> {
+    let all: Vec<bool> = to.filter_map(|d| net.link(d)).map(|l| l.delay() > Duration::from_millis(40)).collect();
+    (all.len() > 1).then(|| mostly(all.len(), all.iter().filter(|b| **b).count()))
+}
+
+/// How much longer than ever packets take to most of these.
+fn usual_delay(net: &Net, to: &HashSet<Hash>) -> Option<Duration> {
+    let mut all: Vec<Duration> = to.iter().filter_map(|d| net.link(d)).map(|l| l.delay()).collect();
+    all.sort_unstable();
+    // Only one of three or more may have a slow line of their own.
+    all.get(all.len() / 3).copied().filter(|_| all.len() > 1)
+}
+
+/// The stream of this device, and the pictures of it that are on their way.
+struct Show {
+    spread: Spread,
+    lanes: HashMap<Hash, Arc<Lane>>,
+}
+
+/// Whether it takes most of the ways, and not only one, that have trouble.
+pub fn mostly(all: usize, bad: usize) -> bool {
+    all > 1 && bad * 3 >= all * 2
 }
 
 struct InCall {
@@ -217,15 +443,15 @@ struct InCall {
     routes: Vec<Route>,
     /// The level each listener gets of this device's voice.
     levels: HashMap<Hash, u8>,
+    /// When this device last saw that only little fits through to someone.
+    narrow: HashMap<Hash, Instant>,
     sounds: HashMap<Kind, Sender>,
     video: Option<Sender>,
     base: Base,
     place: u32,
+    /// The keys that this device speaks with once everyone has them.
+    next: Option<Base>,
     ears: HashMap<Hash, Ear>,
-    watchers: HashMap<Hash, Watcher>,
-    /// How many sizes the stream has.
-    sizes: u8,
-    keys_wanted: [bool; LEVELS],
     /// How long the sounds are that go through a relay. It only ever grows, so their size says nothing.
     pads: [usize; LEVELS],
     orders: HashMap<Hash, Order>,
@@ -239,6 +465,10 @@ struct Order {
     early: BTreeMap<u32, Frame>,
     since: Option<Instant>,
     asked: Option<Instant>,
+    /// When the last one of this size came, and when that was captured.
+    last: Option<(Instant, u32)>,
+    /// When this device last said that nothing comes, or when it began to wait.
+    quiet: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -247,11 +477,55 @@ struct State {
     net: Option<Net>,
     call: Option<InCall>,
     fans: Vec<Fan>,
-    /// When each size of a stream last came by, for passing on the one that fits.
-    sizes: HashMap<(Tag, Tag), [Option<Instant>; LEVELS]>,
+    rt: Option<Handle>,
+    show: Option<Show>,
+    /// The streams that this device passes on when their pictures say so, and who watches each of them.
+    passes: HashMap<Tag, HashSet<Hash>>,
+    lanes: HashMap<(Tag, Hash), Arc<Lane>>,
+    /// The most that may go to everything this device passes on for others, in kbps.
+    most: Option<u32>,
+    /// What the voices among that take, and what goes over the relay that this device runs.
+    voices: Option<Voices>,
+    relayed: u32,
+    passing: Option<Passing>,
+    /// When each level of a sound or stream last came by, for passing on the one that fits.
+    came: HashMap<(Tag, Tag, u8), [Option<Instant>; LEVELS]>,
+    /// The level of a voice that someone else's line can carry, for passing on the right one.
+    wishes: HashMap<(Hash, Tag), u8>,
     volumes: HashMap<Hash, u32>,
     hushed: HashSet<Hash>,
     people: HashMap<Hash, Hash>,
+    /// The way to most others is a bad one.
+    poor: bool,
+}
+
+impl State {
+    /// How much of the limit is left for the streams of others.
+    fn left(&mut self, now: Instant) -> Option<u32> {
+        let voices = self.voices.as_mut().map_or(0, |v| v.kbps(now));
+        self.most.map(|m| left(m, voices, self.relayed))
+    }
+
+    /// Whether something that is said to come from this device in the call can do so when `from` hands it over: that is the
+    /// device itself, or whoever passes things on between the two.
+    fn is_from(&self, from: &Hash, by: &Tag) -> bool {
+        tag(from) == *by
+            || self.call.as_ref().is_some_and(|c| {
+                let next = |r: &Route| r.path != Path::Direct && r.next() == from || r.between.contains(from);
+                c.routes.iter().any(|r| tag(&r.to) == *by && next(r))
+            })
+    }
+
+    /// Who gets this piece of a sound from the host. Everyone is to have it once, at the level that suits their line.
+    fn listeners(&mut self, call: Tag, from: &Hash, kind: u8, level: u8) -> Vec<Hash> {
+        let by = tag(from);
+        let fan = self.fans.iter().find(|f| f.call == call).and_then(|f| f.hears.get(&by));
+        let Some(to) = fan.and_then(|h| h.get(usize::from(kind))) else { return vec![] };
+        let came = self.came.entry((call, by, kind)).or_default();
+        came[usize::from(level)] = Some(Instant::now());
+        let want = |d: &Hash| self.wishes.get(&(*d, by)).copied().unwrap_or(0);
+        to.iter().filter(|d| *d != from && fits(came, want(d)) == level).copied().collect()
+    }
 }
 
 /// Everything about voice and streams that the network, the core and the sound card share.
@@ -261,6 +535,8 @@ pub struct Hub {
     keys: Mutex<Receiver>,
     sink: RwLock<Option<Arc<dyn Sink>>>,
     busy: AtomicBool,
+    /// How many files are on their way to someone else right now.
+    pub(crate) gives: AtomicUsize,
 }
 
 impl Hub {
@@ -276,7 +552,7 @@ impl Hub {
 
     pub fn start(&self, me: Hash, net: Net) {
         let mut s = self.state();
-        *s = State { me: Some(me), net: Some(net), ..State::default() };
+        *s = State { me: Some(me), net: Some(net), rt: Handle::try_current().ok(), ..State::default() };
         *self.keys.lock().expect("nobody panics here") = Receiver::default();
     }
 
@@ -290,24 +566,40 @@ impl Hub {
         self.busy.load(Ordering::Relaxed)
     }
 
-    /// The keys of a call: this device's own place in it, and who has the others.
-    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>) {
-        self.keys.lock().expect("nobody panics here").rekey(base.clone(), Instant::now());
+    /// Whether someone else gets a file from this device right now.
+    pub fn is_giving(&self) -> bool {
+        self.gives.load(Ordering::Relaxed) > 0
+    }
+
+    /// Who gets the streams of others from this device right now.
+    pub fn helped(&self) -> HashSet<Hash> {
+        let (s, now) = (self.state(), Instant::now());
+        s.lanes.iter().filter(|(_, l)| l.is_used(now)).map(|((_, d), _)| *d).collect()
+    }
+
+    /// Whether this device sends a call on to everyone in it.
+    pub fn is_host(&self) -> bool {
+        !self.state().fans.is_empty()
+    }
+
+    /// The keys of a call: this device's own place in it, and who has the others. If someone is `out` now, the keys before
+    /// that don't count for long. As long as some don't have these, this device has to `wait` before it speaks with them.
+    pub fn set_call(&self, id: Hash, place: u32, base: Base, at: HashMap<u32, Hash>, wait: bool, out: bool) {
+        self.keys.lock().expect("nobody panics here").rekey(base.clone(), at.clone(), out, Instant::now());
         let mut s = self.state();
         let who: Vec<Hash> = at.values().copied().collect();
         match &mut s.call {
             Some(c) if c.id == id => {
                 c.at = at;
-                if c.place == place {
-                    let all = c.sounds.values_mut().chain(&mut c.video);
-                    all.for_each(|x| {
-                        let _ = x.rekey(base.clone());
-                    });
-                } else {
+                c.next = Some(base.clone());
+                if c.place != place {
                     c.sounds.clear();
                     c.video = None;
+                    (c.base, c.place) = (base, place);
                 }
-                (c.base, c.place) = (base, place);
+                if !wait {
+                    c.speak();
+                }
             }
             c => {
                 *c = Some(InCall {
@@ -316,14 +608,13 @@ impl Hub {
                     at,
                     routes: vec![],
                     levels: HashMap::new(),
+                    narrow: HashMap::new(),
                     sounds: HashMap::new(),
                     video: None,
                     base,
                     place,
+                    next: None,
                     ears: HashMap::new(),
-                    watchers: HashMap::new(),
-                    sizes: 1,
-                    keys_wanted: [false; LEVELS],
                     pads: [0; LEVELS],
                     orders: HashMap::new(),
                 });
@@ -336,9 +627,17 @@ impl Hub {
         }
     }
 
+    /// Everyone has the last keys now.
+    pub fn speak(&self) {
+        if let Some(c) = &mut self.state().call {
+            c.speak();
+        }
+    }
+
     pub fn leave(&self) {
         let mut s = self.state();
-        s.call = None;
+        (s.call, s.show) = (None, None);
+        (s.passes, s.lanes) = (HashMap::new(), HashMap::new());
         self.busy.store(!s.fans.is_empty(), Ordering::Relaxed);
         drop(s);
         *self.keys.lock().expect("nobody panics here") = Receiver::default();
@@ -347,39 +646,53 @@ impl Hub {
         }
     }
 
-    pub fn set_routes(&self, routes: Vec<Route>, sizes: u8) {
+    pub fn set_routes(&self, routes: Vec<Route>) {
         let mut s = self.state();
-        let Some(net) = s.net.clone() else { return };
-        let mine = tag(&s.me.unwrap_or(Hash::ZERO));
         let Some(c) = &mut s.call else { return };
-        c.sizes = sizes.clamp(1, LEVELS as u8);
-        if c.routes == routes {
+        // Whoever isn't watched any more may show something else the next time.
+        c.orders.retain(|d, _| routes.iter().any(|r| r.to == *d && r.shown));
+        c.routes = routes;
+    }
+
+    /// Who watches this device's stream, what each size of it takes in kbps, and the most that this device is known to
+    /// upload without trouble.
+    pub fn set_show(&self, seats: &BTreeMap<Hash, Seat>, rates: &[u32], known: u32) {
+        let mut s = self.state();
+        if seats.is_empty() || s.call.is_none() {
+            s.show = None;
             return;
         }
-        c.watchers.retain(|d, w| routes.iter().any(|r| r.to == *d && r.watches.is_some() && r.path == w.path));
-        for r in &routes {
-            let Some(most) = r.watches else { continue };
-            if let Some(w) = c.watchers.get_mut(&r.to) {
-                if w.most != most {
-                    (w.most, w.level, w.lost) = (most, most, true);
-                    c.keys_wanted[usize::from(most)] = true;
-                }
-                continue;
-            }
-            // Only a few pictures wait for each of them, so a stream never falls behind.
-            let (queue, take) = mpsc::channel(4);
-            tokio::spawn(send_pictures(net.clone(), c.tag, mine, r.clone(), take));
-            let w = Watcher { path: r.path.clone(), level: most, most, queue, lost: true, trouble: Instant::now() };
-            c.watchers.insert(r.to, w);
-            c.keys_wanted[usize::from(most)] = true;
-        }
-        c.routes = routes;
+        let (me, now) = (s.me.unwrap_or(Hash::ZERO), Instant::now());
+        let x = s.show.get_or_insert_with(|| Show { spread: Spread::new(me, known, now), lanes: HashMap::new() });
+        x.spread.set(seats, rates, now);
+        x.lanes.retain(|d, _| seats.contains_key(d));
+    }
+
+    /// The streams that this device passes on if it is asked to, with those who watch them, and the most that may go to
+    /// that, in kbps. `known` is the most that this device is known to upload without trouble.
+    pub fn set_passes(&self, passes: HashMap<Tag, HashSet<Hash>>, most: Option<u32>, known: u32) {
+        let mut s = self.state();
+        s.passing.get_or_insert_with(|| Passing::new(known, Instant::now()));
+        s.lanes.retain(|(by, d), _| passes.get(by).is_some_and(|w| w.contains(d)));
+        (s.passes, s.most) = (passes, most);
+    }
+
+    /// How much goes over the relay that this device runs for others, in kbps.
+    pub fn set_relayed(&self, kbps: u32) {
+        self.state().relayed = kbps;
+    }
+
+    /// How much this device passes on for others, in kbps: voices, and streams.
+    pub fn passed(&self) -> [u32; 2] {
+        let (mut s, now) = (self.state(), Instant::now());
+        [s.voices.as_mut().map_or(0, |v| v.kbps(now)), s.passing.as_mut().map_or(0, |p| p.load(now))]
     }
 
     pub fn set_fans(&self, fans: Vec<Fan>) {
         let mut s = self.state();
         self.busy.store(s.call.is_some() || !fans.is_empty(), Ordering::Relaxed);
-        s.sizes.retain(|(c, _), _| fans.iter().any(|f| f.call == *c));
+        s.came.retain(|(c, ..), _| fans.iter().any(|f| f.call == *c));
+        s.wishes.retain(|(_, t), _| fans.iter().any(|f| f.hears.contains_key(t)));
         s.fans = fans;
     }
 
@@ -421,43 +734,94 @@ impl Hub {
 
     /// Which levels of a kind of sound someone needs right now.
     pub fn wanted(&self, kind: Kind) -> [bool; LEVELS] {
-        let s = self.state();
+        let mut s = self.state();
         let mut out = [false; LEVELS];
-        let Some(c) = &s.call else { return out };
-        for r in c.routes.iter().filter(|r| r.hears(kind)) {
-            out[usize::from(c.level_for(r))] = true;
+        let net = s.net.clone();
+        let State { call: Some(c), show, .. } = &mut *s else { return out };
+        if kind == Kind::Sound {
+            let all = show.as_ref().map(|x| x.spread.sounds()).unwrap_or_default();
+            all.iter().for_each(|x| out[usize::from(c.level_of(net.as_ref(), x))] = true);
+            return out;
+        }
+        let to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind)).cloned().collect();
+        for r in &to {
+            out[usize::from(c.level_to(net.as_ref(), r))] = true;
         }
         out
+    }
+
+    pub fn set_poor(&self, yes: bool) {
+        self.state().poor = yes;
+    }
+
+    /// Whose voices come much too late, because the way to them is jammed. None of it may be lost.
+    pub fn late(&self) -> Vec<Hash> {
+        let s = self.state();
+        let (Some(net), Some(c)) = (&s.net, &s.call) else { return vec![] };
+        let late = |r: &&Route| net.link(r.next()).is_some_and(|l| l.is_jammed());
+        c.routes.iter().filter(|r| r.voice).filter(late).map(|r| r.to).collect()
+    }
+
+    /// Voices arrive badly from some devices, or well. Says whether this device's own line is to blame, and not that of
+    /// a single one who hands all of them over.
+    pub fn is_own_line(&self, voices: &[(Hash, bool)]) -> bool {
+        let s = self.state();
+        let by = |d: &Hash| s.call.as_ref().and_then(|c| c.ears.get(d)).map_or(*d, |e| e.by);
+        let mut ways: HashMap<Hash, (usize, usize)> = HashMap::new();
+        for (d, bad) in voices {
+            let w = ways.entry(by(d)).or_default();
+            *w = (w.0 + 1, w.1 + usize::from(*bad));
+        }
+        s.poor || mostly(ways.len(), ways.values().filter(|(n, bad)| bad * 2 > *n).count())
+    }
+
+    /// Whether this device's line is too weak to send its voice to everyone in the call. One of them with
+    /// trouble may have a weak line themselves, but not most of them.
+    pub fn is_weak(&self) -> bool {
+        let s = self.state();
+        let Some(c) = &s.call else { return false };
+        let all = c.routes.iter().filter(|r| r.voice && r.path == Path::Direct);
+        let (mut n, mut bad) = (0, 0);
+        for r in all {
+            n += 1;
+            let link = s.net.as_ref().and_then(|n| n.link(&r.to));
+            let far = link.as_ref().is_some_and(Link::is_public);
+            // Over a public relay everyone asks for less, which says nothing about this line.
+            bad += usize::from(!far && c.level_for(r) > 0 || link.is_some_and(|l| is_slow(&l)));
+        }
+        mostly(n, bad)
     }
 
     /// Sends one piece of sound at one level to whoever gets that level.
     pub fn send_sound(&self, kind: Kind, level: u8, seq: u32, data: &[u8]) {
         let mut s = self.state();
         let Some(net) = s.net.clone() else { return };
-        let Some(c) = &mut s.call else { return };
-        let to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind) && c.level_for(r) == level).cloned().collect();
+        let mine = tag(&s.me.unwrap_or(Hash::ZERO));
+        let State { call: Some(c), show, .. } = &mut *s else { return };
+        if kind == Kind::Sound {
+            let mut all = show.as_ref().map(|x| x.spread.sounds()).unwrap_or_default();
+            all.retain(|x| c.level_of(Some(&net), x) == level);
+            c.spread_sound(&net, &mine, &all, level, seq, data);
+            return;
+        }
+        let mut to: Vec<Route> = c.routes.iter().filter(|r| r.hears(kind)).cloned().collect();
+        to.retain(|r| c.level_to(Some(&net), r) == level);
         if to.is_empty() {
             return;
         }
-        let l = usize::from(level);
-        c.pads[l] = c.pads[l].max(data.len()).max(64);
-        let (pad, base, place) = (c.pads[l], c.base.clone(), c.place);
-        if let std::collections::hash_map::Entry::Vacant(e) = c.sounds.entry(kind)
-            && let Ok(x) = Sender::new(base, place)
-        {
-            e.insert(x);
-        }
-        let Some(seal) = c.sounds.get_mut(&kind) else { return };
+        let call = c.tag;
+        let Some((seal, pad)) = c.seal(kind, level, data.len()) else { return };
         // The same bytes go to everyone, except that the ones for a relay are all equally long.
         let mut plain: Option<Vec<u8>> = None;
         let mut padded: Option<Vec<u8>> = None;
-        let mut hosts = vec![];
+        let host = to.iter().find_map(|r| if let Path::Host(d) = r.path { Some(d) } else { None });
+        let mut hosted = false;
         for r in &to {
-            let next = match &r.path {
-                Path::Direct => r.to,
-                Path::Via(d) | Path::Host(d) => *d,
-            };
-            let Some(link) = net.link(&next) else { continue };
+            if host == Some(r.to) && r.path == Path::Direct {
+                // It keeps a copy of what it sends on.
+                continue;
+            }
+            let Some(link) = net.link(r.next()).filter(|l| may_carry(l, kind)) else { continue };
             let sealed = if link.is_relayed() { &mut padded } else { &mut plain };
             if sealed.is_none() {
                 let pad = if link.is_relayed() { pad } else { 0 };
@@ -468,29 +832,75 @@ impl Hub {
                 Path::Direct => [&[FOR_YOU][..], b].concat(),
                 Path::Via(_) => [&[PASS_ON][..], &tag(&r.to), &[FOR_YOU], b].concat(),
                 Path::Host(d) => {
-                    if hosts.contains(d) {
+                    if std::mem::replace(&mut hosted, true) {
                         continue;
                     }
-                    hosts.push(*d);
-                    [&[FAN_OUT][..], &c.tag, &[level], b].concat()
+                    let too = to.iter().any(|r| r.to == *d && r.path == Path::Direct);
+                    [&[FAN_OUT][..], &call, &[level, kind as u8, u8::from(too)], b].concat()
                 }
             };
-            link.packet(p.into());
+            link.sound(p.into());
         }
     }
 
-    /// Which sizes of this device's stream someone watches, and which of them need a picture that stands by itself.
-    pub fn watched(&self) -> [(bool, bool); LEVELS] {
+    /// Which sizes of this device's stream someone watches.
+    pub fn watched(&self) -> [Watched; LEVELS] {
         let mut s = self.state();
-        let mut out = [(false, false); LEVELS];
-        let Some(c) = &mut s.call else { return out };
-        for w in c.watchers.values() {
-            out[usize::from(w.level)].0 = true;
+        let mut out = [Watched::default(); LEVELS];
+        let State { net: Some(net), show: Some(x), passing, .. } = &mut *s else { return out };
+        let now = Instant::now();
+        let full = is_full(net, x.lanes.iter().filter(|(_, l)| l.is_used(now)).map(|(d, _)| d));
+        // What this device passes on for others makes room first.
+        let late = full == Some(true) && x.lanes.values().any(|l| l.going().news.is_some());
+        let dropped = passing.as_mut().filter(|_| late).map(|p| p.full(x.spread.own().load, now)).unwrap_or_default();
+        if !dropped.is_empty() {
+            x.spread.wait(now);
         }
-        for (o, k) in out.iter_mut().zip(&mut c.keys_wanted) {
-            o.1 = o.0 && std::mem::take(k);
+        for (d, lane) in &x.lanes {
+            let news = lane.news();
+            if let Some(how) = news {
+                log_lane(net, d, lane, how, full);
+            }
+            match news {
+                Some(How::Silent) => {
+                    x.spread.late(None, &tag(d), true, full, now);
+                    x.spread.silent(d, now);
+                }
+                Some(how) => x.spread.late(None, &tag(d), how > How::Late, full, now),
+                None if net.link(d).is_some_and(|l| l.is_silent()) => x.spread.silent(d, now),
+                None => {}
+            }
+        }
+        x.spread.look(now);
+        for (level, o) in (0..).zip(&mut out) {
+            if let Some((key, plays)) = x.spread.wants(level, now) {
+                *o = Watched { on: true, key, plays, less: x.spread.less(level) };
+            }
+        }
+        if let Some(net) = s.net.clone().filter(|_| !dropped.is_empty()) {
+            let news: Vec<_> = dropped.iter().map(|(by, d)| (*by, tag(d), How::Full as u8)).collect();
+            self.tell(&net, &s, &news);
         }
         out
+    }
+
+    /// Asks for the streams that don't come any more. This is to be called about once a second.
+    pub fn look(&self) {
+        let mut s = self.state();
+        let (Some(me), Some(net), now) = (s.me, s.net.clone(), Instant::now()) else { return };
+        let Some(c) = &mut s.call else { return };
+        let mut ask = vec![];
+        for r in c.routes.iter().filter(|r| r.shown) {
+            let o = c.orders.entry(r.to).or_default();
+            if o.is_quiet(now) {
+                let at = o.last.map(|(_, at)| at.to_be_bytes());
+                ask.push((r.to, r.path.clone(), at.map_or(vec![], |b| b.to_vec())));
+            }
+        }
+        drop(s);
+        for (to, path, at) in ask {
+            self.report(&net, &to, Some(&path), [&[NOTHING][..], &tag(&me), &at].concat());
+        }
     }
 
     /// The stream of a device doesn't decode any more, so it has to start over with a picture that stands by itself.
@@ -505,13 +915,19 @@ impl Hub {
         let level = o.level;
         let route = c.routes.iter().find(|r| r.to == *from).map(|r| r.path.clone());
         drop(s);
-        self.answer(&net, from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
+        self.report(&net, from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
     }
 
     pub fn send_video(&self, f: &Frame) {
         let mut s = self.state();
-        let Some(c) = &mut s.call else { return };
-        if !c.watchers.values().any(|w| w.level == f.level) {
+        let mine = tag(&s.me.unwrap_or(Hash::ZERO));
+        let State { net: Some(net), rt: Some(rt), call: Some(c), show: Some(x), .. } = &mut *s else { return };
+        if usize::from(f.level) >= LEVELS {
+            return;
+        }
+        let now = Instant::now();
+        let all = x.spread.picture(f.level, f.key, f.at, now);
+        if all.is_empty() {
             return;
         }
         if c.video.is_none() {
@@ -519,33 +935,18 @@ impl Hub {
         }
         let Some(b) = c.video.as_mut().and_then(|x| x.seal(&f.write()).ok()) else { return };
         let b = Bytes::from(b);
-        let mut hosted = HashSet::new();
-        for (d, w) in &mut c.watchers {
-            if w.level != f.level || (w.lost && !f.key) {
-                continue;
-            }
-            let host = c.routes.iter().find(|r| r.to == *d).and_then(|r| match r.path {
-                Path::Host(h) => Some(h),
-                _ => None,
+        for Copy { to, via, on } in all {
+            let Some(l) = net.link(&via.unwrap_or(to)).filter(|l| may_carry(l, Kind::Video)) else { continue };
+            let how = if via.is_some() { To::Device(tag(&to)) } else { To::You(on) };
+            let about = pack(&About {
+                call: c.tag,
+                by: mine,
+                level: f.level,
+                key: f.key,
+                rate: x.spread.rate(f.level),
+                to: how,
             });
-            if host.is_some_and(|h| !hosted.insert(h)) {
-                continue;
-            }
-            if w.queue.try_send((f.level, f.key, b.clone())).is_ok() {
-                w.lost = false;
-                // After a while without trouble, a better picture is tried again.
-                if w.level > w.most && w.trouble.elapsed() > Duration::from_secs(12) {
-                    (w.level, w.lost, w.trouble) = (w.level - 1, true, Instant::now());
-                    c.keys_wanted[usize::from(w.level)] = true;
-                }
-            } else {
-                // It is too much for them. The next smaller size may fit.
-                if !w.lost && w.trouble.elapsed() > Duration::from_secs(2) && w.level + 1 < c.sizes {
-                    w.level += 1;
-                }
-                (w.lost, w.trouble) = (true, Instant::now());
-                c.keys_wanted[usize::from(w.level)] = true;
-            }
+            x.lanes.entry(to).or_default().send(rt, l, about, b.clone(), f.key);
         }
     }
 
@@ -554,31 +955,39 @@ impl Hub {
     /// A packet came in.
     pub fn packet(&self, net: &Net, from: Hash, b: Bytes) {
         match b.first() {
-            Some(&FOR_YOU) => self.sound(net, from, &b[1..]),
-            Some(&PASS_ON) if b.len() > 9 => {
+            Some(&FOR_YOU) => _ = self.sound(net, from, &b[1..]),
+            Some(&how @ (PASS_ON | PASS_STREAM)) if b.len() > 9 => {
                 let to: Tag = b[1..9].try_into().expect("it is eight long");
+                if let Some(&[WISH, .., level]) = b.get(9..19).filter(|_| b.len() == 19) {
+                    let mut s = self.state();
+                    if s.fans.iter().any(|f| f.hears.contains_key(&to)) {
+                        s.wishes.insert((from, to), level.min(LEVELS as u8 - 1));
+                    }
+                }
                 // Only between devices that this one has a link to and knows.
                 let next = net.links().into_iter().find(|l| tag(&l.device()) == to && l.device() != from);
-                if let Some(l) = next {
-                    l.packet(b.slice(9..));
+                if let Some(l) = next.filter(|l| how == PASS_ON || may_carry(l, Kind::Sound)) {
+                    let b = b.slice(9..);
+                    if b.first() == Some(&FOR_YOU) {
+                        self.count(b.len());
+                        l.sound(b);
+                    } else {
+                        l.packet(b);
+                    }
                 }
             }
-            Some(&FAN_OUT) if b.len() > 10 => {
+            Some(&FAN_OUT) if b.len() > 12 => {
                 let call: Tag = b[1..9].try_into().expect("it is eight long");
-                let (level, rest) = (b[9], &b[10..]);
-                let own = self.state().call.as_ref().is_some_and(|c| c.tag == call);
-                let to: Vec<Hash> = {
-                    let s = self.state();
-                    let Some(f) = s.fans.iter().find(|f| f.call == call) else { return };
-                    f.to.iter().filter(|d| **d != from).copied().collect()
-                };
-                if own {
+                let ([level, kind, too], rest) = ([b[9], b[10], b[11]], &b[12..]);
+                let Some(k) = Kind::of(kind).filter(|_| usize::from(level) < LEVELS) else { return };
+                let to = self.state().listeners(call, &from, kind, level);
+                if too == 1 {
                     self.sound(net, from, rest);
                 }
-                let _ = level;
                 let p: Bytes = [&[FOR_YOU][..], rest].concat().into();
-                for l in to.iter().filter_map(|d| net.link(d)) {
-                    l.packet(p.clone());
+                for l in to.iter().filter_map(|d| net.link(d)).filter(|l| may_carry(l, k)) {
+                    self.count(p.len());
+                    l.sound(p.clone());
                 }
             }
             Some(&WISH) if b.len() == 10 => {
@@ -593,74 +1002,114 @@ impl Hub {
             Some(&KEY) if b.len() == 10 => {
                 let who: Tag = b[1..9].try_into().expect("it is eight long");
                 let mut s = self.state();
-                if let Some(c) = &mut s.call {
-                    c.keys_wanted[usize::from(b[9]).min(LEVELS - 1)] = true;
-                    c.watchers.iter_mut().filter(|(d, _)| tag(d) == who).for_each(|(_, w)| w.lost = true);
+                if s.is_from(&from, &who)
+                    && let Some(x) = &mut s.show
+                {
+                    x.spread.broken(&who, Instant::now());
+                }
+            }
+            Some(&NOTHING) if b.len() == 9 || b.len() == 13 => {
+                let who: Tag = b[1..9].try_into().expect("it is eight long");
+                let at = b[9..].try_into().ok().map(u32::from_be_bytes);
+                let mut s = self.state();
+                if s.is_from(&from, &who)
+                    && let Some(x) = &mut s.show
+                {
+                    x.spread.nothing(&who, at, Instant::now());
+                }
+            }
+            Some(&LATE) if b.len() == 18 => {
+                let [by, who]: [Tag; 2] = [1, 9].map(|i| b[i..i + 8].try_into().expect("it is eight long"));
+                let mut s = self.state();
+                if !s.is_from(&from, &by) {
+                    return;
+                }
+                let Some(x) = &mut s.show else { return };
+                let (how, now) = (b[17] & 15, Instant::now());
+                if how == How::NoWay as u8 {
+                    x.spread.no_way(&by, &who, now);
+                } else if how == How::Full as u8 {
+                    x.spread.refused(&by, &who, now);
+                } else {
+                    let full = [None, Some(false), Some(true)][usize::from(b[17] >> 4).min(2)];
+                    x.spread.late(Some(&by), &who, how != How::Late as u8, full, now);
+                    if how == How::Silent as u8 {
+                        x.spread.silent_from(&by, &who, now);
+                    }
+                }
+            }
+            Some(&SPREAD) if b.len() > 10 => {
+                let (by, n): (Tag, usize) = (b[1..9].try_into().expect("it is eight long"), b[9].into());
+                let Some(on) = b.get(10..10 + n * 9) else { return };
+                let on: Vec<(Tag, u8)> =
+                    on.chunks_exact(9).map(|c| (c[..8].try_into().expect("it is eight long"), c[8])).collect();
+                let sealed = &b[10 + n * 9..];
+                // Only what is really theirs goes on.
+                if self.sound(net, from, sealed).is_none_or(|d| tag(&d) != by) {
+                    return;
+                }
+                let mut s = self.state();
+                let most = s.left(Instant::now());
+                let State { passes, passing: Some(passing), .. } = &mut *s else { return };
+                let Some(all) = passes.get(&by).filter(|all| tag(&from) == by || all.contains(&from)) else { return };
+                let (now, mut had) = (Instant::now(), HashSet::new());
+                for (t, on) in next_hands(&on) {
+                    let Some(d) = all.iter().find(|d| tag(d) == t && **d != from && had.insert(**d)) else { continue };
+                    let Some(l) = net.link(d).filter(|l| may_carry(l, Kind::Sound)) else { continue };
+                    let p = spread_packet(&by, on, sealed);
+                    if passing.takes_sound((by, *d), p.len(), most, now) {
+                        l.sound(p);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
-        let o = self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()?;
-        let s = self.state();
-        Some((*s.call.as_ref()?.at.get(&o.from)?, o.frame))
+    /// A voice goes on to someone else.
+    fn count(&self, bytes: usize) {
+        let now = Instant::now();
+        self.state().voices.get_or_insert_with(|| Voices::new(now)).add(bytes, now);
     }
 
-    fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) {
-        let Some((from, b)) = self.open(sealed) else { return };
-        let Some((kind, level, seq, data)) = read_head(&b) else { return };
-        if kind == Kind::Video {
-            return;
+    fn open(&self, sealed: &[u8]) -> Option<(Hash, Vec<u8>)> {
+        let o = self.keys.lock().expect("nobody panics here").open(sealed, Instant::now()).ok()?;
+        Some((o.from, o.frame))
+    }
+
+    /// Plays a sound that came in, if it is meant for this device. Returns whose stream it belongs to, if it does to one.
+    fn sound(&self, net: &Net, by: Hash, sealed: &[u8]) -> Option<Hash> {
+        let (from, b) = self.open(sealed)?;
+        let (kind, level, seq, data) = read_head(&b)?;
+        let stream = (kind == Kind::Sound).then_some(from);
+        let meant = self.state().call.as_ref().is_some_and(|c| {
+            let r = c.routes.iter().find(|r| r.to == from);
+            // Until the first beat came from them, it isn't known where they are.
+            r.is_none_or(|r| r.hears.get(kind as usize) == Some(&true))
+        });
+        if kind == Kind::Video || !meant {
+            return stream;
         }
         if kind == Kind::Voice {
-            self.judge(net, by, from, level, seq);
+            self.judge(net, by, from, level, seq, warble_voice::jitter::ends(data));
         }
         if let Some(k) = self.sink() {
             k.sound(&from, kind, level, seq, data);
         }
+        stream
     }
 
     /// Works out how well someone's voice arrives, and tells them which level the way can carry.
-    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32) {
+    fn judge(&self, net: &Net, by: Hash, from: Hash, level: u8, seq: u32, last: bool) {
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
-        let now = Instant::now();
-        let new = || Ear { first: seq, top: seq, got: 0, since: now, level: 0, good: 0, by };
-        let e = c.ears.entry(from).or_insert_with(new);
-        (e.top, e.got, e.by) = (e.top.max(seq), e.got + 1, by);
-        // Two seconds are enough to tell, and a start after silence begins anew.
-        if seq > e.top.saturating_add(500) || seq < e.first {
-            *e = new();
-            return;
-        }
-        if now - e.since < Duration::from_secs(2) {
-            return;
-        }
-        let step = if level == 2 { 2 } else { 1 };
-        let sent = ((e.top - e.first) / step + 1).max(1);
-        let lost = 1.0 - (e.got as f32 / sent as f32).min(1.0);
-        let slow = net.link(&by).is_some_and(|l| l.delay() > Duration::from_millis(120));
-        let want = if lost > 0.12 || slow {
-            2
-        } else if lost > 0.015 {
-            1
-        } else {
-            0
-        };
-        // It gets worse at once and better only after a while.
-        if want >= e.level {
-            (e.level, e.good) = (want, 0);
-        } else {
-            e.good += 1;
-            if e.good >= 5 {
-                (e.level, e.good) = (e.level - 1, 0);
-            }
-        }
-        (e.first, e.top, e.got, e.since) = (seq + 1, seq + 1, 0, now);
-        let wish = [&[WISH][..], &tag(&me), &[e.level]].concat();
+        let e = c.ears.entry(from).or_insert_with(|| Ear::new(by));
+        e.by = by;
+        e.take(seq, warble_voice::codec::LEVELS[usize::from(level)].units() as u32, last);
+        let slow = net.link(&by).is_some_and(|l| is_narrow(&l));
+        let Some(level) = e.judge(slow, Instant::now()) else { return };
+        let wish = [&[WISH][..], &tag(&me), &[level]].concat();
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
         drop(s);
         self.answer(net, &from, route.as_ref(), wish);
@@ -682,59 +1131,136 @@ impl Hub {
         }
     }
 
+    /// Tells whoever shares something about their stream. That goes straight to them if there is a link, also when someone
+    /// hosts the call: they may not know yet who that is, and would take it for a report by someone else.
+    fn report(&self, net: &Net, to: &Hash, path: Option<&Path>, b: Vec<u8>) {
+        let straight = net.link(to).is_some_and(|l| !l.is_silent());
+        self.answer(net, to, path.filter(|_| !straight), b);
+    }
+
     /// A stream came in: one picture of what someone shows, for this device or to be passed on.
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
-        let Ok(a) = unpack::<About>(&about) else { return };
+        let Ok(a) = unpack_open::<About>(&about) else { return };
         tokio::spawn(async move {
-            let next: Vec<Hash> = match a.to {
-                To::You => vec![],
-                To::Device(t) => net.links().iter().map(|l| l.device()).filter(|d| tag(d) == t && *d != from).collect(),
-                To::Everyone => {
-                    let mut s = self.state();
-                    let State { fans, sizes, .. } = &mut *s;
-                    let fan = fans.iter().find(|f| f.call == a.call).and_then(|f| f.watchers.get(&a.by));
-                    let Some(to) = fan.filter(|_| usize::from(a.level) < LEVELS) else { return };
-                    let came = sizes.entry((a.call, a.by)).or_default();
-                    came[usize::from(a.level)] = Some(Instant::now());
-                    to.iter().filter(|(_, want)| fits(came, *want) == a.level).map(|(d, _)| *d).collect()
-                }
-            };
             let mut b = vec![];
             let all = tokio::time::timeout(Duration::from_secs(3), (&mut r).take(16 << 20).read_to_end(&mut b)).await;
             if !matches!(all, Ok(Ok(_))) {
                 return;
             }
             let b = Bytes::from(b);
-            for d in next {
-                if let Some(l) = net.link(&d) {
-                    let (b, about) = (b.clone(), pack(&About { to: To::You, ..a }));
-                    tokio::spawn(async move {
-                        let r = async {
-                            let mut s = l.stream(&about, VIDEO).await?;
-                            s.write_all(&b).await.map_err(std::io::Error::other)?;
-                            let _ = s.finish();
-                            Ok::<_, warble_net::Error>(())
-                        };
-                        let _ = tokio::time::timeout(Duration::from_millis(500), r).await;
-                    });
+            match &a.to {
+                To::You(on) => {
+                    let Some((by, f)) = self.open(&b) else { return };
+                    // Only what is really theirs goes on.
+                    if tag(&by) == a.by {
+                        self.pass_picture(&net, &from, &a, on, &b);
+                    }
+                    self.picture(&net, by, &f);
+                }
+                To::Device(t) => {
+                    let next = net.links().into_iter().find(|l| tag(&l.device()) == *t && l.device() != from);
+                    if let Some(l) = next.filter(|l| may_carry(l, Kind::Video)) {
+                        let about = pack(&About { to: To::You(vec![]), ..a });
+                        l.fleeting(&about, &b, VIDEO, patience(a.key)).await;
+                    }
                 }
             }
-            self.picture(&net, &b);
         });
     }
 
-    fn picture(&self, net: &Net, sealed: &[u8]) {
-        let Some((from, b)) = self.open(sealed) else { return };
-        let Some(f) = Frame::read(&b) else { return };
+    /// Passes a picture on to others who watch the same stream, as whoever shares it wants to have it.
+    fn pass_picture(&self, net: &Net, from: &Hash, a: &About, on: &[(Tag, u8)], b: &Bytes) {
+        if on.is_empty() {
+            return;
+        }
+        let mut s = self.state();
+        let s = &mut *s;
+        let (none, most) = (HashSet::new(), s.left(Instant::now()));
+        let all = s.passes.get(&a.by).unwrap_or(&none);
+        let (Some(rt), Some(passing)) = (&s.rt, &mut s.passing) else { return };
+        // It comes from whoever shares it, or from someone else who watches.
+        if tag(from) != a.by && !s.call.as_ref().is_some_and(|c| c.routes.iter().any(|r| r.to == *from)) {
+            return;
+        }
+        let now = Instant::now();
+        let own = s.show.as_ref().map_or(Own::default(), |x| x.spread.own());
+        let (mut news, mut late, mut had) = (vec![], vec![], HashSet::new());
+        for (t, on) in next_hands(on) {
+            if !had.insert(t) {
+                continue;
+            }
+            // Only between those who watch it.
+            let next = all.iter().find(|d| tag(d) == t && *d != from).and_then(|d| Some((d, net.link(d)?)));
+            let Some((d, l)) = next.filter(|(_, l)| may_carry(l, Kind::Video)) else {
+                // Whoever shares has to find someone else for them. This device may not know them yet, or not help any more.
+                if passing.may_tell((a.by, t), now) {
+                    news.push((a.by, t, How::NoWay as u8));
+                }
+                continue;
+            };
+            let lane = s.lanes.entry((a.by, *d)).or_default();
+            if !passing.takes((a.by, *d), (a.rate, b.len()), own, most, now) {
+                lane.going().lost = true;
+                if passing.may_tell((a.by, t), now) {
+                    news.push((a.by, t, How::Full as u8));
+                }
+                continue;
+            }
+            let to = To::You(on.to_vec());
+            let about = About { call: a.call, by: a.by, level: a.level, key: a.key, rate: a.rate, to };
+            lane.send(rt, l, pack(&about), b.clone(), a.key);
+            let news = lane.news();
+            if let Some(how) = news {
+                log_lane(net, d, lane, how, None);
+            }
+            late.extend(news.map(|how| (t, how as u8)));
+        }
+        let used = s.lanes.iter().filter(|(_, l)| l.is_used(now)).map(|((_, d), _)| d);
+        let used: HashSet<Hash> = used.chain([from]).copied().collect();
+        let mut dropped = usual_delay(net, &used).map(|d| passing.feel(d, own.load, now)).unwrap_or_default();
+        if !late.is_empty() && dropped.is_empty() {
+            let full = is_full(net, used.iter());
+            if full == Some(true) {
+                dropped = passing.full(own.load, now);
+            }
+            if dropped.is_empty() {
+                let full = full.map_or(0, |f| 1 + u8::from(f));
+                news.extend(late.into_iter().map(|(t, how)| (a.by, t, how | full << 4)));
+            }
+        }
+        for (by, d) in dropped {
+            if let Some(l) = s.lanes.get(&(by, d)) {
+                l.going().lost = true;
+            }
+            news.push((by, tag(&d), How::Full as u8));
+        }
+        self.tell(net, s, &news);
+    }
+
+    /// Tells those who share how it goes with what this device passes on for them: whose stream, to whom, and how.
+    fn tell(&self, net: &Net, s: &State, news: &[(Tag, Tag, u8)]) {
+        let (Some(me), Some(c)) = (s.me, &s.call) else { return };
+        for (by, t, how) in news {
+            if let Some(r) = c.routes.iter().find(|r| tag(&r.to) == *by) {
+                self.report(net, &r.to, Some(&r.path), [&[LATE][..], &tag(&me), t, &[*how]].concat());
+            }
+        }
+    }
+
+    fn picture(&self, net: &Net, from: Hash, b: &[u8]) {
+        let Some(f) = Frame::read(b) else { return };
         let mut s = self.state();
         let Some(me) = s.me else { return };
         let Some(c) = &mut s.call else { return };
+        if c.routes.iter().any(|r| r.to == from && !r.shown) {
+            return;
+        }
         let level = f.level;
         let (ready, ask) = c.orders.entry(from).or_default().take(f, Instant::now());
         let route = c.routes.iter().find(|r| r.to == from).map(|r| r.path.clone());
         drop(s);
         if ask {
-            self.answer(net, &from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
+            self.report(net, &from, route.as_ref(), [&[KEY][..], &tag(&me), &[level]].concat());
         }
         if let Some(k) = self.sink() {
             ready.into_iter().for_each(|f| k.video(&from, f));
@@ -744,52 +1270,173 @@ impl Hub {
 
 /// Which size to pass on to someone who asked for one: that one, or else the next smaller one that is being sent.
 fn fits(came: &[Option<Instant>; LEVELS], want: u8) -> u8 {
-    let live = |l: &u8| came[usize::from(*l)].is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+    // Levels that someone sends come side by side. One that others have come after for a while has stopped.
+    let newest = came.iter().flatten().max().copied();
+    let stopped = |t: Instant| newest.is_some_and(|n| n - t > Duration::from_millis(120));
+    let live = |l: &u8| came[usize::from(*l)].is_some_and(|t| t.elapsed() < Duration::from_secs(1) && !stopped(t));
     let want = want.min(LEVELS as u8 - 1);
     (want..LEVELS as u8).find(live).or_else(|| (0..want).rev().find(live)).unwrap_or(want)
 }
 
-/// Streams go after voice and before chat.
+/// How long a picture may take. One that stands by itself is worth more time: on a line that loses a lot, a picture every
+/// now and then is better than none at all.
+fn patience(key: bool) -> Duration {
+    Duration::from_millis(if key { 1500 } else { 400 })
+}
+
+/// A picture that takes this much longer than usual shows that the line is too full.
+const SLOW: Duration = Duration::from_millis(120);
+/// For how long that has to go on.
+const LONG: Duration = Duration::from_millis(200);
+/// With pictures on their way that are this much older, it makes no sense to send more of them.
+const BEHIND: Duration = Duration::from_millis(250);
+
+/// When nothing comes for this long, whoever watches says so. Often there is just nothing new to see.
+const QUIET: Duration = Duration::from_millis(1800);
+
+/// Streams go after voice and messages, and before files.
 const VIDEO: i32 = 20;
 
+/// The public relays are for everyone, so streams never go there, neither their pictures nor their sound.
+fn may_carry(l: &Link, kind: Kind) -> bool {
+    !matches!(kind, Kind::Sound | Kind::Video) || !l.is_public()
+}
+
+/// Whether only little fits through. A public relay gives each device a small share, and what is over that waits.
+fn is_narrow(l: &Link) -> bool {
+    l.is_public() || is_slow(l)
+}
+
+/// Whether something fills the line, so that everything takes much longer than usual.
+fn is_slow(l: &Link) -> bool {
+    l.delay() > Duration::from_millis(120)
+}
+
 impl Route {
+    /// The device that packets to them go to first.
+    fn next(&self) -> &Hash {
+        match &self.path {
+            Path::Direct => &self.to,
+            Path::Via(d) | Path::Host(d) => d,
+        }
+    }
+
     fn hears(&self, kind: Kind) -> bool {
         match kind {
             Kind::Voice => self.voice,
             Kind::Room => self.room,
-            Kind::Sound | Kind::Video => self.watches.is_some(),
+            Kind::Sound | Kind::Video => false,
         }
     }
 }
 
+/// The sound of a stream for someone who passes it on to these.
+fn spread_packet(by: &Tag, on: &[(Tag, u8)], sealed: &[u8]) -> Bytes {
+    if on.is_empty() {
+        return [&[FOR_YOU][..], sealed].concat().into();
+    }
+    let mut p = vec![SPREAD];
+    p.extend(by);
+    p.push(on.len() as u8);
+    on.iter().for_each(|(t, n)| p.extend(t.iter().chain([n])));
+    p.extend(sealed);
+    p.into()
+}
+
 impl InCall {
-    /// Whoever hosts sends one level on to everyone, so it is the one that the weakest of them can hear.
-    fn level_for(&self, r: &Route) -> u8 {
-        let one = |d: &Hash| self.levels.get(d).copied().unwrap_or(0);
-        match &r.path {
-            Path::Host(h) => {
-                let all = self.routes.iter().filter(|x| x.path == Path::Host(*h));
-                let mut levels: Vec<u8> = all.map(|x| one(&x.to)).collect();
-                levels.sort_unstable();
-                // One bad line doesn't spoil it for the others, so nine in ten decide.
-                levels.get(levels.len() * 9 / 10).copied().unwrap_or(0)
-            }
-            _ => one(&r.to),
+    /// What seals a kind of sound, and how long the ones for a relay are.
+    fn seal(&mut self, kind: Kind, level: u8, len: usize) -> Option<(&mut Sender, usize)> {
+        let pad = &mut self.pads[usize::from(level)];
+        *pad = (*pad).max(len).max(64);
+        let pad = *pad;
+        if let std::collections::hash_map::Entry::Vacant(e) = self.sounds.entry(kind)
+            && let Ok(x) = Sender::new(self.base.clone(), self.place)
+        {
+            e.insert(x);
         }
+        Some((self.sounds.get_mut(&kind)?, pad))
+    }
+
+    /// The level of a stream's sound for those who get it together: one that suits all of them.
+    fn level_of(&mut self, net: Option<&Net>, x: &Copy) -> u8 {
+        let narrow = net.and_then(|n| n.link(&x.via.unwrap_or(x.to))).is_some_and(|l| is_narrow(&l));
+        let mut all = self.levels.iter().filter(|(d, _)| **d == x.to || x.on.iter().any(|(t, _)| tag(d) == *t));
+        if narrow { LEVELS as u8 - 1 } else { all.by_ref().map(|(_, l)| *l).max().unwrap_or(0) }
+    }
+
+    fn spread_sound(&mut self, net: &Net, mine: &Tag, all: &[Copy], level: u8, seq: u32, data: &[u8]) {
+        let Some((seal, pad)) = self.seal(Kind::Sound, level, data.len()).filter(|_| !all.is_empty()) else { return };
+        let mut made: [Option<Vec<u8>>; 2] = [None, None];
+        for x in all {
+            let Some(l) = net.link(&x.via.unwrap_or(x.to)).filter(|l| may_carry(l, Kind::Sound)) else { continue };
+            let relayed = l.is_relayed();
+            let sealed = &mut made[usize::from(relayed)];
+            if sealed.is_none() {
+                *sealed = seal.seal(&head(Kind::Sound, level, seq, data, if relayed { pad } else { 0 })).ok();
+            }
+            let Some(b) = sealed.as_deref() else { continue };
+            if x.via.is_some() {
+                l.sound([&[PASS_STREAM][..], &tag(&x.to), &[FOR_YOU], b].concat().into());
+                continue;
+            }
+            // Only so many of them fit into one packet.
+            let most = (l.packet_size().saturating_sub(b.len() + 10) / 9).clamp(1, 255);
+            let mut on: Vec<(Tag, u8)> = vec![];
+            for (t, below) in next_hands(&x.on) {
+                if !on.is_empty() && on.len() + 1 + below.len() > most {
+                    l.sound(spread_packet(mine, &std::mem::take(&mut on), b));
+                }
+                on.push((t, below.len() as u8));
+                on.extend(below);
+            }
+            l.sound(spread_packet(mine, &on, b));
+        }
+    }
+
+    /// Goes over to the last keys.
+    fn speak(&mut self) {
+        let Some(base) = self.next.take() else { return };
+        for x in self.sounds.values_mut().chain(&mut self.video) {
+            let _ = x.rekey(base.clone());
+        }
+        self.base = base;
+    }
+
+    /// The level that the way to someone can carry. Whoever hosts picks it for each of them from all that are sent.
+    fn level_for(&self, r: &Route) -> u8 {
+        self.levels.get(&r.to).copied().unwrap_or(0)
+    }
+
+    /// The level that someone gets: the one they asked for, or the smallest if this device sees by itself that the way
+    /// can't carry more. Where the line is full, their wish comes much too late.
+    fn level_to(&mut self, net: Option<&Net>, r: &Route) -> u8 {
+        let next = *r.next();
+        let now = Instant::now();
+        if net.and_then(|n| n.link(&next)).is_some_and(|l| is_narrow(&l)) {
+            self.narrow.insert(next, now);
+        }
+        let narrow = self.narrow.get(&next).is_some_and(|t| now - *t < Duration::from_secs(5));
+        if narrow { LEVELS as u8 - 1 } else { self.level_for(r) }
     }
 }
 
 impl Order {
     /// Takes a picture in. Gives the ones that can be shown now, and whether to ask for one that stands by itself.
     fn take(&mut self, f: Frame, now: Instant) -> (Vec<Frame>, bool) {
-        if f.key && (f.level != self.level || self.next.is_none_or(|n| f.seq >= n)) {
+        // One in another size may be older than those that are here already.
+        let old = self.last.is_some_and(|(_, at)| f.at < at && at - f.at < 5000);
+        if f.key && if f.level == self.level { self.next.is_none_or(|n| f.seq >= n) } else { !old } {
             // Everything before it is history.
             (self.level, self.next) = (f.level, Some(f.seq));
             self.early.retain(|s, x| *s > f.seq && x.level == f.level);
         }
-        let Some(next) = self.next.filter(|_| f.level == self.level) else {
-            return (vec![], self.may_ask(now));
-        };
+        if self.next.is_some() && f.level != self.level {
+            // It is one of the last in a size that this device doesn't get any more, unless nothing else comes.
+            let ask = self.last.is_none_or(|(t, _)| now - t > Duration::from_millis(500)) && self.may_ask(now);
+            return (vec![], ask);
+        }
+        let Some(next) = self.next else { return (vec![], self.may_ask(now)) };
+        self.last = Some((now, f.at));
         if f.seq < next || self.early.len() > 120 {
             return (vec![], false);
         }
@@ -803,14 +1450,25 @@ impl Order {
             self.since = None;
             return (out, false);
         }
-        // One is missing. It gets a moment, then the stream goes on from the next that stands by itself.
+        // One is missing. If only a part of it got lost, that is sent again, which takes a while on a long way. After that
+        // the stream goes on from the next that stands by itself.
         let since = *self.since.get_or_insert(now);
-        if now - since > Duration::from_millis(150) {
+        if now - since > Duration::from_millis(400) {
             (self.next, self.since) = (None, None);
             self.early.clear();
             return (out, self.may_ask(now));
         }
         (out, false)
+    }
+
+    /// Whether nothing has come for so long that it is time to say so.
+    fn is_quiet(&mut self, now: Instant) -> bool {
+        let last = self.last.map(|(t, _)| t).max(self.quiet);
+        if last.is_some_and(|t| now - t < QUIET) {
+            return false;
+        }
+        self.quiet = Some(now);
+        last.is_some()
     }
 
     fn may_ask(&mut self, now: Instant) -> bool {
@@ -822,34 +1480,15 @@ impl Order {
     }
 }
 
-/// Sends the pictures of a stream to one device, each on a QUIC stream of its own.
-async fn send_pictures(net: Net, call: Tag, by: Tag, r: Route, mut take: mpsc::Receiver<(u8, bool, Bytes)>) {
-    while let Some((level, key, b)) = take.recv().await {
-        let (next, to) = match r.path {
-            Path::Direct => (r.to, To::You),
-            Path::Via(d) => (d, To::Device(tag(&r.to))),
-            Path::Host(d) => (d, To::Everyone),
-        };
-        let Some(l) = net.link(&next) else { continue };
-        // Pictures never go over a public relay.
-        let about = pack(&About { call, by, level, key, to });
-        let send = async {
-            let mut s = l.stream(&about, VIDEO).await?;
-            s.write_all(&b).await.map_err(std::io::Error::other)?;
-            let _ = s.finish();
-            Ok::<_, warble_net::Error>(())
-        };
-        // A picture that takes this long would only show the past.
-        let _ = tokio::time::timeout(Duration::from_millis(400), send).await;
-        // Once the line fills up, it is better to send less than to make the voices wait.
-        while l.delay() > Duration::from_millis(80) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
+#[cfg(test)]
+mod many;
 
 #[cfg(test)]
 mod tests {
+    use warble_crypto::hybrid::{Key, Seed};
+    use warble_crypto::random;
+    use warble_net::{Event, Finder, Here, Options, Peer};
+
     use super::*;
 
     #[test]
@@ -860,6 +1499,102 @@ mod tests {
         assert_eq!(read_head(&b[..5]), None);
         let f = Frame { level: 2, seq: 9, key: true, codec: 1, size: (1920, 1080), at: 5, data: vec![1, 2, 3] };
         assert_eq!(Frame::read(&f.write()), Some(f));
+    }
+
+    #[test]
+    fn silence_is_no_loss() {
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut e = Ear::new(Hash([1; 48]));
+        // Three sentences with pauses between them.
+        for (from, to) in [(1000, 1040), (1060, 1100), (1900, 1950)] {
+            (from..=to).for_each(|n| e.take(n, 1, n == to));
+        }
+        assert_eq!((e.got, e.lost), (133, 0));
+        assert_eq!(e.judge(false, later), Some(0));
+        assert_eq!(e.judge(false, later), None, "there is nothing new");
+        // Every fifth one gets lost, and two come in the wrong order.
+        for n in (2000..2100).filter(|n| n % 5 != 3) {
+            e.take(
+                if n == 2020 {
+                    2021
+                } else if n == 2021 {
+                    2020
+                } else {
+                    n
+                },
+                1,
+                false,
+            );
+        }
+        assert!((18..=20).contains(&e.lost), "{}", e.lost);
+        assert_eq!(e.judge(false, later + Duration::from_secs(3)), Some(2));
+        // Light packets hold two units.
+        (0..100).for_each(|n| e.take(2100 + n * 2, 2, false));
+        assert_eq!(e.lost, 0);
+    }
+
+    #[test]
+    fn a_host_picks_for_each_listener() {
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| Hash([n; 48]));
+        let call = [9; 8];
+        let hears = HashMap::from([(tag(&a), [vec![b, c, d], vec![b]])]);
+        let mut s = State { fans: vec![Fan { call, hears }], ..State::default() };
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, c, d]);
+        s.wishes.insert((c, tag(&a)), 2);
+        // Nothing smaller comes yet, so it still gets what there is.
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, c, d]);
+        assert_eq!(s.listeners(call, &a, 0, 2), [c]);
+        assert_eq!(s.listeners(call, &a, 0, 0), [b, d]);
+        assert_eq!(s.listeners(call, &a, 1, 0), [b]);
+        // Nobody hears someone who isn't in the call, a kind that doesn't exist, or another call.
+        assert!(s.listeners(call, &b, 0, 0).is_empty());
+        assert!(s.listeners(call, &a, 7, 0).is_empty());
+        assert!(s.listeners([8; 8], &a, 0, 0).is_empty());
+    }
+
+    /// The one who shares may not know yet who hosts the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_go_straight() {
+        let dev = async || {
+            let (secret, device) = (random::<32>(), Hash(random()));
+            let key = Key::from_seed(&Seed::new());
+            let address = warble_net::address_of(&secret);
+            let ties = Finder::new(&secret, b"").ties(&device, b"", None, false);
+            let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
+            let o = Options { address: secret, device, key, port: 0, outside: false };
+            let (net, inc) = Net::start(o).await.unwrap();
+            (net, inc, peer)
+        };
+        let ((a, mut to_a, pa), (b, _to_b, pb)) = (dev().await, dev().await);
+        a.set_peers(vec![pb.clone()]);
+        b.set_peers(vec![pa.clone()]);
+        let here = Here { direct: vec![([127, 0, 0, 1], b.port()).into()], relays: vec![] };
+        a.hint(&pb.device, here);
+        let wait = Duration::from_secs(20);
+        while tokio::time::timeout(wait, to_a.events.recv()).await.unwrap().is_some_and(|e| !matches!(e, Event::Up(_)))
+        {
+        }
+        let start = Instant::now();
+        while b.link(&pa.device).is_none() {
+            assert!(start.elapsed() < wait);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let hub = Hub::default();
+        hub.start(pb.device, b);
+        let base = Base { epoch: 1, key: random::<32>().into() };
+        hub.set_call(Hash([9; 48]), 0, base, HashMap::from([(0, pb.device), (1, pa.device)]), false, false);
+        hub.set_routes(vec![Route {
+            to: pa.device,
+            path: Path::Host(Hash([7; 48])),
+            between: vec![],
+            voice: true,
+            room: false,
+            hears: [true; 3],
+            shown: true,
+        }]);
+        hub.broken(&pa.device);
+        let (from, b) = tokio::time::timeout(wait, to_a.packets.recv()).await.unwrap().unwrap();
+        assert_eq!((from, &b[..9]), (pb.device, &[&[KEY][..], &tag(&pb.device)].concat()[..]));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use warble_ui::Picture;
 
-use crate::app::{App, Place, Usage, dm};
+use crate::app::{App, Place, Usage, Used, dm};
 use crate::model::{
     Art, Att, Bot, Chat, Choice, Command, Device, Emoji, File, Have, Id, Invite, Kind, Knock, Link, ME, Msg, MyBot,
     Notice, Notify, Param, Person, Portrait, Question, Role, Room, Shareable, Source, Stream, Wait,
@@ -58,7 +58,7 @@ fn emoji(name: &str) -> Emoji {
         "blackcat" => preset_picture("cat").unwrap_or_else(|| scene("sea")),
         _ => preset_picture("shroom").unwrap_or_else(|| scene("sea")),
     };
-    Emoji { name: name.into(), picture, by: "alice".into() }
+    Emoji { name: name.into(), picture }
 }
 
 struct Who(&'static str, &'static str, &'static str, &'static str, u32, &'static str);
@@ -249,7 +249,7 @@ fn rooms(a: &mut App) {
         ("tide".into(), room("Low Tide Raiders", "waves", &tide, &[("", &[])])),
     ];
     if let Some(r) = a.room_mut("tide") {
-        r.notify = Notify::Nothing;
+        (r.notify, r.muted) = (Notify::Nothing, true);
     }
     let codes = [
         ("owls", "48213 90577 16604 33958 71240 05836"),
@@ -393,6 +393,7 @@ fn chats(a: &mut App) {
         text: "Slow Lantern".into(),
         still: Some(scene("camp")),
         length: Some(872.0),
+        plays: true,
     };
     let watch = "Watch this first, it is a good run through\nhttps://youtube.com/watch?v=big-box-rules";
     let dice = vec![
@@ -492,6 +493,8 @@ pub fn stream(title: &str, of: &str, quality: &str, sound: bool, watched_by: &[&
         steps: crate::demo::steps(quality),
         sound,
         watched_by: ids(watched_by),
+        far: false,
+        small: false,
         video: None,
         still: Some(scene(of)),
     }
@@ -509,8 +512,8 @@ fn you(a: &mut App) {
     };
     a.devices = vec![
         device("d1", "Desk PC", "Windows 11", "monitor", "this device"),
-        device("d2", "Travel laptop", "macOS 15", "laptop", "Online now"),
-        device("d3", "Old laptop", "Linux", "laptop", "Last seen 94 days ago"),
+        device("d2", "Travel laptop", "macOS 26", "laptop", "online now"),
+        device("d3", "Old laptop", "Linux", "laptop", "last seen 94 days ago"),
     ];
     a.my_face = Portrait::Preset("peak");
     a.seed = SEED.split(' ').map(str::to_owned).collect();
@@ -527,7 +530,9 @@ fn you(a: &mut App) {
     a.system = "Windows 11".into();
     a.history_size = 640_000_000;
     let mb = 1_000_000;
-    let part = |l: &[(&str, u64)]| l.iter().map(|(w, n)| ((*w).into(), *n)).collect();
+    let part = |l: &[(&str, u64)]| {
+        l.iter().map(|(w, n)| ((*w).into(), Used { all: *n, others: if *w == ME { 0 } else { *n } })).collect()
+    };
     a.usage = Usage {
         total: 6_200 * mb,
         free: 118_000 * mb,
@@ -549,6 +554,7 @@ fn you(a: &mut App) {
         title: title.into(),
         about: about.into(),
         still: Some(scene(of)),
+        gone: false,
     };
     a.sources = vec![
         source("1", Source::Game, "The Lantern Coast", "Running now", "sea"),
@@ -600,6 +606,7 @@ pub fn rush() -> Question {
             choice("Maybe", &["dave"]),
             choice("Can’t make it", &[]),
         ],
+        open: true,
         voice: Some("owls".into()),
         ..Question::default()
     }
@@ -646,6 +653,7 @@ impl Screen {
         if !self.app.wishes.is_empty() {
             let mut c = warble_ui::Cx::default();
             self.app.grant_wishes(&mut c);
+            self.stage.wish(&mut self.app, c.asks);
             self.stage.show(&mut self.app, |a| view(a));
         }
     }
@@ -669,8 +677,13 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
     let app = if dark { boards::dark(app) } else { app };
     let view: fn(&App) -> warble_ui::El<App> = match name {
         "grid" | "focus" => |a| crate::view::frame(a).kid(crate::view::streams::window(a, false)),
-        "popped" => |a| crate::view::frame(a).kid(crate::view::streams::pop(a, &"bob".into())),
+        "popped" => |a| {
+            let menu = crate::view::menus(a, "pop bob");
+            let e = crate::view::frame(a).css("background:none");
+            e.kid(crate::view::streams::pop(a, &"bob".into())).kid(menu)
+        },
         "full" => |a| crate::view::frame(a).kid(crate::view::streams::full(a)),
+        "ringgame" => |a| crate::view::frame(a).css("background:none").kid(crate::view::dialogs::ring_alone(a)),
         _ => crate::view::main,
     };
     let mut s = Screen::new(app, size, view);
@@ -690,6 +703,24 @@ pub fn screen(name: &str, size: (f32, f32), dark: bool) -> Option<Screen> {
     }
     s.show();
     Some(s)
+}
+
+/// Says what a copy of a data folder holds. See [`warble_core::look`].
+pub fn look(
+    folder: &std::path::Path,
+    save: Option<&std::path::Path>,
+    with: Option<&std::path::Path>,
+) -> Result<String, String> {
+    if !folder.join("warble.db").exists() {
+        return Err(format!("there is no warble.db in {}", folder.display()));
+    }
+    let key = crate::os::secret::key(folder).map_err(|e| format!("there is no key: {e:?}"))?;
+    if let Some(p) = save {
+        let all = warble_core::look::changes(folder, &key).map_err(|e| e.to_string())?;
+        std::fs::write(p, all).map_err(|e| e.to_string())?;
+    }
+    let others = with.map(std::fs::read).transpose().map_err(|e| e.to_string())?;
+    warble_core::look::look(folder, &key, others.as_deref()).map_err(|e| e.to_string())
 }
 
 /// Saves pictures of the states with these names, or of all of them.
@@ -714,6 +745,7 @@ pub fn pictures(folder: &std::path::Path, names: &[String]) -> Result<(), String
         }
         let usual = match n.as_str() {
             "popped" => (440.0, 248.0),
+            "ringgame" => crate::view::dialogs::RING,
             "grid" | "focus" => (1040.0, 640.0),
             _ => (1440.0, 900.0),
         };

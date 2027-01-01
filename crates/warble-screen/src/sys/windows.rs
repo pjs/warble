@@ -33,12 +33,12 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use crate::find::{Found, Kind, STILL, fills_screens, is_game_path};
-use crate::picture::Slot;
+use crate::find::{Found, Kind, STILL, What, fills_screens, is_game_path};
+use crate::picture::{Slot, Took};
 use crate::share::Hear;
 use crate::{Res, Shot, say};
 
-pub use super::media::encoder;
+pub use super::media::{encoder, has_media_foundation};
 
 pub fn system_picks() -> bool {
     false
@@ -54,6 +54,20 @@ pub fn allowed() -> bool {
 
 fn hwnd(w: &Window) -> HWND {
     HWND(w.as_raw_hwnd())
+}
+
+/// The program behind a window. The windows of store apps belong to a program of Windows, and the app draws in another one
+/// inside of it.
+fn program_of(w: &Window) -> Option<u32> {
+    let own = w.process_id().ok()?;
+    let mut inner = 0;
+    // SAFETY: both only look at the windows.
+    unsafe {
+        if let Ok(i) = wm::FindWindowExW(Some(hwnd(w)), None, windows::core::w!("Windows.UI.Core.CoreWindow"), None) {
+            wm::GetWindowThreadProcessId(i, Some(&raw mut inner));
+        }
+    }
+    Some(if inner == 0 { own } else { inner })
 }
 
 /// Where the program of a window is.
@@ -86,7 +100,7 @@ pub fn list() -> Res<Vec<Found>> {
     let mut all = vec![];
     let own = std::process::id();
     for w in Window::enumerate().map_err(say("windows"))? {
-        let (Ok(title), Ok(pid)) = (w.title(), w.process_id()) else { continue };
+        let (Ok(title), Some(pid)) = (w.title(), program_of(&w)) else { continue };
         let (Ok(width), Ok(height)) = (w.width(), w.height()) else { continue };
         // SAFETY: it only looks at the window.
         let small = unsafe { wm::IsIconic(hwnd(&w)) }.as_bool();
@@ -94,7 +108,9 @@ pub fn list() -> Res<Vec<Found>> {
             continue;
         }
         let path = path_of(pid).unwrap_or_default();
-        let app = path.rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe").to_string();
+        let app = path.rsplit('\\').next().unwrap_or_default().trim_end_matches(".exe");
+        // The settings of Windows are such an app, and nobody knows them by the name of their program.
+        let app = if app == "SystemSettings" { String::new() } else { app.to_string() };
         if app == "TextInputHost" || app == "explorer" && title == "Program Manager" {
             continue;
         }
@@ -106,7 +122,10 @@ pub fn list() -> Res<Vec<Found>> {
             title,
             app,
             size,
-            still: still(Some(hwnd(&w)), (0, 0), size),
+            still: match still(Some(hwnd(&w)), (0, 0), size) {
+                Some(s) if !is_black(&s) => Some(s),
+                _ => seen(w).filter(|s| !is_black(s)),
+            },
         });
     }
     for m in Monitor::enumerate().map_err(say("screens"))? {
@@ -128,13 +147,20 @@ pub fn list() -> Res<Vec<Found>> {
     Ok(all)
 }
 
-/// Windows keeps some windows of its store apps ready without showing them.
+/// Windows keeps some windows of its store apps ready without showing them. Others lie over the whole screen for something
+/// that they draw now and then, and let every click through, or don't want to be seen in recordings.
 fn is_hidden(w: &Window) -> bool {
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     let mut hidden = 0u32;
     // SAFETY: the attribute is one number of four bytes.
     let r = unsafe { DwmGetWindowAttribute(hwnd(w), DWMWA_CLOAKED, (&raw mut hidden).cast(), 4) };
-    r.is_ok() && hidden != 0
+    let mut kept_out = 0u32;
+    // SAFETY: both only look at the window.
+    let (over, _) = unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd(w), wm::GWL_EXSTYLE) as u32;
+        (style & wm::WS_EX_TRANSPARENT.0 != 0, wm::GetWindowDisplayAffinity(hwnd(w), &raw mut kept_out))
+    };
+    r.is_ok() && hidden != 0 || over || kept_out != 0
 }
 
 /// What a window or a part of the desktop shows now.
@@ -174,6 +200,23 @@ fn still(window: Option<HWND>, at: (i32, i32), (width, height): (u32, u32)) -> O
     };
     let s = Shot { width, height, stride: width * 4, red_first: false, data };
     ok.then(|| s.small(STILL.0, STILL.1)).flatten()
+}
+
+/// Some windows give the graphics card all of their work, and only black when they are asked to draw themselves. Those of
+/// programs that run as administrator don't even get the question. The capture itself sees them all.
+fn seen(w: Window) -> Option<Shot> {
+    let slot = Arc::new(Slot::default());
+    let watching = watch(w, None, false, &slot).ok()?;
+    let got = slot.take(Duration::from_millis(800));
+    drop(watching);
+    match got {
+        Took::Shot(s) => s.small(STILL.0, STILL.1),
+        _ => None,
+    }
+}
+
+fn is_black(s: &Shot) -> bool {
+    s.data.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c < 8))
 }
 
 struct Grab {
@@ -301,7 +344,7 @@ impl Drop for Watching {
     }
 }
 
-fn watch<T>(item: T, white: Option<f32>, slot: &Arc<Slot>) -> Res<Watching>
+fn watch<T>(item: T, white: Option<f32>, cursor: bool, slot: &Arc<Slot>) -> Res<Watching>
 where
     T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static,
 {
@@ -309,11 +352,12 @@ where
     let plain = GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
     let often = GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false);
     let border = if plain { DrawBorderSettings::WithoutBorder } else { DrawBorderSettings::Default };
+    let cursor = if cursor { CursorCaptureSettings::WithCursor } else { CursorCaptureSettings::WithoutCursor };
     let mut last = String::new();
     for border in [border, DrawBorderSettings::Default] {
         let s = Settings::new(
             item.clone(),
-            CursorCaptureSettings::Default,
+            cursor,
             border,
             SecondaryWindowSettings::Default,
             if often {
@@ -333,19 +377,21 @@ where
     Err(last)
 }
 
-pub fn start(id: &str, _: Kind, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
-    let (kind, n) = id.split_once(':').ok_or("no such window")?;
+pub fn start(what: &What, slot: Arc<Slot>, hear: Hear) -> Res<Box<dyn Send>> {
+    let (kind, n) = what.id.split_once(':').ok_or("no such window")?;
     let n: usize = n.parse().map_err(|_| "no such window")?;
     let own = std::process::id();
     let (video, pid, only) = if kind == "w" {
         let w = Window::from_raw_hwnd(n as *mut c_void);
-        let pid = w.process_id().map_err(say("the window"))?;
+        let pid = program_of(&w).ok_or("the window is gone")?;
         // SAFETY: it only looks where the window is.
         let m = unsafe { gdi::MonitorFromWindow(hwnd(&w), gdi::MONITOR_DEFAULTTONEAREST) };
-        (watch(w, hdr(m), &slot)?, pid, true)
+        // SAFETY: it only looks at the window, and one that is gone counts as not minimized.
+        slot.tell_small(move || unsafe { wm::IsIconic(HWND(n as *mut c_void)) }.as_bool());
+        (watch(w, hdr(m), what.cursor, &slot)?, pid, true)
     } else {
         let m = Monitor::from_raw_hmonitor(n as *mut c_void);
-        (watch(m, hdr(gdi::HMONITOR(n as *mut c_void)), &slot)?, own, false)
+        (watch(m, hdr(gdi::HMONITOR(n as *mut c_void)), what.cursor, &slot)?, own, false)
     };
     let sound = listen(pid, only, hear).map_err(|e| tracing::warn!("no sound: {e}")).ok();
     Ok(Box::new((video, sound)))

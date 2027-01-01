@@ -13,6 +13,42 @@ pub type Id = Arc<str>;
 /// The id of the person whose app this is.
 pub const ME: &str = "me";
 
+/// One of the three buttons of a window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// Which of them a window has on Linux, on the left and on the right.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Buttons(pub Vec<Button>, pub Vec<Button>);
+
+impl Default for Buttons {
+    fn default() -> Self {
+        Self(vec![], vec![Button::Minimize, Button::Maximize, Button::Close])
+    }
+}
+
+impl Buttons {
+    /// Reads how GNOME writes it, like `appmenu:minimize,close`.
+    #[cfg(any(target_os = "linux", test, feature = "demo"))]
+    pub fn read(s: &str) -> Self {
+        let side = |s: &str| {
+            let one = |s: &str| match s.trim() {
+                "minimize" => Some(Button::Minimize),
+                "maximize" => Some(Button::Maximize),
+                "close" => Some(Button::Close),
+                _ => None,
+            };
+            s.split(',').filter_map(one).collect()
+        };
+        let (left, right) = s.split_once(':').unwrap_or((s, ""));
+        Self(side(left), side(right))
+    }
+}
+
 /// The picture that stands for a person or a room.
 #[derive(Clone, Default)]
 pub enum Art {
@@ -64,6 +100,8 @@ pub struct Shareable {
     pub title: String,
     pub about: String,
     pub still: Option<Picture>,
+    /// It has closed since the list was opened.
+    pub gone: bool,
 }
 
 /// An invite link that still works.
@@ -173,6 +211,10 @@ pub struct Stream {
     pub steps: Vec<String>,
     pub sound: bool,
     pub watched_by: Vec<Id>,
+    /// Only a public relay leads to them, so no picture comes.
+    pub far: bool,
+    /// The window that is shared is minimized, so its picture stands still.
+    pub small: bool,
     pub video: Option<Arc<dyn Video>>,
     /// Stands in for the video while there is none.
     pub still: Option<Picture>,
@@ -194,6 +236,8 @@ pub struct Person {
     pub verified: bool,
     pub fresh: bool,
     pub blocked: bool,
+    /// They go on with a new identity, which is blocked as well.
+    pub renewed: bool,
     /// You muted them for yourself.
     pub hush: bool,
     pub volume: u32,
@@ -223,6 +267,7 @@ impl Default for Person {
             verified: false,
             fresh: false,
             blocked: false,
+            renewed: false,
             hush: false,
             volume: 100,
             asked: false,
@@ -266,7 +311,6 @@ pub struct Knock {
 pub struct Emoji {
     pub name: String,
     pub picture: Picture,
-    pub by: Id,
 }
 
 #[derive(Clone)]
@@ -276,11 +320,17 @@ pub struct Room {
     pub members: Vec<(Id, Role)>,
     /// Your name in this room, if it is a different one.
     pub nick: String,
-    /// The names and pictures others go by only here.
+    /// Your picture in this room, if it is a different one.
+    pub face: Option<Portrait>,
+    /// The names and pictures people go by only here. Without a name, it is their usual one.
     pub nicks: Vec<(Id, String, Option<Art>)>,
     pub notify: Notify,
+    /// Nothing is wanted from this very room, whatever counts for the others.
+    pub muted: bool,
     /// Who is in voice: the room itself first, with no name, then its side rooms.
     pub voice: Vec<(Id, Vec<Id>)>,
+    /// Who has the keys of its call without being in voice, mostly to watch a stream.
+    pub watchers: Vec<Id>,
     pub knocks: Vec<Knock>,
     /// Who removed you, once you are out.
     pub out: Option<Id>,
@@ -308,9 +358,12 @@ impl Default for Room {
             art: Art::Letter,
             members: Vec::new(),
             nick: String::new(),
+            face: None,
             nicks: Vec::new(),
             notify: Notify::Mentions,
+            muted: false,
             voice: vec![("".into(), Vec::new())],
+            watchers: Vec::new(),
             knocks: Vec::new(),
             out: None,
             offer: None,
@@ -352,6 +405,8 @@ pub enum Wait {
     /// Anyone in the room, because nobody else is around.
     Anyone,
     Person(Id),
+    /// Others there have a version of Warble that doesn't fit this one.
+    Versions,
 }
 
 /// Where a file is.
@@ -383,11 +438,27 @@ pub struct File {
     pub length: Option<f64>,
 }
 
-/// A clip that is playing in the chat.
+/// A clip or a sound that is playing in the chat.
 #[derive(Clone, Default)]
 pub struct Play {
+    pub chat: Id,
     pub at: f64,
+    pub paused: bool,
+    /// Where to go on, as soon as the slider has rested there since then.
+    pub jump: Option<(f64, f64)>,
     pub video: Option<Arc<dyn Video>>,
+}
+
+/// A video from a site that plays in the chat. There is only one at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tube {
+    pub chat: Id,
+    /// The message, and which of its files.
+    pub key: (Id, usize),
+    /// It has something to show.
+    pub ready: bool,
+    /// It fills the screen.
+    pub full: bool,
 }
 
 /// What a link leads to, fetched by whoever sent it.
@@ -399,6 +470,8 @@ pub struct Link {
     pub text: String,
     pub still: Option<Picture>,
     pub length: Option<f64>,
+    /// Whether Warble has a player for it.
+    pub plays: bool,
 }
 
 /// One answer people can pick, and who did.
@@ -420,8 +493,12 @@ pub struct Question {
     pub draft: Vec<String>,
     /// What you answered.
     pub sent: Option<Vec<String>>,
+    /// The same, while you change it.
+    pub was: Option<Vec<String>>,
     /// Nobody else sees the question.
     pub only: bool,
+    /// Everyone sees who answered what. Otherwise, only the bot does.
+    pub open: bool,
     /// Why it no longer takes answers.
     pub closed: Option<String>,
     pub won: Option<usize>,
@@ -475,6 +552,16 @@ pub enum Notice {
     Owner {
         who: Id,
     },
+    /// While the room was split, `by` removed these people or gave them another role, and that no longer counts.
+    Overruled {
+        who: Vec<Id>,
+        by: Id,
+        role: bool,
+    },
+    /// A device of theirs sent two different things as one.
+    TwoWays {
+        who: Id,
+    },
     /// A call that ended, and how long it was in seconds.
     Call {
         who: Id,
@@ -483,6 +570,14 @@ pub enum Notice {
     Missed {
         who: Id,
         out: bool,
+    },
+    /// Someone called you, and you turned it down.
+    TurnedDown {
+        who: Id,
+    },
+    /// You called someone, and hung up before they answered.
+    Called {
+        who: Id,
     },
     /// The start of the room.
     Made {
@@ -530,12 +625,20 @@ impl Default for Msg {
 }
 
 /// Something you have put in the message box and not sent yet.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Pending {
     pub name: String,
     pub size: u64,
     pub path: std::path::PathBuf,
     pub picture: Option<Picture>,
+}
+
+/// What was in a message box.
+#[derive(Clone, Debug, Default)]
+pub struct Unsent {
+    pub draft: String,
+    pub files: Vec<Pending>,
+    pub reply: Option<Id>,
 }
 
 /// A conversation.
@@ -545,6 +648,12 @@ pub struct Chat {
     /// Messages that name you.
     pub at: u32,
     pub msgs: Vec<Msg>,
+    /// Older ones are there, but not loaded.
+    pub more: bool,
+    /// Newer ones are there, but not loaded.
+    pub later: bool,
+    /// More of them were asked for and haven't come yet.
+    pub asked: bool,
     /// The first message you had not read when you last looked.
     pub new: Option<Id>,
     /// Older messages that came in late: how many, from whom, and the first of them.
@@ -553,13 +662,32 @@ pub struct Chat {
     pub draft: String,
     pub files: Vec<Pending>,
     pub reply: Option<Id>,
+    /// The message you are changing, and its text.
+    pub edit: Option<(Id, String)>,
+    /// You jumped to the late messages that begin with this one, so they aren't offered again.
+    pub jumped: Option<Id>,
     /// Someone has been flooding this room.
     pub flood: Option<Id>,
+    /// You know about this one, and don't mind.
+    pub ignored: Option<Id>,
     /// Who still runs a Warble that is too old for this room.
     pub old: Option<Id>,
+    /// It needs a newer Warble than this one.
+    pub moved: bool,
 }
 
 impl Chat {
+    /// Puts something that couldn't be said back into the message box, before what was typed since.
+    pub fn take_back(&mut self, was: Unsent) {
+        if self.draft.is_empty() {
+            self.draft = was.draft;
+        } else if !was.draft.is_empty() {
+            self.draft = format!("{}\n{}", was.draft, self.draft);
+        }
+        self.files.splice(..0, was.files);
+        self.reply = self.reply.take().or(was.reply);
+    }
+
     pub fn has_words(&self) -> bool {
         self.msgs.iter().any(|m| m.notice.is_none())
     }

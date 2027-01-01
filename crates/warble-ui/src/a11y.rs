@@ -4,13 +4,15 @@
 //! Describes the screen to screen readers, and does what they ask.
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Live, Node as Told, NodeId, Rect as Bounds, Role, TextDirection, TextPosition,
-    TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, AriaCurrent, HasPopup, Invalid, Live, Node as Told, NodeId, Rect as Bounds,
+    Role, TextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 
 use crate::cx::Cx;
 use crate::el::{Body, On};
-use crate::tree::{Node, flag};
+use crate::geom::Rect;
+use crate::style::Display;
+use crate::tree::{NONE, Node, flag};
 use crate::ui::Ui;
 
 const ROOT: NodeId = NodeId(1);
@@ -19,10 +21,12 @@ fn role<S>(n: &Node<S>) -> Role {
     if let Some(r) = n.attr("role") {
         return match r {
             "alert" => Role::Alert,
+            "alertdialog" => Role::AlertDialog,
             "button" => Role::Button,
             "checkbox" => Role::CheckBox,
             "dialog" => Role::Dialog,
             "group" => Role::Group,
+            "heading" => Role::Heading,
             "img" => Role::Image,
             "link" => Role::Link,
             "list" => Role::List,
@@ -52,9 +56,11 @@ fn role<S>(n: &Node<S>) -> Role {
         ("button", _) => Role::Button,
         ("nav", _) => Role::Navigation,
         ("main", _) => Role::Main,
+        ("article", _) => Role::Article,
         ("header", _) => Role::Header,
         ("h1" | "h2" | "h3", _) => Role::Heading,
-        ("p", _) => Role::Paragraph,
+        // As a paragraph, it would be silent on Linux.
+        ("p", _) => Role::Label,
         (_, Body::Slider { .. }) => Role::Slider,
         (_, Body::Field(f)) if f.secret => Role::PasswordInput,
         (_, Body::Field(f)) if f.multiline => Role::MultilineTextInput,
@@ -64,8 +70,49 @@ fn role<S>(n: &Node<S>) -> Role {
     }
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+
+/// What is said so far, while going over the screen.
+struct Out {
+    scale: f64,
+    nodes: Vec<(NodeId, Told)>,
+}
+
+/// Words that belong together, such as those of a line with a bold one in the middle.
+#[derive(Default)]
+struct Said {
+    id: u64,
+    text: String,
+    rect: Rect,
+}
+
+impl Out {
+    fn bounds(&self, r: Rect) -> Bounds {
+        let k = |v: f32| f64::from(v) * self.scale;
+        Bounds::new(k(r.x), k(r.y), k(r.right()), k(r.bottom()))
+    }
+
+    /// Ends the words that were gathered.
+    fn end(&mut self, said: &mut Said, up: &mut Vec<NodeId>) {
+        let said = std::mem::take(said);
+        let text = said.text.trim();
+        if !text.is_empty() {
+            let mut t = Told::new(Role::Label);
+            t.set_value(text);
+            t.set_bounds(self.bounds(said.rect));
+            self.nodes.push((NodeId(said.id), t));
+            up.push(NodeId(said.id));
+        }
+    }
+
+    fn node(&mut self, id: NodeId) -> Option<&mut Told> {
+        self.nodes.iter_mut().rev().find(|(i, _)| *i == id).map(|(_, n)| n)
+    }
+}
+
 impl<S> Ui<S> {
-    fn words(&self, i: usize, out: &mut String) {
+    /// The words of an element, if need be without those on buttons.
+    pub fn words(&self, i: usize, buttons: bool, out: &mut String) {
         let n = &self.tree.nodes[i];
         if n.attr("aria-hidden").is_some() {
             return;
@@ -75,26 +122,37 @@ impl<S> Ui<S> {
         } else if let Some(l) = n.attr("aria-label") {
             out.push_str(l);
         } else {
-            for &k in &n.kids {
-                if !out.is_empty() && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-                self.words(k as usize, out);
+            self.words_in(i, buttons, out);
+        }
+    }
+
+    fn words_in(&self, i: usize, buttons: bool, out: &mut String) {
+        let mut apart = false;
+        for &k in &self.tree.nodes[i].kids {
+            if !buttons && self.tree.nodes[k as usize].tag == "button" {
+                continue;
             }
+            let flows = self.flows(k as usize);
+            if !out.is_empty() && !out.ends_with(' ') && (apart || !flows) {
+                out.push(' ');
+            }
+            apart = !flows;
+            self.words(k as usize, buttons, out);
         }
     }
 
     /// Everything on the screen, the way a screen reader wants it.
     pub fn told(&self, name: &str, scale: f64) -> TreeUpdate {
-        let mut nodes = Vec::new();
+        let mut out = Out { scale, nodes: vec![] };
         let mut root = Told::new(Role::Window);
         root.set_label(name);
         root.set_bounds(Bounds::new(0.0, 0.0, f64::from(self.size.0) * scale, f64::from(self.size.1) * scale));
         if !self.tree.nodes.is_empty() {
             let mut kids = Vec::new();
-            self.tell_node(0, scale, &mut nodes, &mut kids, false);
+            self.tell_all(&[0], &mut out, &mut kids, false);
             root.set_children(kids);
         }
+        let mut nodes = out.nodes;
         nodes.push((ROOT, root));
         let focus = self.focus.filter(|f| nodes.iter().any(|(id, _)| id.0 == *f)).map_or(ROOT, NodeId);
         TreeUpdate {
@@ -105,36 +163,98 @@ impl<S> Ui<S> {
         }
     }
 
-    fn tell_node(&self, i: usize, scale: f64, nodes: &mut Vec<(NodeId, Told)>, up: &mut Vec<NodeId>, whole: bool) {
+    /// Elements next to each other, with the words between them.
+    fn tell_all(&self, kids: &[u32], out: &mut Out, up: &mut Vec<NodeId>, whole: bool) {
+        let mut said = Said::default();
+        for k in self.bottom_up(kids) {
+            self.tell_node(k as usize, out, up, &mut said, whole);
+        }
+        out.end(&mut said, up);
+    }
+
+    /// Whoever asks what is at a place gets the last one there, so what lies over something that follows has to come after
+    /// it. Everything else stays in the order it is read in.
+    fn bottom_up(&self, kids: &[u32]) -> Vec<u32> {
+        let nodes = &self.tree.nodes;
+        let z = |k: &u32| nodes[*k as usize].style.z.unwrap_or(0);
+        let mut kids = kids.to_vec();
+        let covers = |a: &u32, b: &u32| {
+            let both = nodes[*a as usize].rect.cross(&nodes[*b as usize].rect);
+            z(a) > z(b) && both.w > 1.0 && both.h > 1.0
+        };
+        let mut above = kids.iter().enumerate().filter(|(_, k)| z(k) > 0);
+        if above.any(|(i, a)| kids[i + 1..].iter().any(|b| covers(a, b))) {
+            kids.sort_by_key(z);
+        }
+        kids
+    }
+
+    /// Whether an element is part of a line of text.
+    fn flows(&self, i: usize) -> bool {
+        let nodes = &self.tree.nodes;
+        let n = &nodes[i];
+        let mut over = n.parent;
+        while over != NONE && nodes[over as usize].style.display == Display::Contents {
+            over = nodes[over as usize].parent;
+        }
+        let apart = over == NONE
+            || matches!(
+                nodes[over as usize].style.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            );
+        !apart && (n.text.is_some() || n.style.display == Display::Inline)
+    }
+
+    /// With `whole`, the words are already in the name of what is around it.
+    fn tell_node(&self, i: usize, out: &mut Out, up: &mut Vec<NodeId>, said: &mut Said, whole: bool) {
         let n = &self.tree.nodes[i];
-        if n.attr("aria-hidden").is_some() || n.has(flag::INERT) || !n.seen {
+        let loose = matches!(n.style.display, Display::Contents | Display::Inline);
+        let hidden = n.attr("aria-hidden").is_some() || n.has(flag::INERT) || n.style.display == Display::None;
+        if n.text.is_none() && (hidden || !n.style.visible || !(n.seen || loose)) {
             return;
         }
-        let r = n.rect;
-        let k = |v: f32| f64::from(v) * scale;
-        let bounds = Bounds::new(k(r.x), k(r.y), k(r.right()), k(r.bottom()));
+        let flows = self.flows(i);
+        if !flows && n.style.display != Display::Contents {
+            out.end(said, up);
+        }
         if let Some(text) = &n.text {
-            if whole || text.trim().is_empty() {
+            if whole {
                 return;
             }
-            let mut t = Told::new(Role::Label);
-            t.set_value(text.to_string());
-            t.set_bounds(bounds);
-            nodes.push((NodeId(n.id), t));
-            up.push(NodeId(n.id));
+            if said.id == 0 {
+                let mut over = i;
+                while !self.tree.nodes[over].seen && self.tree.nodes[over].parent != NONE {
+                    over = self.tree.nodes[over].parent as usize;
+                }
+                (said.id, said.rect) = (n.id, self.in_sight(over));
+            }
+            said.text.push_str(text);
+            if !flows {
+                out.end(said, up);
+            }
             return;
         }
         let role = role(n);
         let plain = role == Role::GenericContainer && n.attr("aria-label").is_none() && !n.takes_focus();
         if plain {
             // Boxes that only hold others are left out.
-            for &c in &n.kids {
-                self.tell_node(c as usize, scale, nodes, up, whole);
+            if flows || n.style.display == Display::Contents {
+                for &c in &n.kids {
+                    self.tell_node(c as usize, out, up, said, whole);
+                }
+            } else {
+                self.tell_all(&n.kids, out, up, whole);
             }
             return;
         }
-        let mut t = Told::new(role);
-        t.set_bounds(bounds);
+        out.end(said, up);
+        let opens = n.attr("aria-haspopup").is_some();
+        // On a Mac, only this one says that it opens a menu.
+        let mut t = Told::new(if MAC && opens && role == Role::Button { Role::ComboBox } else { role });
+        t.set_bounds(out.bounds(self.in_sight(i)));
+        if opens {
+            t.set_has_popup(HasPopup::Menu);
+        }
         let named = matches!(
             role,
             Role::Button
@@ -148,23 +268,19 @@ impl<S> Ui<S> {
                 | Role::Tab
                 | Role::ListBoxOption
                 | Role::Heading
-                | Role::Paragraph
+                | Role::Label
+                | Role::Article
         );
         let label = n.attr("aria-label").map(str::to_owned).or_else(|| {
             named.then(|| {
                 let mut s = String::new();
-                for &c in &n.kids {
-                    if !s.is_empty() && !s.ends_with(' ') {
-                        s.push(' ');
-                    }
-                    self.words(c as usize, &mut s);
-                }
+                self.words_in(i, role != Role::Article, &mut s);
                 s.trim().to_owned()
             })
         });
         let label = label.filter(|l| !l.is_empty()).or_else(|| n.attr("data-tip").map(str::to_owned));
         if let Some(l) = label {
-            if role == Role::Paragraph { t.set_value(l) } else { t.set_label(l) }
+            if role == Role::Label { t.set_value(l) } else { t.set_label(l) }
         }
         if n.has(flag::DISABLED) {
             t.set_disabled();
@@ -181,11 +297,30 @@ impl<S> Ui<S> {
         if let Some(v) = n.attr("aria-pressed").or(n.attr("aria-checked")) {
             t.set_toggled(Toggled::from(v == "true"));
         }
-        if let Some(v) = n.attr("aria-selected") {
+        // Picking something from a list under a text field does it at once, so that is pressed like a button and never stays
+        // selected. The active descendant says which one the arrow keys are at.
+        if let Some(v) = n.attr("aria-selected").filter(|_| role != Role::ListBoxOption) {
             t.set_selected(v == "true");
         }
-        if let Some(v) = n.attr("aria-expanded") {
+        if let Some(v) = n.attr("aria-current") {
+            t.set_aria_current(if v == "page" { AriaCurrent::Page } else { AriaCurrent::True });
+            // A Mac doesn't hear about it otherwise.
+            if MAC && role == Role::Button {
+                t.set_toggled(Toggled::True);
+            }
+        }
+        // The focus stays in a text field while the arrow keys go through the list under it.
+        if let Some(i) = n.attr("aria-activedescendant").and_then(|id| self.by_name(id)) {
+            t.set_active_descendant(NodeId(self.tree.nodes[i].id));
+        }
+        // While a menu is open, nothing else can be reached, so whoever finds its button finds it closed. Windows has no other
+        // way to press one that says that it opens a menu.
+        if let Some(v) = n.attr("aria-expanded").or((opens && !MAC).then_some("false")) {
             t.set_expanded(v == "true");
+            t.add_action(if v == "true" { Action::Collapse } else { Action::Expand });
+        }
+        if n.attr("aria-invalid").is_some() {
+            t.set_invalid(Invalid::True);
         }
         if let Some(v) = n.attr("aria-description") {
             t.set_description(v);
@@ -194,8 +329,8 @@ impl<S> Ui<S> {
             t.set_keyboard_shortcut(v);
         }
         match role {
-            Role::Status | Role::Log => t.set_live(Live::Polite),
-            Role::Alert => t.set_live(Live::Assertive),
+            Role::Status => t.set_live(Live::Polite),
+            Role::Alert | Role::AlertDialog => t.set_live(Live::Assertive),
             Role::Dialog => t.set_modal(),
             Role::Heading => t.set_level(n.tag.as_bytes().get(1).map_or(2, |c| usize::from(c.saturating_sub(b'0')))),
             _ => {}
@@ -221,15 +356,26 @@ impl<S> Ui<S> {
                 t.add_action(Action::SetValue);
                 t.add_action(Action::ReplaceSelectedText);
                 t.add_action(Action::SetTextSelection);
-                self.tell_field(i, f.secret, scale, &mut t, nodes, &mut kids);
+                self.tell_field(i, f.secret, out.scale, &mut t, &mut out.nodes, &mut kids);
             }
             _ => {}
         }
-        for &c in &n.kids {
-            self.tell_node(c as usize, scale, nodes, &mut kids, named);
+        self.tell_all(&n.kids, out, &mut kids, named);
+        if role == Role::Log {
+            // Only the newest one is read out by itself, without the buttons in it.
+            let last = kids.last().and_then(|k| out.node(*k));
+            let inner = last.map(|t| {
+                t.set_live(Live::Polite);
+                t.children().to_vec()
+            });
+            for k in inner.unwrap_or_default() {
+                if let Some(t) = out.node(k) {
+                    t.set_live(Live::Off);
+                }
+            }
         }
         t.set_children(kids);
-        nodes.push((NodeId(n.id), t));
+        out.nodes.push((NodeId(n.id), t));
         up.push(NodeId(n.id));
     }
 
@@ -280,15 +426,26 @@ impl<S> Ui<S> {
         let cx = Cx { keyboard: true, ..self.cx(now) };
         match r.action {
             Action::Click => {
-                if self.tree.nodes[i].takes_focus() {
+                let n = &self.tree.nodes[i];
+                if n.takes_focus() && n.attr("data-keep-focus").is_none() {
                     self.set_focus(Some(id), true, state, now);
                 }
                 self.tell(i, On::Click, cx, state);
             }
+            // What opens and closes does both with a click.
+            Action::Expand | Action::Collapse => {
+                let open = self.tree.nodes[i].attr("aria-expanded") == Some("true");
+                if open != (r.action == Action::Expand) {
+                    self.tell(i, On::Click, cx, state);
+                }
+            }
             Action::ShowContextMenu => {
                 self.tell(i, On::Menu, cx, state);
             }
-            Action::Focus => self.set_focus(Some(id), true, state, now),
+            Action::Focus => {
+                self.set_focus(Some(id), true, state, now);
+                self.reveal(i, false);
+            }
             Action::Blur => self.set_focus(None, false, state, now),
             Action::ScrollIntoView => self.reveal(i, false),
             Action::SetValue | Action::ReplaceSelectedText => match &r.data {

@@ -59,6 +59,12 @@ impl Rect {
         Self { x, y, w: (r - x).max(0.0), h: (b - y).max(0.0) }
     }
 
+    /// The smallest one that holds both.
+    pub fn join(&self, o: &Self) -> Self {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Self::new(x, y, self.right().max(o.right()) - x, self.bottom().max(o.bottom()) - y)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.w <= 0.0 || self.h <= 0.0
     }

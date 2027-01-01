@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::time::timeout;
 use warble_crypto::hybrid::{Key, Seed};
 use warble_crypto::{Hash, random};
-use warble_net::{Event, Here, Incoming, MemberRelay, Net, Options, Peer, Talk, Way};
+use warble_net::{Event, Here, Incoming, Lead, MemberRelay, Net, Options, Peer, Talk, Way};
 
 struct Dev {
     net: Net,
@@ -22,7 +22,8 @@ async fn dev() -> Dev {
     let key = Key::from_seed(&Seed::new());
     let device = Hash(random());
     let address = *iroh::SecretKey::from_bytes(&secret).public().as_bytes();
-    let peer = Peer { device, key: key.public().clone(), address, dial: true };
+    let ties = warble_net::Finder::new(&secret, b"").ties(&device, b"", None, false);
+    let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
     let (net, inc) = Net::start(Options { address: secret, device, key, port: 0, outside: false }).await.unwrap();
     Dev { net, inc, peer }
 }
@@ -66,11 +67,18 @@ async fn two_devices_talk() {
     }
     lb.packet(Bytes::from_static(b"voice"));
     assert_eq!(a.inc.packets.recv().await.unwrap().1, "voice");
-    let mut s = lb.stream(b"about", 20).await.unwrap();
-    s.write_all(b"picture").await.unwrap();
-    s.finish().unwrap();
+    let come = async {
+        let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
+        (about, r.read_to_end(100).await.unwrap())
+    };
+    let (there, got) = tokio::join!(lb.fleeting(b"about", b"picture", 20, Duration::from_secs(10)), come);
+    assert_eq!((there, got), (true, (b"about".to_vec(), b"picture".to_vec())));
+    // Nobody takes this one in, and it doesn't wait for that longer than it is worth something.
+    let much = vec![0; 100_000_000];
+    assert!(!lb.fleeting(b"late", &much, 20, Duration::from_millis(200)).await);
     let (_, about, mut r) = a.inc.streams.recv().await.unwrap();
-    assert_eq!((about, r.read_to_end(100).await.unwrap()), (b"about".to_vec(), b"picture".to_vec()));
+    assert_eq!(about, b"late");
+    assert!(r.read_to_end(much.len()).await.is_err(), "the rest of it never comes");
     let mut q = la.ask(b"file?", 0).await.unwrap();
     let mut there = b.next("question", |e| if let Event::Asked(_, w, r) = e { Some((w, r)) } else { None }).await;
     assert_eq!(there.0, b"file?");
@@ -80,7 +88,31 @@ async fn two_devices_talk() {
     assert_eq!(la.way(), Way::Lan);
     // One goes offline, and the other notices.
     b.net.stop().await;
-    a.next("end", |e| matches!(e, Event::Down(_)).then_some(())).await;
+    a.next("end", |e| matches!(e, Event::Down(_, true)).then_some(())).await;
+}
+
+/// What a router made of this device's address, only the others can tell.
+#[tokio::test(flavor = "multi_thread")]
+async fn others_say_where_they_see_this_device() {
+    let (mut a, mut b) = (dev().await, dev().await);
+    let (out, other): (std::net::SocketAddr, std::net::SocketAddr) =
+        ("203.0.113.7:4100".parse().unwrap(), "203.0.113.7:4200".parse().unwrap());
+    a.net.seen_from(&b.peer.device, out);
+    a.net.set_peers(vec![b.peer.clone()]);
+    b.net.set_peers(vec![a.peer.clone()]);
+    a.net.found(&b.peer.device, b.here());
+    a.next("link", up).await;
+    b.next("link", up).await;
+    assert!(!a.net.here().direct.contains(&out), "nobody was linked when that was said");
+    for at in [out, other] {
+        a.net.seen_from(&b.peer.device, at);
+        a.next("address", |e| matches!(e, Event::Here(h) if h.direct.contains(&at)).then_some(())).await;
+        a.net.seen_from(&b.peer.device, "10.0.0.3:4100".parse().unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let here = a.net.here().direct;
+    assert!(here.contains(&other) && !here.contains(&out) && here.iter().all(|x| x.port() != 4100), "{here:?}");
+    assert!(!a.net.own_ips().contains(&other.ip()), "it has no such address itself");
 }
 
 /// Both dial at the same moment, again and again, and each time they settle on one link.
@@ -126,8 +158,14 @@ async fn strangers_get_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn through_a_member() {
+    through(MemberRelay::start(0).await.unwrap()).await;
+    let limited = MemberRelay::start_with(0, Some(5000)).await.unwrap();
+    assert!(limited.is_limited());
+    through(limited).await;
+}
+
+async fn through(relay: MemberRelay) {
     let (mut a, mut b) = (dev().await, dev().await);
-    let relay = MemberRelay::start(0).await.unwrap();
     relay.allow([a.peer.address, b.peer.address]);
     let specs = relay.specs([[127, 0, 0, 1].into()]);
     a.net.wait_at(&specs, false).await;
@@ -159,11 +197,12 @@ async fn a_relay_turns_strangers_away() {
 async fn someone_knocks() {
     let (mut a, b) = (dev().await, dev().await);
     let relay = MemberRelay::start(0).await.unwrap();
-    let secret: [u8; 32] = random();
+    let (secret, word): ([u8; 32], _) = (random(), random());
     let specs = relay.specs([[127, 0, 0, 1].into()]);
-    // The one who knocks uses a key nobody knows, so this relay is open to it here.
-    let direct = a.net.open_door(secret, &[], false, true).await.unwrap();
-    let ask = |n: Net, key, at| async move { n.knock(key, &at, false, true, Duration::from_secs(10)).await };
+    let direct = a.net.open_door(secret, word, &[], false, true).await.unwrap();
+    let ask = |n: Net, door, at| async move {
+        n.knock(&Lead { door, word }, &at, false, true, false, Duration::from_secs(10)).await
+    };
     let port = loop {
         if let Some(p) = direct.at().direct.first().map(|a| a.port()) {
             break p;
@@ -181,7 +220,20 @@ async fn someone_knocks() {
     t.end().await;
     direct.close().await;
     // A door that shows no address can be found only through a relay.
-    let hidden = a.net.open_door(secret, &specs, false, false).await.unwrap();
+    let hidden = a.net.open_door(secret, word, &specs, false, false).await.unwrap();
+    assert!(hidden.at().direct.is_empty());
+    // This one belongs to a member, so it lets in nobody who isn't on its list.
+    let is_in = async |most: u64| {
+        let t = async {
+            while !hidden.is_at_relay() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(most), t).await.is_ok()
+    };
+    assert!(!is_in(3).await);
+    relay.allow([hidden.key]);
+    assert!(is_in(20).await);
     assert!(hidden.at().direct.is_empty());
     hidden.close().await;
 }

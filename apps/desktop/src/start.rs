@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use warble_core::program::cli;
-use warble_core::{Config, Core};
+use warble_core::{Config, Core, Event};
 
 use crate::app::App;
 use crate::live::Start;
@@ -16,6 +16,8 @@ use crate::live::prefs::Kept;
 use crate::os::secret::Fail;
 use crate::os::{self, System};
 use crate::t;
+
+type Events = tokio::sync::mpsc::UnboundedReceiver<Event>;
 
 /// What someone wants from the command line.
 #[derive(Debug, PartialEq)]
@@ -27,6 +29,11 @@ enum Want {
     },
     /// The talk command, for desktops that give apps no shortcuts.
     Talk(&'static str),
+    /// Ends the Warble that is running.
+    Quit,
+    /// Shows what another Warble has to say or ask before it has a window.
+    #[cfg(target_os = "linux")]
+    Ask(String, bool),
     /// Making and trying bots.
     Bot(Vec<String>),
     Version,
@@ -39,6 +46,7 @@ Warble, peer-to-peer voice and text chat for groups
   warble [link]              Opens Warble, or an invite in it
   warble [file]              Opens Warble, and a notice about its updates in it
   warble talk on|off|toggle  Holds the talk key, lets go of it, or switches between both
+  warble quit                Ends the Warble that is running
   warble bot ...             Makes and tries bots, see: warble bot help
   warble --quiet             Starts without a window
   warble --version           Says which version this is";
@@ -57,6 +65,9 @@ fn read(args: &[String]) -> Want {
                     _ => Want::Help,
                 };
             }
+            "quit" => return Want::Quit,
+            #[cfg(target_os = "linux")]
+            "--say" | "--ask" => return Want::Ask(args.next().unwrap_or_default().to_owned(), a == "--ask"),
             // Everything after it belongs to it.
             "bot" => return Want::Bot(args.map(str::to_owned).collect()),
             "--quiet" => quiet = true,
@@ -94,14 +105,24 @@ impl Notebook {
         if log::set_boxed_logger(Box::new(Self { file: Mutex::new(file), loud })).is_ok() {
             log::set_max_level(if loud { log::LevelFilter::Debug } else { log::LevelFilter::Info });
         }
+        // Without this, a part that stopped by mistake would leave no trace. The words of a panic may hold what someone
+        // wrote, so only the place in the code counts.
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            log::error!("the thread {} stopped at {at}", std::thread::current().name().unwrap_or("without a name"));
+            before(info);
+        }));
     }
 }
 
 impl log::Log for Notebook {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        // Other libraries may write down addresses, so only their errors count.
+        // Other libraries may write down addresses, so only their errors count, and what a relay has to say.
         let most = if m.target().starts_with("warble") {
             if self.loud { log::Level::Debug } else { log::Level::Info }
+        } else if m.target().starts_with("iroh::socket::transports::relay") {
+            log::Level::Warn
         } else {
             log::Level::Error
         };
@@ -112,8 +133,14 @@ impl log::Log for Notebook {
         if !self.enabled(r.metadata()) {
             return;
         }
-        let line =
-            format!("{} {:5} {}: {}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target(), r.args());
+        let mut what = r.args().to_string();
+        if r.level() == log::Level::Warn && !r.target().starts_with("warble") {
+            if !what.contains("rate-limiting") {
+                return;
+            }
+            what = "the relay lets less through than it is given".into();
+        }
+        let line = format!("{} {:5} {}: {what}\n", jiff::Timestamp::now().strftime("%F %T"), r.level(), r.target());
         if let Ok(mut f) = self.file.lock()
             && let Some(f) = f.as_mut()
         {
@@ -146,7 +173,80 @@ impl Tries {
 }
 
 fn say(text: &str) {
+    #[cfg(target_os = "linux")]
+    if os::ask::ask(text, false).is_some() {
+        return;
+    }
+    // Where even this can't show a window, the reason is in the terminal at least.
+    eprintln!("{text}");
     rfd::MessageDialog::new().set_title(os::NAME).set_description(text).set_level(rfd::MessageLevel::Error).show();
+}
+
+/// Asks whether to start with nothing.
+fn fresh(why: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Some(yes) = os::ask::ask(why, true) {
+        return yes;
+    }
+    eprintln!("{why}");
+    let yes = rfd::MessageDialog::new()
+        .set_title(os::NAME)
+        .set_description(why)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    yes == rfd::MessageDialogResult::Yes
+}
+
+/// A folder for what an older test version left, which is kept as it is.
+fn old_place(dir: &Path) -> PathBuf {
+    let free = |p: &PathBuf| !p.exists();
+    let more = (2..).map(|n| dir.join(format!("older version {n}")));
+    std::iter::once(dir.join("older version")).chain(more).find(free).expect("one of them is free")
+}
+
+/// Puts everything there that belongs to the old database. The new one has the same key, so where a file keeps that, the
+/// old one gets a copy and can still be opened on its own.
+fn put_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
+    const ALL: [&str; 5] = ["warble.db", "warble.db-wal", "warble.db-shm", "files", "bots"];
+    std::fs::create_dir(to)?;
+    let moved = ALL.iter().try_for_each(|f| match std::fs::rename(dir.join(f), to.join(f)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    });
+    if moved.is_err() {
+        // It stays together, wherever it is.
+        for f in ALL {
+            let _ = std::fs::rename(to.join(f), dir.join(f));
+        }
+        let _ = std::fs::remove_dir(to);
+    } else if let Err(e) = std::fs::copy(dir.join(os::secret::FILE), to.join(os::secret::FILE))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("the old data has no copy of its key: {e}");
+    }
+    moved
+}
+
+/// Starts the core. What an older test version left can't be opened, so it is put aside if the person agrees.
+fn core(dir: &Path, config: impl Fn() -> Config) -> Result<(Core, Events), Option<warble_core::Fail>> {
+    match Core::start(config()) {
+        Err(warble_core::Fail::Old) => {
+            log::error!("the data here is from an older test version");
+            let to = old_place(dir);
+            let why = t!(
+                "Warble’s data on this computer is from an older test version, and this version can’t open it. Start fresh? The old data stays in {folder}.",
+                folder = to.display()
+            );
+            if !fresh(&why) {
+                return Err(None);
+            }
+            put_aside(dir, &to).map_err(|e| Some(e.into()))?;
+            log::info!("the old data is in {}", to.display());
+            Core::start(config()).map_err(Some)
+        }
+        r => r.map_err(Some),
+    }
 }
 
 /// Gets the key of the database. When it is gone for good, nothing can open the old database, so it is put aside.
@@ -162,15 +262,9 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
         }
         Err(Fail::Lost) => {
             log::error!("the key of the database is gone");
-            let yes = rfd::MessageDialog::new()
-                .set_title(os::NAME)
-                .set_description(t!(
-                    "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
-                ))
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if yes != rfd::MessageDialogResult::Yes {
+            if !fresh(&t!(
+                "The key to Warble’s data on this computer is gone, so nothing can open it. Start fresh? You can get back in with your recovery code or another device."
+            )) {
                 return None;
             }
             for f in ["warble.db", "warble.db-wal", "warble.db-shm"] {
@@ -181,26 +275,44 @@ fn key(dir: &Path) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     }
 }
 
+/// Tells the Warble that runs, and says in the terminal if that didn't work out.
+fn tell_first(dir: &Path, what: &str) -> i32 {
+    let ok = os::one::hand_over(dir, what);
+    if !ok {
+        eprintln!("{}", t!("Warble isn’t running, or it doesn’t answer because a message waits for you."));
+    }
+    i32::from(!ok)
+}
+
 /// Runs the app until it is quit.
 pub fn run(args: &[String]) -> i32 {
     let dir = os::data_dir();
     let (quiet, link) = match read(args) {
         Want::Version => {
-            println!("{} {}", os::NAME, crate::app::VERSION);
+            println!("{} {}{}", os::NAME, crate::app::VERSION, crate::app::commit());
             return 0;
         }
         Want::Help => {
             println!("{HELP}");
             return 0;
         }
-        Want::Talk(what) => return i32::from(!os::one::hand_over(&dir, &format!("talk {what}"))),
+        Want::Talk(what) => return tell_first(&dir, &format!("talk {what}")),
+        Want::Quit => return tell_first(&dir, "quit"),
+        #[cfg(target_os = "linux")]
+        Want::Ask(text, question) => return os::ask::show(text, question),
         Want::Bot(args) => {
-            let places = cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir] };
+            let places =
+                cli::Places { bots: os::bots_folder(&Kept::load(&dir)), data: vec![dir], called: "warble bot" };
             return cli::run(args, &places);
         }
         Want::Open { quiet, link } => (quiet, link),
     };
-    os::update::hooks();
+    os::update::hooks(&dir);
+    // Started by the system, it may stand in one of the system's own folders, and that is where windows for choosing
+    // files would open. A folder that something stands in also can't be replaced on Windows.
+    if let Some(home) = std::env::home_dir() {
+        let _ = std::env::set_current_dir(home);
+    }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         say(&t!("Warble can’t use its folder {folder}: {error}", folder = dir.display(), error = e));
         return 1;
@@ -210,9 +322,16 @@ pub fn run(args: &[String]) -> i32 {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
-    let Some(one) = os::one::start(&dir, &link) else { return 0 };
+    let one = match os::one::start(&dir, &link) {
+        os::one::Start::First(o) => o,
+        os::one::Start::Second => return 0,
+        os::one::Start::Stuck => {
+            say(&t!("Warble is running already, but it doesn’t answer. Close it, or restart this computer."));
+            return 1;
+        }
+    };
     Notebook::open(&dir);
-    log::info!("{} {} on {}", os::NAME, crate::app::VERSION, os::name());
+    log::info!("{} {}{} on {}", os::NAME, crate::app::VERSION, crate::app::commit(), os::name());
     if os::update::at_start(&dir, args) {
         log::info!("an update is being installed");
         return 0;
@@ -224,21 +343,33 @@ pub fn run(args: &[String]) -> i32 {
         tries.done();
         return 1;
     };
-    let config = Config {
+    let config = || Config {
         dir: dir.clone(),
         key: *key,
         machine: os::machine(),
         bots: os::bots_folder(&kept),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        crowd: warble_core::CROWD,
         port: 0,
         beside: false,
         program: None,
     };
-    let (core, events) = match Core::start(config) {
+    let (core, events) = match core(&dir, config) {
         Ok(c) => c,
-        Err(e) => {
+        Err(None) => {
+            tries.done();
+            return 1;
+        }
+        Err(Some(e)) => {
             log::error!("the core doesn't start: {e}");
-            say(&t!("Warble can’t open its data: {error}", error = e));
+            // Whoever opens Warble again while this is on the screen starts it anew.
+            drop(one);
+            let why = if os::is_full(&dir) {
+                t!("There isn’t enough free space on this disk").to_string()
+            } else {
+                e.to_string()
+            };
+            say(&t!("Warble can’t open its data: {error}", error = why));
             return 1;
         }
     };
@@ -248,18 +379,30 @@ pub fn run(args: &[String]) -> i32 {
     let about = warble_ui::window::About { id: os::APP_ID, name: os::SCHEME, icon };
     let to_end = core.clone();
     let done = warble_ui::window::run(crate::sheet(), about, move |wake| {
-        if let Some(o) = one {
-            o.listen(wake.clone());
-        }
+        one.listen(wake.clone());
+        #[cfg(unix)]
+        os::one::end_in_order(wake.clone());
         if !link.is_empty() {
             os::tell(&wake, os::News::Link(link));
         }
         let system = System::start(wake.clone(), &dir);
-        App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake)
+        let mut a =
+            App::start(Start { dir, core, events, kept, system, exe, tries, no_pictures: crashed, quiet }, wake);
+        a.token = os::one::token().filter(|_| !quiet);
+        a
     });
     match done {
-        Ok(app) => {
+        Ok(mut app) => {
+            let again = app.again;
             app.stop();
+            if again && let Some(exe) = os::login::exe() {
+                // It waits until this one is gone.
+                os::one::ending();
+                if let Err(e) = std::process::Command::new(exe).spawn() {
+                    log::error!("Warble can't start again: {e}");
+                    return 1;
+                }
+            }
             0
         }
         Err(e) => {
@@ -281,11 +424,35 @@ mod tests {
     }
 
     #[test]
+    fn old_data_is_put_aside_as_a_whole() {
+        let dir = std::env::temp_dir().join(format!("warble-aside-{}", std::process::id()));
+        let fill = || {
+            std::fs::create_dir_all(dir.join("files")).unwrap();
+            for f in ["warble.db", "files/a", "settings.json", "database.key"] {
+                std::fs::write(dir.join(f), f).unwrap();
+            }
+        };
+        for name in ["older version", "older version 2"] {
+            fill();
+            let to = old_place(&dir);
+            assert_eq!(to, dir.join(name));
+            put_aside(&dir, &to).unwrap();
+            assert!(!dir.join("warble.db").exists() && !dir.join("files").exists());
+            assert!(dir.join("settings.json").exists(), "settings go on");
+            assert!(dir.join("database.key").exists() && to.join("database.key").exists(), "both have the key");
+            assert_eq!(std::fs::read_to_string(to.join("warble.db")).unwrap(), "warble.db");
+            assert_eq!(std::fs::read_to_string(to.join("files/a")).unwrap(), "files/a");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn arguments() {
         assert_eq!(want(""), Want::Open { quiet: false, link: String::new() });
         assert_eq!(want("--quiet"), Want::Open { quiet: true, link: String::new() });
         assert_eq!(want("talk toggle"), Want::Talk("toggle"));
         assert_eq!(want("talk"), Want::Help);
+        assert_eq!(want("quit"), Want::Quit);
         let link = "https://pjs.github.io/warble/#room/q7Zk2vXn9TfR";
         assert_eq!(want(&format!("--unknown {link}")), Want::Open { quiet: false, link: link.into() });
         assert_eq!(
@@ -293,6 +460,11 @@ mod tests {
             Want::Bot(["test", "--in", "dice", "--help"].map(str::to_owned).into())
         );
         assert_eq!(want("--version"), Want::Version);
+        #[cfg(target_os = "linux")]
+        for (flag, question) in [("--say", false), ("--ask", true)] {
+            let words = "Warble can’t start.";
+            assert_eq!(read(&[flag.to_owned(), words.to_owned()]), Want::Ask(words.into(), question));
+        }
     }
 
     #[test]

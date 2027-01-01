@@ -7,20 +7,23 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use warble_crypto::file::{PIECE, Pieces, SEALED_PIECE, new_key, open, seal, sealed_size};
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::Request;
 use warble_sync::log::{FileKind, FileRef, Given, What};
 use warble_sync::members::{Icon, Kind};
 use warble_sync::store::Store;
 
 use crate::api::{Attach, Event, FileUse, Have, Put};
+use crate::hidden;
+use crate::media::Hub;
 use crate::node::{Node, clock};
 use crate::{Fail, Res};
 
@@ -96,8 +99,16 @@ fn want_name(id: &FileId) -> String {
     format!("want {}", HEXLOWER.encode(id))
 }
 
+/// Pictures that were pasted wait here, each in a folder of its own, until they are sent.
+pub const PASTED: &str = "pasted";
+
 fn unsent_name(id: &FileId) -> String {
     format!("unsent {}", HEXLOWER.encode(id))
+}
+
+/// What a message brought along is kept under this name.
+fn brought_name(room: i64, message: &Hash) -> String {
+    format!("files {room} {}", message.hex())
 }
 
 fn id_of(hex: &str) -> Option<FileId> {
@@ -152,6 +163,11 @@ impl<R: Read> Read for Counted<R> {
 
 pub fn seal_bytes(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
     seal_from(dir, b, b.len() as u64, name, FileKind::default())
+}
+
+/// The same for a picture, without what its file hides.
+pub fn seal_picture(dir: &Path, b: &[u8], name: &str) -> Res<FileRef> {
+    seal_bytes(dir, &hidden::bytes_without(b), name)
 }
 
 /// Reads a file that is here into memory.
@@ -240,7 +256,7 @@ pub fn plain_name(name: &str) -> String {
     }
 }
 
-fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+pub fn create_new(to: &Path) -> io::Result<(std::fs::File, PathBuf)> {
     let stem = to.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let end = to.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut path = to.to_owned();
@@ -277,9 +293,17 @@ impl Files {
         let wants = store.all::<Want>("want ")?;
         let unsent = store.all::<i64>("unsent ")?;
         let id = |n: &str| n.split_once(' ').and_then(|(_, h)| id_of(h));
+        let mut missing = HashMap::new();
+        for (name, w) in wants {
+            let file = id(&name).map(|i| store.file(&i)).transpose()?.flatten();
+            match file.filter(|f| !f.here) {
+                Some(f) => _ = missing.insert(f.file.id, w),
+                None => store.unset(&name)?,
+            }
+        }
         Ok(Self {
             waiting: HashSet::new(),
-            wants: wants.into_iter().filter_map(|(n, w)| Some((id(&n)?, w))).collect(),
+            wants: missing,
             coming: HashMap::new(),
             without: HashMap::new(),
             saves: HashMap::new(),
@@ -313,6 +337,22 @@ pub fn files_in(what: &What) -> Vec<&FileRef> {
     }
 }
 
+/// Counts a file that goes to someone for as long as it does.
+struct Giving(Arc<Hub>);
+
+impl Giving {
+    fn new(hub: Arc<Hub>) -> Self {
+        hub.gives.fetch_add(1, Ordering::Relaxed);
+        Self(hub)
+    }
+}
+
+impl Drop for Giving {
+    fn drop(&mut self) {
+        self.0.gives.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Node {
     // ---- files of messages ----
 
@@ -327,7 +367,8 @@ impl Node {
         for f in files {
             let known = self.store.file(&f.id)?.is_some();
             self.store.save_file(f, who, n, self.now)?;
-            if known || *who == self.me.id {
+            // What this device sent itself is known here. Everything else is fetched, also from another one of this person.
+            if known {
                 continue;
             }
             let bot = self.account.bot.is_some();
@@ -338,7 +379,7 @@ impl Node {
                 self.want(f, who, room, false)?;
             }
         }
-        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        self.store.set(&brought_name(n, message), &ids)?;
         Ok(())
     }
 
@@ -351,15 +392,49 @@ impl Node {
     }
 
     /// The files of messages that were deleted go too, from this device and for good.
-    pub fn sweep_files(&mut self, room: &Hash) -> Res {
+    pub fn files_of_deleted(&mut self, room: &Hash, gone: &[Hash]) -> Res {
         let Some(n) = self.places.get(room).map(|p| p.room.n) else { return Ok(()) };
-        for (name, ids) in self.store.all::<Vec<FileId>>(&format!("files {n} "))? {
-            let Some(h) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) else { continue };
-            if self.store.op(n, &h)?.is_some_and(|o| o.what.is_none()) {
-                for id in ids {
-                    self.forget_file(&id)?;
-                }
-                self.store.unset(&name)?;
+        let mut ids = vec![];
+        for h in gone {
+            let name = brought_name(n, h);
+            let Some(more) = self.store.get::<Vec<FileId>>(&name)? else { continue };
+            let Some(op) = self.store.op(n, h)?.filter(|o| o.what.is_none()) else { continue };
+            let who = self.places[room].room.person_of(&op.link.by);
+            ids.extend(more.into_iter().map(|id| (id, who)));
+            self.store.unset(&name)?;
+        }
+        self.forget_unused(ids)
+    }
+
+    /// Finds what was left behind by messages and rooms that are gone.
+    pub fn sweep_files(&mut self) -> Res {
+        let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
+        let mut gone: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (name, _) in self.store.all::<Vec<FileId>>("files ")? {
+            let mut parts = name.split(' ').skip(1);
+            let room = parts.next().and_then(|n| rooms.get(&n.parse().ok()?));
+            match (room, parts.next().and_then(crate::own::hash)) {
+                (Some(r), Some(h)) => gone.entry(*r).or_default().push(h),
+                _ => self.store.unset(&name)?,
+            }
+        }
+        for (room, all) in gone {
+            self.files_of_deleted(&room, &all)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets files, each with who brought it along. Another message may have the same one, and nobody gets rid of what
+    /// someone else sent by sending it too and deleting that.
+    fn forget_unused(&mut self, ids: Vec<(FileId, Option<Hash>)>) -> Res {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let used: HashSet<FileId> =
+            self.store.all::<Vec<FileId>>("files ")?.into_iter().flat_map(|(_, ids)| ids).collect();
+        for (id, who) in ids {
+            if !used.contains(&id) && self.store.file(&id)?.is_some_and(|f| Some(f.by) == who) {
+                self.forget_file(&id)?;
             }
         }
         Ok(())
@@ -378,7 +453,7 @@ impl Node {
         Ok(())
     }
 
-    fn forget_file(&mut self, id: &FileId) -> Res {
+    pub fn forget_file(&mut self, id: &FileId) -> Res {
         self.stop_file(id);
         self.unwant(id)?;
         self.sent_file(id)?;
@@ -465,6 +540,16 @@ impl Node {
         self.want(&s.file, &s.by, &room, true)
     }
 
+    /// The person doesn't want it any more.
+    pub fn leave_file(&mut self, id: &FileId) -> Res {
+        self.stop_file(id);
+        self.files.saves.remove(id);
+        self.show_file(id);
+        self.unwant(id)?;
+        self.look_for_files(None);
+        Ok(())
+    }
+
     pub fn save_file(&mut self, chat: &Hash, id: &FileId, to: PathBuf) -> Res {
         let s = self.store.file(id)?.ok_or("there is no such file")?;
         if !s.here {
@@ -501,20 +586,21 @@ impl Node {
         let mut wants: Vec<(FileId, Want)> = self.files.wants.iter().map(|(i, w)| (*i, w.clone())).collect();
         wants.sort_by_key(|(_, w)| !w.asked);
         for (id, w) in wants {
-            if self.files.coming.len() >= AT_ONCE {
+            // They go on by themselves once things can be saved again.
+            if self.cant_save.is_some() || self.files.coming.len() >= AT_ONCE {
                 return;
             }
             if self.files.coming.contains_key(&id) {
                 continue;
             }
-            let mut from = self.holders(&id, &w.room);
+            let from = self.holders(&id, &w.room);
             // Whoever sent it is the likeliest to have it, and a short way is better than a long one.
-            from.sort_by_key(|d| {
+            let best = from.into_iter().min_by_key(|d| {
                 let l = self.net.link(d);
                 let sender = self.known.get(d).is_some_and(|k| k.person == w.by);
                 (!sender, l.as_ref().is_some_and(warble_net::Link::is_relayed), l.map(|l| l.rtt()))
             });
-            let Some(d) = from.first().copied() else { continue };
+            let Some(d) = best else { continue };
             let big = self.store.file(&id).ok().flatten().is_none_or(|s| s.file.size > SMALL);
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
@@ -523,7 +609,7 @@ impl Node {
             let Ok(Some(s)) = self.store.file(&id) else { continue };
             let (dir, jobs) = (self.dir.clone(), self.jobs.clone());
             let task = tokio::spawn(async move {
-                let j = jobs.clone();
+                let (j, by) = (jobs.clone(), tokio::task::id());
                 let r = fetch(&dir, &l, &s.file, move |got| {
                     j.run(move |n| {
                         if let Some(c) = n.files.coming.get_mut(&id) {
@@ -534,7 +620,7 @@ impl Node {
                 });
                 let r = r.await;
                 jobs.run(move |n| {
-                    if let Err(e) = n.file_came(&id, &d, r) {
+                    if let Err(e) = n.file_came(&id, &d, by, r) {
                         tracing::warn!("a file couldn't be noted: {e}");
                     }
                 });
@@ -559,7 +645,11 @@ impl Node {
         }
     }
 
-    fn file_came(&mut self, id: &FileId, d: &Hash, r: Res<Came>) -> Res {
+    fn file_came(&mut self, id: &FileId, d: &Hash, by: tokio::task::Id, r: Res<Came>) -> Res {
+        // It was stopped while this was on its way. Then it says nothing about whether they have the file.
+        if self.files.coming.get(id).is_none_or(|c| c.task.id() != by) && !matches!(r, Ok(Came::All)) {
+            return Ok(());
+        }
         self.files.coming.remove(id);
         let want = self.files.wants.get(id).cloned();
         match r {
@@ -580,6 +670,11 @@ impl Node {
             }
             Ok(Came::NotThere) => {
                 self.files.without.insert((*id, *d), Instant::now());
+                self.show_file(id);
+            }
+            Ok(Came::NotSaved(e)) => {
+                tracing::warn!("a file can't be saved: {e}");
+                self.not_saved();
                 self.show_file(id);
             }
             Err(e) => {
@@ -620,7 +715,7 @@ impl Node {
     // ---- giving them ----
 
     pub fn on_asked(&mut self, d: &Hash, what: &[u8], r: Request) {
-        let (id, from) = match unpack::<Wanted>(what) {
+        let (id, from) = match unpack_open::<Wanted>(what) {
             Ok(Wanted::File { id, from }) => (id, from),
             Ok(Wanted::Paper(p)) => return self.give_paper(p, r),
             Err(_) => return,
@@ -628,9 +723,10 @@ impl Node {
         let here = self.store.file(&id).ok().flatten().is_some_and(|s| s.here);
         let path = here.then(|| place(&self.dir, &id));
         let own = self.known.get(d).is_none_or(|k| k.person == self.me.id) || self.is_beside(d);
-        let (net, hub, jobs) = (self.net.clone(), self.hub.clone(), self.jobs.clone());
+        let (net, hub, jobs, link) = (self.net.clone(), self.hub.clone(), self.jobs.clone(), self.net.link(d));
         tokio::spawn(async move {
             let Request { mut send, .. } = r;
+            let _gives = (!own).then(|| Giving::new(hub.clone()));
             let file = match path {
                 Some(p) => tokio::fs::File::open(p).await.ok(),
                 None => None,
@@ -653,7 +749,12 @@ impl Node {
                     while hub.is_busy() && net.links().iter().any(|l| l.delay() > Duration::from_millis(40)) {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    send.write_all(&b[..n]).await.map_err(io::Error::other)?;
+                    for piece in b[..n].chunks(4096) {
+                        if let Some(l) = &link {
+                            l.pace(piece.len()).await;
+                        }
+                        send.write_all(piece).await.map_err(io::Error::other)?;
+                    }
                 }
                 send.finish().map_err(io::Error::other)?;
                 send.stopped().await.map_err(io::Error::other)?;
@@ -744,7 +845,7 @@ impl Node {
             }
         }
         let ids: Vec<FileId> = files.iter().map(|f| f.id).collect();
-        self.store.set(&format!("files {n} {}", message.hex()), &ids)?;
+        self.store.set(&brought_name(n, message), &ids)?;
         self.dirty.files = true;
         Ok(())
     }
@@ -790,7 +891,8 @@ impl Node {
             // A file that was just opened doesn't vanish because something else fills the disk.
             files.retain(|f| self.now - f.used > 60 * 60_000);
         }
-        files.retain(|f| f.by != self.me.id && f.file.size > 0 && f.room != self.places[&self.account.own].room.n);
+        let own = self.places.get(&self.account.own).map(|p| p.room.n);
+        files.retain(|f| f.by != self.me.id && f.file.size > 0 && Some(f.room) != own);
         files.sort_by_key(|f| std::cmp::Reverse(f.used));
         let mut each: HashMap<Hash, u64> = HashMap::new();
         for f in &files {
@@ -844,12 +946,21 @@ impl Node {
 fn attach(dir: &Path, a: Attach) -> Res<FileRef> {
     let f = std::fs::File::open(&a.path)?;
     let size = f.metadata()?.len();
-    seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)
+    let (f, size) = hidden::without(f, size)?;
+    let done = seal_from(dir, BufReader::with_capacity(1 << 20, f), size, &a.name, a.kind)?;
+    // Only Warble has this one, and from here on it is kept encrypted.
+    if a.path.starts_with(dir.join(PASTED)) {
+        let _ = std::fs::remove_file(&a.path);
+        a.path.parent().into_iter().for_each(|p| _ = std::fs::remove_dir(p));
+    }
+    Ok(done)
 }
 
 enum Came {
     All,
     NotThere,
+    /// It can't be saved here.
+    NotSaved(io::Error),
 }
 
 /// Loads a file from another device, going on where an earlier try stopped.
@@ -870,9 +981,16 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
     if there != [1] {
         return Ok(Came::NotThere);
     }
-    let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
-    file.set_len(got).await?;
-    file.seek(SeekFrom::Start(got)).await?;
+    let open = async {
+        let mut file = tokio::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part).await?;
+        file.set_len(got).await?;
+        file.seek(SeekFrom::Start(got)).await?;
+        Ok(file)
+    };
+    let mut file = match open.await {
+        Ok(f) => f,
+        Err(e) => return Ok(Came::NotSaved(e)),
+    };
     let mut told = Instant::now();
     let mut b = vec![0; 64 * 1024];
     while got < size {
@@ -880,14 +998,18 @@ async fn fetch(dir: &Path, l: &warble_net::Link, f: &FileRef, tell: impl Fn(u64)
         let n = tokio::time::timeout(Duration::from_secs(60), r.recv.read(&mut b[..most])).await;
         let n = n.map_err(|_| slow())?.map_err(io::Error::other)?;
         let Some(n) = n.filter(|n| *n > 0) else { break };
-        file.write_all(&b[..n]).await?;
+        if let Err(e) = file.write_all(&b[..n]).await {
+            return Ok(Came::NotSaved(e));
+        }
         got += n as u64;
         if told.elapsed() > Duration::from_millis(200) {
             told = Instant::now();
             tell(got);
         }
     }
-    file.flush().await?;
+    if let Err(e) = file.flush().await {
+        return Ok(Came::NotSaved(e));
+    }
     drop(file);
     if got < size {
         return Err("the other side stopped halfway".into());

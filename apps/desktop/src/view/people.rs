@@ -3,15 +3,16 @@
 
 //! Everything about one person, and the lists of people.
 
+use warble_sync::plain::plain;
 use warble_ui::{Cx, El, Key, On};
 
 use super::art::{Look, face_with, ic};
 use super::bots;
-use super::parts::{btn, btn_i, ib_s, kbd, slide, sw};
+use super::parts::{btn, btn_i, hidden, ib_s, kbd, slide, sw};
 use super::tags::{button, div, input, p as para, span};
 use crate::app::{App, Item, Net, Open, Popup, dm};
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Role};
+use crate::model::{Id, ME, Notify, Person, Role};
 use crate::t;
 
 /// The small status text beside a name. With `fit`, a status shows only where there is room to read it, and steps aside
@@ -74,7 +75,9 @@ pub fn note_edit(a: &App) -> El<App> {
             button("ntc q").kid(q).click(move |a, _| a.save_note(&n, true))
         }))
     } else {
-        row.kid(span("t3 xs f1").kid(t!("Clear after"))).kids(
+        // One that is on already says until when.
+        let when = Some(&clear).filter(|c| !changed && c.starts_with(&t!("Until {time}", time = "")));
+        row.kid(span("t3 xs f1").kid(when.cloned().unwrap_or_else(|| t!("Clear after")))).kids(
             [t!("30 min"), t!("1 hour"), t!("1 day"), t!("Never")].into_iter().map(|c| {
                 let (on, v) = (c == clear, c.clone());
                 button("ntc")
@@ -126,10 +129,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
     } else if mine {
         if on { t!("Online") } else { t!("Turned off") }
     } else if on {
-        t!("{how}, {ms} ms", how = p.how, ms = p.ms)
+        reached(p)
     } else {
-        let seen = if p.seen.is_empty() { t!("earlier today") } else { p.seen.clone() };
-        t!("Offline, last seen {when}", when = seen)
+        if p.seen.is_empty() { t!("Offline") } else { t!("Offline, last seen {when}", when = p.seen) }
     };
     let status = match role {
         Some(Role::Owner) => format!("{} · {status}", t!("Owner")),
@@ -143,18 +145,21 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
         behind: Some("var(--pop)"),
         ..Look::default()
     };
-    let top = div("row").css("gap:12px;padding:9px 8px 10px").kid(face_with(a, u, look)).kid(
-        div("f1")
-            .kid(
-                div("row b6")
-                    .css("gap:5px;font-size:15px")
-                    .kid(span("el").kid(name))
-                    .kid(p.verified.then(|| span("okt").tip(t!("Verified")).kid(ic("shield-check", 16.0))))
-                    .kid(mark)
-                    .kid(bot_tag(a, u, false)),
-            )
-            .kid(div("xs t3 el").kid(status)),
-    );
+    let top =
+        div("row").css("gap:12px;padding:9px 8px 10px").kid(face_with(a, u, look)).kid(
+            div("f1")
+                .kid(
+                    div("row b6")
+                        .css("gap:5px;font-size:15px")
+                        .kid(span("el").kid(name))
+                        .kid(p.verified.then(|| {
+                            span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 16.0))
+                        }))
+                        .kid(mark)
+                        .kid(bot_tag(a, u, false)),
+                )
+                .kid(div("xs t3 el").kid(status)),
+        );
     let mut e = div("").kid(top);
 
     if me {
@@ -176,10 +181,9 @@ pub fn person(a: &App, u: &Id, room: Option<&Id>) -> El<App> {
             format!("{}. {}", b.about, t!("Type / to see its commands."))
         };
         e = e.kid((!text.is_empty()).then(|| div("ntf").kid(text)));
-    } else {
-        let n = a.note_of(u);
-        e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
     }
+    let n = a.note_of(u);
+    e = e.kid((!n.is_empty()).then(|| div("ntf").kid(n)));
 
     let remove = |danger: &'static str| {
         let (u, r) = (u.clone(), room.cloned().unwrap_or_default());
@@ -335,8 +339,7 @@ pub fn room_items(a: &App, id: &Id) -> Vec<Item> {
     })
     .collect();
     let (i1, i2, i3, i4, i5, i6) = (i(), i(), i(), i(), i(), i());
-    let own = r.role(ME) == Some(Role::Owner);
-    let quiet = r.notify == Notify::Nothing;
+    let quiet = r.muted;
     out.extend([
         Item::new(t!("New side room"))
             .icon("corner-down-right")
@@ -352,7 +355,7 @@ pub fn room_items(a: &App, id: &Id) -> Vec<Item> {
         Item::new(t!("Room settings")).icon("settings").on(move |a, _| a.room_settings("general", &i5)),
         Item::sep(),
         Item::new(t!("Leave room")).icon("log-out").danger().on(move |a, c| {
-            a.ask(c, if own { Dlg::LeaveOwn { room: i6.clone() } } else { Dlg::leave(&i6) });
+            a.ask_leave(c, &i6);
         }),
     ]);
     out
@@ -365,13 +368,11 @@ const LONG: usize = 15;
 /// role. People first, whoever is around on top, then bots.
 pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let Some(r) = a.room(room) else { return div("") };
-    let want = find.trim().to_lowercase();
+    let want = plain(find.trim());
     let mut all: Vec<&(Id, Role)> = r
         .members
         .iter()
-        .filter(|(u, _)| {
-            want.is_empty() || format!(" {}", a.name_in(u, room).to_lowercase()).contains(&format!(" {want}"))
-        })
+        .filter(|(u, _)| want.is_empty() || format!(" {}", plain(&a.name_in(u, room))).contains(&format!(" {want}")))
         .collect();
     all.sort_by_key(|(u, _)| (a.is_bot(u), !a.up(u)));
     let bots_from = all.iter().position(|(u, _)| a.is_bot(u)).unwrap_or(all.len());
@@ -381,7 +382,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
         let doing = if p.bot.is_some() {
             bots::owner(a, u)
         } else if !up {
-            if p.seen.is_empty() { t!("Offline") } else { t!("Last seen {when}", when = p.seen) }
+            a.last_seen(u)
         } else {
             let n = a.note_of(u);
             if n.is_empty() && p.fresh { t!("New here") } else { n }
@@ -402,6 +403,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
                 Look { size: 24.0, room, presence: true, behind: Some("var(--pop)"), ..Look::default() },
             ))
             .kid(span("el mn").kid(a.name_in(u, room)).kid(me.then(|| span("t3").kid(format!(" {}", t!("(you)"))))))
+            .kid((up && p.bot.is_none()).then(|| hidden(t!("Online"))))
             .kid(span("el nt").kid(doing))
             .kid(role.map(|l| span("me").kid(l)))
             .click(move |a, c| open_person(a, c, &u1, Some(&r1), Open::default()))
@@ -411,6 +413,7 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     let search = (r.members.len() > LONG).then(|| {
         input("mq", find, t!("Find a member"))
             .attr("id", "find-member")
+            .attr("data-first", "")
             .label(t!("Find a member"))
             .on(On::Input, |a, c| {
                 if let Some(Popup::Members { find, .. }) = a.menu.as_mut().map(|m| &mut m.what) {
@@ -434,6 +437,16 @@ pub fn members(a: &App, room: &Id, find: &str) -> El<App> {
     )
 }
 
+/// How you reach someone who is online or in a call with you, and how long it takes.
+pub fn reached(p: &Person) -> String {
+    match p.ms {
+        _ if p.how.is_empty() && !p.on => t!("Reconnecting"),
+        _ if p.how.is_empty() => t!("Online"),
+        0 => p.how.clone(),
+        ms => t!("{how}, {ms} ms", how = p.how, ms = ms),
+    }
+}
+
 /// How you reach everyone you are talking with.
 pub fn connections(a: &App) -> El<App> {
     let others: Vec<Id> = match (&a.call, &a.voice) {
@@ -442,7 +455,8 @@ pub fn connections(a: &App) -> El<App> {
         _ => Vec::new(),
     };
     let others: Vec<Id> = others.into_iter().filter(|u| &**u != ME).collect();
-    let lost = others.iter().find(|u| a.person(u).lost).cloned();
+    // One whose link only just broke may come back by itself.
+    let lost = others.iter().find(|u| a.person(u).lost && a.person(u).how.is_empty()).cloned();
     let used = if lost.is_some() { 230 } else { 96 };
     let rows = others.iter().map(|u| {
         let p = a.person(u);
@@ -450,6 +464,8 @@ pub fn connections(a: &App) -> El<App> {
             t!("You can’t hear each other")
         } else if p.how == t!("Direct") {
             format!("{}, {}", p.how, p.detail)
+        } else if p.how.is_empty() && !p.on {
+            t!("Reconnecting")
         } else {
             p.how.clone()
         };

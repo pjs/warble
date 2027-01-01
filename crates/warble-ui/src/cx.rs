@@ -4,6 +4,7 @@
 //! What a handler gets to know about the event it handles, and what it can ask of the window.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::css::{Atom, atom};
 use crate::geom::{Point, Rect};
@@ -22,6 +23,12 @@ impl Mods {
     /// The key that goes with shortcuts on this system: Command on a Mac, Ctrl elsewhere.
     pub fn main(self) -> bool {
         if cfg!(target_os = "macos") { self.meta } else { self.ctrl }
+    }
+
+    /// That key alone, or together with Shift.
+    pub fn only_main(shift: bool) -> Self {
+        let mac = cfg!(target_os = "macos");
+        Self { ctrl: !mac, meta: mac, shift, alt: false }
     }
 }
 
@@ -111,13 +118,19 @@ pub enum Ask {
     /// Moves the focus this many buttons on in the menu that is open.
     Step(i32),
     Copy(String),
+    /// The same, but it stays out of the clipboard's history and isn't handed to other devices.
+    CopySecret(String),
     /// Puts a picture on the clipboard.
     CopyPicture(crate::Picture),
     /// Pastes from the clipboard into the focused field.
     Paste,
     /// Types text into the focused field.
     Type(String),
+    /// A key that was pressed in something else inside of the window, such as a web page.
+    Press(Press),
     ScrollTo(String),
+    /// Scrolls only as far as it takes to see this element.
+    Show(String),
     /// Scrolls the element with this `id` to its end.
     ScrollEnd(String),
     Minimize,
@@ -125,8 +138,12 @@ pub enum Ask {
     Close,
     /// Brings the window to the front.
     Front,
+    /// Brings another window to the front.
+    Raise(String),
     MoveWindow,
     ResizeWindow(Edge),
+    /// Opens the desktop's own menu for this window. Only a few have one to give, and only while a button is down.
+    WindowMenu,
     /// Opens a link in the browser.
     Open(String),
     Cursor(Cursor),
@@ -141,8 +158,12 @@ pub struct Cx {
     pub around: Rect,
     /// The number of that element, to mark it as the one that opened something.
     pub id: u64,
+    /// What a screen reader calls it, for a click or a menu.
+    pub name: String,
     /// That element and everything around it, by class.
     pub boxes: Vec<(Vec<Atom>, Rect)>,
+    /// The name of the window it is in, and how large that is.
+    pub win: Rc<str>,
     pub window: Point,
     pub pointer: Point,
     /// Where the pointer went down, during a drag.
@@ -152,11 +173,15 @@ pub struct Cx {
     pub mods: Mods,
     pub press: Option<Press>,
     pub text: String,
+    /// Which letter of a text field a menu was asked for at, counted in bytes.
+    pub letter: Option<usize>,
     /// What is picked in the focused text field. With nothing picked, both ends are where the caret is.
     pub sel: Range<usize>,
     pub value: f32,
     /// How many clicks in a row this makes.
     pub clicks: u8,
+    /// It is the right button that went down.
+    pub right: bool,
     /// Seconds since the program started.
     pub now: f64,
     /// Whether the event came from the keyboard.

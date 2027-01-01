@@ -52,11 +52,21 @@ struct Tape {
 }
 
 /// The way to feed a longer sound bit by bit. It stops once this is gone.
-pub struct Feed(Arc<Mutex<Tape>>);
+pub struct Feed {
+    tape: Arc<Mutex<Tape>>,
+    /// Tells whoever runs the speakers that it goes on after a pause. They may be off by then.
+    wake: Option<Box<dyn Fn() + Send + Sync>>,
+}
 
 impl Feed {
     fn tape(&self) -> MutexGuard<'_, Tape> {
-        self.0.lock().expect("nobody panics here")
+        self.tape.lock().expect("nobody panics here")
+    }
+
+    #[cfg(feature = "devices")]
+    pub(crate) fn waking(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.wake = Some(Box::new(wake));
+        self
     }
 
     /// Adds stereo sound at the end.
@@ -75,7 +85,10 @@ impl Feed {
     }
 
     pub fn pause(&self, yes: bool) {
-        self.tape().paused = yes;
+        let was = std::mem::replace(&mut self.tape().paused, yes);
+        if let Some(w) = self.wake.as_ref().filter(|_| was && !yes) {
+            w();
+        }
     }
 
     /// Forgets what wasn't played yet, as when someone jumps to another place.
@@ -88,7 +101,8 @@ impl Drop for Feed {
     fn drop(&mut self) {
         let mut t = self.tape();
         t.pcm.clear();
-        t.over = true;
+        // What nobody can go on with would wait for ever.
+        (t.over, t.paused) = (true, false);
     }
 }
 
@@ -173,11 +187,12 @@ impl Mixer {
     pub fn feed(&self, loud: f32) -> Feed {
         let tape = Arc::new(Mutex::new(Tape::default()));
         self.state().clips.push(Clip { pcm: tape.clone(), loud, always: false });
-        Feed(tape)
+        Feed { tape, wake: None }
     }
 
+    /// Whether a sound of this app's own is on. One that waits in a pause doesn't need the speakers.
     pub fn has_clips(&self) -> bool {
-        !self.state().clips.is_empty()
+        self.state().clips.iter().any(|c| !c.pcm.lock().expect("nobody panics here").paused)
     }
 
     /// Fills `out` with stereo sound. `each` gets the sound of everyone by themselves before it is mixed.
@@ -209,7 +224,7 @@ impl Mixer {
         clips.retain(|c| {
             let mut t = c.pcm.lock().expect("nobody panics here");
             if t.paused || (*deaf && !c.always) {
-                return true;
+                return !(t.over && t.pcm.is_empty());
             }
             let n = t.pcm.len().min(out.len());
             for (o, i) in out.iter_mut().zip(t.pcm.drain(..n)) {

@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::model::{Att, Msg};
+use crate::t;
 
 /// A stretch of a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,9 +37,17 @@ impl Piece {
 /// The length of a stretch between two marks, marks included.
 fn between(s: &str, mark: &str) -> Option<usize> {
     let rest = s.strip_prefix(mark)?;
-    let letter = mark.chars().next()?;
-    let end = rest.find([letter, '\n'])?;
-    (end > 0 && rest[end..].starts_with(mark)).then_some(end + 2 * mark.len())
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let mut end = line.find(mark).filter(|e| *e > 0)?;
+    let letter = &mark[..1];
+    if mark.len() == 2 {
+        // Of three marks in a row, the first belongs to something inside, as in `***both***`.
+        let run = line[end..].bytes().take_while(|b| *b == letter.as_bytes()[0]).count();
+        end += usize::from(run == 3);
+    }
+    // A sum such as `2 * 3 * 4` has no marks in it.
+    let loose = mark != "`" && (line.starts_with(char::is_whitespace) || line[..end].ends_with(char::is_whitespace));
+    (!loose).then_some(end + 2 * mark.len())
 }
 
 fn link(s: &str) -> Option<usize> {
@@ -110,6 +121,42 @@ pub fn pieces(text: &str, names: &[String]) -> Vec<(Range<usize>, Piece)> {
     out
 }
 
+/// Where the words are that a dictionary may know. Links, code, names, commands and abbreviations are left out.
+pub fn words(text: &str, names: &[String]) -> Vec<Range<usize>> {
+    // The name of a command, and what follows a mark for code that isn't closed yet, is no prose either.
+    let start = if text.starts_with('/') { text.find(char::is_whitespace).unwrap_or(text.len()) } else { 0 };
+    let known: Vec<String> = names.iter().flat_map(|n| n.split_whitespace()).map(str::to_lowercase).collect();
+    let mut out = Vec::new();
+    let mut at = start;
+    for (i, part) in text[start..].split("```").enumerate() {
+        if i % 2 == 0 {
+            for (r, p) in pieces(part, names) {
+                if matches!(p, Piece::Plain | Piece::Bold | Piece::Italic | Piece::Strike) {
+                    let all = part[r.clone()].unicode_word_indices().map(|(n, w)| (at + r.start + n, w));
+                    out.extend(all.filter(|(n, w)| is_prose(text, *n, w, &known)).map(|(n, w)| n..n + w.len()));
+                }
+            }
+        }
+        at += part.len() + 3;
+    }
+    out
+}
+
+fn is_prose(text: &str, at: usize, word: &str, names: &[String]) -> bool {
+    let c = |c: char| {
+        // These are written without spaces, so nothing here knows where a word ends.
+        let joined = matches!(c as u32, 0x0E00..=0x109F | 0x1780..=0x17FF | 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..);
+        (c.is_alphabetic() && !joined) || matches!(c, '\'' | '’')
+    };
+    let small = word.to_lowercase();
+    let base = small.trim_end_matches("'s").trim_end_matches("’s");
+    // Capitals inside a word are for names of things and for abbreviations.
+    word.chars().all(c)
+        && !word.chars().skip(1).any(char::is_uppercase)
+        && !text[..at].ends_with(['@', '#', '/', '\\', '_', ':'])
+        && !names.iter().any(|n| n == &small || n == base)
+}
+
 /// A message cut into its lines and code blocks.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Block<'a> {
@@ -125,12 +172,20 @@ pub fn blocks(text: &str) -> Vec<Block<'_>> {
         let Some(b) = rest[a + 3..].find("```") else { break };
         lines(&rest[..a], &mut out);
         let code = &rest[a + 3..a + 3 + b];
-        let code = code.strip_prefix('\n').unwrap_or(code);
+        // The language of the code may stand on the first line, before any of the code.
+        let code = match code.split_once('\n') {
+            Some((first, more)) if !more.is_empty() && first.chars().all(is_language) => more,
+            _ => code,
+        };
         out.push(Block::Code(code.strip_suffix('\n').unwrap_or(code)));
         rest = &rest[a + b + 6..];
     }
     lines(rest, &mut out);
     out
+}
+
+fn is_language(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '.' | '_')
 }
 
 fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
@@ -161,24 +216,42 @@ fn lines<'a>(text: &'a str, out: &mut Vec<Block<'a>>) {
 /// A message on one line. Without any words, it is what came with it.
 pub fn line(m: &Msg) -> String {
     let text = plain(&m.text);
-    match m.files.first() {
-        Some(a) if text.is_empty() => match a {
-            Att::File(f) | Att::Picture(f) | Att::Clip(f) => f.name.clone(),
-            Att::Link(l) => l.url.clone(),
-            Att::Ask(q) => q.title.clone(),
-        },
-        _ => text,
+    if text.is_empty() { files(m) } else { text }
+}
+
+/// What came with a message, in a few words.
+pub fn files(m: &Msg) -> String {
+    let Some(first) = m.files.first() else { return String::new() };
+    let name = match first {
+        Att::File(f) | Att::Picture(f) | Att::Clip(f) => f.name.clone(),
+        Att::Link(l) => l.url.clone(),
+        Att::Ask(q) => q.title.clone(),
+    };
+    match m.files.len() - 1 {
+        0 => name,
+        n => t!("{name} and {n} more", name = name, n = n),
     }
 }
 
-/// Text on one line, without its marks.
+/// A message as someone reads it out, with the code in it.
+pub fn aloud(m: &Msg) -> String {
+    let text = flat(&m.text, true);
+    if text.is_empty() { files(m) } else { text }
+}
+
+/// Text on one line, without its marks. Of a block of code, it only says that there is one.
 pub fn plain(text: &str) -> String {
+    flat(text, false)
+}
+
+fn flat(text: &str, code: bool) -> String {
     let mut out = String::new();
     for b in blocks(text) {
         if !out.is_empty() {
             out.push(' ');
         }
         match b {
+            Block::Code(c) if code => out.push_str(&c.split_whitespace().collect::<Vec<_>>().join(" ")),
             Block::Code(_) => out.push_str("code"),
             Block::Lines(l) | Block::Quote(l) => {
                 for (r, p) in pieces(l, &[]) {
@@ -207,8 +280,15 @@ mod tests {
             cut("*x* ~~y~~ `z`"),
             [("*x*", Italic), (" ", Plain), ("~~y~~", Strike), (" ", Plain), ("`z`", Code)]
         );
-        assert_eq!(cut("2 * 3 * 4"), [("2 ", Plain), ("* 3 *", Italic), (" 4", Plain)]);
+        assert_eq!(cut("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~"), [("2 * 3 * 4 ** 5 ** 6 ~~ 7 ~~", Plain)]);
+        assert_eq!(cut("` a `"), [("` a `", Code)]);
         assert_eq!(cut("**a"), [("**a", Plain)]);
+        assert_eq!(cut("**a\nb** *****"), [("**a\nb** *****", Plain)]);
+        // Marks inside of marks.
+        assert_eq!(cut("***both***"), [("***both***", Bold)]);
+        assert_eq!(cut("**a *b* c** d"), [("**a *b* c**", Bold), (" d", Plain)]);
+        assert_eq!(cut("**a *b***"), [("**a *b***", Bold)]);
+        assert_eq!(cut("~~a **b** ~ c~~"), [("~~a **b** ~ c~~", Strike)]);
         assert_eq!(cut(":owl: at 10:30:15"), [(":owl:", Emoji), (" at 10", Plain), (":30:", Emoji), ("15", Plain)]);
     }
 
@@ -223,9 +303,25 @@ mod tests {
     }
 
     #[test]
+    fn finds_words() {
+        let names = ["Zorblax Prime".to_owned()];
+        let w = |t: &'static str| words(t, &names).into_iter().map(|r| &t[r]).collect::<Vec<_>>();
+        assert_eq!(w("I don't, *relly* **know**!"), ["I", "don't", "relly", "know"]);
+        assert_eq!(w("see https://a.example/wrold and `cde` or a.txt"), ["see", "and", "or", "a"][..3]);
+        assert_eq!(w("Zorblax's and @Zorblax Prime and @nobdy"), ["and", "and"]);
+        assert_eq!(w("/pol start naow"), ["start", "naow"]);
+        assert_eq!(w("one ```\nlet x\n``` two ```unclosd"), ["one", "two"]);
+        assert_eq!(w("LOL GitHub iPhone 3rd x2 你好 привет"), ["привет"]);
+    }
+
+    #[test]
     fn cuts_blocks() {
         use Block::*;
         assert_eq!(blocks("a\nb\n```\nx  y\n```\nc"), [Lines("a\nb"), Code("x  y"), Lines("c")]);
+        assert_eq!(blocks("```c++\nint x;\n```"), [Code("int x;")]);
+        assert_eq!(blocks("```int x;\nint y;```"), [Code("int x;\nint y;")]);
+        assert_eq!(blocks("```\nword\n```"), [Code("word")]);
+        assert_eq!(blocks("```one```"), [Code("one")]);
         assert_eq!(blocks("> q\nr\n> s"), [Quote("q"), Lines("r"), Quote("s")]);
         assert_eq!(blocks("```never closed"), [Lines("```never closed")]);
         assert_eq!(plain("**two** jumps\n```\ncode\n```"), "two jumps code");

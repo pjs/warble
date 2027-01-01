@@ -4,18 +4,29 @@
 //! Everything that is different on every system: the tray, notifications, shortcuts that work in games, the lock in
 //! front of the identity, and files.
 
+#[cfg(target_os = "linux")]
+pub mod ask;
 mod camera;
 mod files;
 mod game;
 mod keys;
 mod lock;
-mod login;
+pub mod login;
+#[cfg(target_os = "linux")]
+mod look;
+#[cfg(target_os = "macos")]
+pub mod menu;
+#[cfg(target_os = "macos")]
+mod nearby;
 mod notes;
 pub mod one;
+#[cfg(target_os = "macos")]
+mod opened;
 pub mod secret;
 mod tray;
 pub mod update;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub use camera::Camera;
@@ -24,8 +35,10 @@ pub use files::{
     show_file,
 };
 pub use game::is_game_in_front;
+pub use keys::may_ask;
 pub use login::links;
-pub use notes::Note;
+pub use notes::{Look, Note};
+use warble_keys::Help;
 use warble_ui::window::Waker;
 use zeroize::Zeroizing;
 
@@ -49,17 +62,45 @@ pub const ICON: &[u8] = if DEV {
     include_bytes!("../../assets/app/warble-256.png")
 };
 
+/// The icon, 32 pixels wide, for places that show it small.
+pub const SMALL_ICON: &[u8] = if DEV {
+    include_bytes!("../../assets/app/dev/tray-32.png")
+} else {
+    include_bytes!("../../assets/app/tray-32.png")
+};
+
+/// Whether the windows are Wayland's. There, a window can't ask to stay above others, but its own menu may offer it.
+pub fn is_wayland() -> bool {
+    cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty())
+}
+
+/// Why there is no picture from a camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoCamera {
+    Missing,
+    /// The system doesn't allow it, or something else has it.
+    Blocked,
+}
+
 /// What the system has to say.
 pub enum News {
     /// One of the shortcuts that work everywhere went down or up.
     Key(&'static str, bool),
     Open,
+    /// What the desktop gave along for bringing the window to the front. It comes before whatever does that.
+    #[cfg(target_os = "linux")]
+    Token(String),
     Mute,
     Deafen,
     StopSharing,
     Leave,
     Settings,
     Quit,
+    /// A line of a Mac's menu bar was picked.
+    #[cfg(target_os = "macos")]
+    Menu(menu::Line),
+    /// To end without a question, because a command or the system says so.
+    End,
     /// A notification was clicked, about this message.
     Chat(Id, Option<String>),
     /// The button of one, to answer that message.
@@ -72,17 +113,31 @@ pub enum News {
     /// The system has asked who is there.
     Unlocked(Option<Zeroizing<[u8; 32]>>),
     /// A game hides the talk key.
-    Hidden(Option<String>),
-    /// The helper that sees the talk key in such games is there, or gone.
-    Helper(bool),
+    Hidden(Option<String>, String),
+    /// Something has changed about the helper that sees the talk key in such games.
+    Helper(Help),
     /// This desktop gives apps no shortcuts.
     NoKeys,
+    /// What the desktop calls the keys of the shortcuts that it was asked for, and whether it can show them.
+    Given(Vec<(&'static str, String)>, bool),
     /// What was pressed for a shortcut that is being recorded.
     Pressed(String),
     /// Warble's talk command was run: on, off, or the other way around.
     Talk(Option<bool>),
-    /// There is no camera, or it isn't allowed.
-    NoCamera,
+    /// The system shows Warble's notifications, or not. Only a Mac says so.
+    #[cfg(target_os = "macos")]
+    Notes(bool),
+    /// The system lets Warble look for friends on the local network, or not. Only a Mac asks before that.
+    #[cfg(target_os = "macos")]
+    Nearby(bool),
+    /// The desktop is set to dark, or not. Elsewhere, the windows know that themselves.
+    #[cfg(target_os = "linux")]
+    Dark(bool),
+    /// Where the desktop puts the buttons of a window.
+    #[cfg(target_os = "linux")]
+    Buttons(crate::model::Buttons),
+    /// The camera shows nothing, and why.
+    NoCamera(NoCamera),
     /// What a code in front of the camera says.
     Scanned(String),
     Update(Update),
@@ -97,7 +152,13 @@ pub struct System {
     keys: keys::Keys,
     update: update::Updater,
     notes: notes::Notes,
+    /// What the notifications about messages say, by chat.
+    noted: HashMap<String, Note>,
     login: Option<bool>,
+    #[cfg(target_os = "macos")]
+    nearby: bool,
+    #[cfg(target_os = "macos")]
+    _menu: tray_icon::menu::Menu,
 }
 
 /// Hands something to the windows from any thread.
@@ -107,12 +168,21 @@ pub fn tell(wake: &Waker<Wake>, n: News) {
 
 impl System {
     pub fn start(wake: Waker<Wake>, dir: &Path) -> Self {
+        #[cfg(target_os = "macos")]
+        opened::listen(wake.clone());
+        #[cfg(target_os = "linux")]
+        look::watch(wake.clone());
         Self {
             tray: tray::Tray::start(wake.clone()),
             keys: keys::Keys::start(wake.clone()),
             update: update::Updater::start(wake.clone(), dir),
             notes: notes::Notes::start(wake.clone()),
+            noted: HashMap::new(),
             login: None,
+            #[cfg(target_os = "macos")]
+            nearby: false,
+            #[cfg(target_os = "macos")]
+            _menu: menu::show(),
             wake,
         }
     }
@@ -127,10 +197,25 @@ impl System {
         self.login = Some(p.login);
     }
 
-    /// Someone is signed in, so Warble may start with the computer.
-    pub fn stay(&mut self, a: &App, yes: bool) {
-        if login::is_on() != (yes && a.prefs.login) {
-            login::set(yes && a.prefs.login);
+    /// Someone is signed in, so Warble may start with the computer. `put` says whether it has seen to that before. Gives
+    /// true if someone took it out again in the system's own settings, which counts like the switch in Warble.
+    pub fn stay(&mut self, login: bool, put: &mut bool) -> bool {
+        let on = login::is_on();
+        let out = login && *put && !on;
+        if out {
+            self.login = Some(false);
+        } else if on != login || on && !login::is_right() {
+            login::set(login);
+        }
+        *put = login && !out;
+        out
+    }
+
+    /// Someone is signed in, so the network is in use, and from now on Warble notices whether the system lets it.
+    pub fn look_nearby(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !std::mem::replace(&mut self.nearby, true) {
+            nearby::watch(self.wake.clone());
         }
     }
 
@@ -148,14 +233,47 @@ impl System {
         self.tray.as_ref().is_some_and(tray::Tray::is_there)
     }
 
+    /// Looks whether the system shows Warble's notifications. Someone may have changed that in its settings.
+    pub fn look_at_notes(&self) {
+        self.notes.look();
+    }
+
     pub fn note(&mut self, n: Note) {
+        if n.msg.is_some() {
+            self.noted.insert(n.id.clone(), n.clone());
+        }
         self.notes.show(n);
+    }
+
+    /// These messages were deleted, so no notification shows them any more.
+    pub fn unsay(&mut self, msgs: &[String]) {
+        for (id, _) in self.noted.extract_if(|_, n| n.msg.as_ref().is_some_and(|m| msgs.contains(m))) {
+            self.notes.close(id);
+        }
+    }
+
+    /// A message was changed. If a notification still shows it, that says the new text.
+    pub fn say_anew(&mut self, msg: &str, text: String) {
+        if let Some(n) = self.noted.values_mut().find(|n| n.msg.as_deref() == Some(msg)) {
+            n.text = text;
+            self.notes.change(n.clone());
+        }
+    }
+
+    /// A chat was read, so what it said outside the window is no news any more.
+    pub fn read(&mut self, chat: &str) {
+        let missed = format!("missed {}", chat.trim_start_matches('@'));
+        self.noted.remove(chat);
+        for id in [chat.to_owned(), missed, format!("knock {chat}")] {
+            self.notes.close(id);
+        }
     }
 
     /// Shows a call outside the window, or takes it away again.
     pub fn call(&mut self, a: &App, who: &Id, on: bool) {
         if on {
-            self.notes.call(who, a.name(who), &a.person(who).art);
+            let text = crate::view::dialogs::leaves(a).unwrap_or_else(|| t!("Calls you on Warble"));
+            self.notes.call(who, a.name(who), text, Look::of(a, who, ""));
         } else {
             self.notes.end_call(who);
         }
@@ -163,23 +281,36 @@ impl System {
 
     /// The first time the window closes, Warble says that it is still there.
     pub fn say_hidden(&mut self, in_voice: bool) {
-        let from = match crate::app::Os::here() {
-            crate::app::Os::Mac => t!("from the menu bar"),
-            _ => t!("from the tray menu"),
+        let still = if self.can_hide() {
+            let from = match crate::app::Os::here() {
+                crate::app::Os::Mac => t!("from the menu bar"),
+                _ => t!("from the tray menu"),
+            };
+            t!("Closing the window keeps your rooms reachable. Quit {from}.", from = from)
+        } else {
+            t!("Your rooms stay reachable. Open Warble again to see it or to quit.")
         };
-        let still = t!("Closing the window keeps your rooms reachable. Quit {from}.", from = from);
         let text = if in_voice { format!("{} {still}", t!("You’re still in voice.")) } else { still };
         self.notes.show(Note { title: t!("Warble is still running"), text, ..Note::default() });
     }
 
     // ---- the lock ----
 
+    /// Finds out whether the system can lock something away. That can change while Warble runs.
+    pub fn find_lock(&self) {
+        let wake = self.wake.clone();
+        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
+            let works = lock::works();
+            wake.wake(Wake::Do(Box::new(move |_, a| a.no_lock = !works)));
+        });
+    }
+
     /// Makes a key that the system only gives out to the person at this computer.
-    pub fn make_lock(&self, then: impl FnOnce(&mut Live, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
+    pub fn make_lock(&self, then: impl FnOnce(&mut Live, &mut App, Option<Zeroizing<[u8; 32]>>) + Send + 'static) {
         let wake = self.wake.clone();
         let _ = std::thread::Builder::new().name("lock".into()).spawn(move || {
             let key = lock::make().map_err(|e| log::warn!("the system has no lock for the identity: {e}")).ok();
-            wake.wake(Wake::Do(Box::new(move |l, _| then(l, key))));
+            wake.wake(Wake::Do(Box::new(move |l, a| then(l, a, key))));
         });
     }
 
@@ -192,6 +323,16 @@ impl System {
         });
     }
 
+    /// Asks the desktop for the shortcuts again.
+    pub fn ask_keys(&mut self) {
+        self.keys.ask_again();
+    }
+
+    /// Lets the desktop show the shortcuts that it gave out.
+    pub fn open_keys(&mut self) {
+        self.keys.open_desktop();
+    }
+
     // ---- the talk key helper ----
 
     pub fn install_helper(&mut self) {
@@ -200,6 +341,10 @@ impl System {
 
     pub fn remove_helper(&mut self) {
         self.keys.remove_helper();
+    }
+
+    pub fn helper_changed(&mut self) {
+        self.keys.helper_changed();
     }
 
     // ---- updates ----
@@ -248,13 +393,13 @@ pub fn bots_folder(k: &Kept) -> PathBuf {
     k.bots.clone().unwrap_or_else(|| warble_core::bots::usual_folder(&home()))
 }
 
-/// What this system is called, such as `Windows 11`.
+/// What this system is called, such as `Windows 11 25H2`.
 pub fn name() -> String {
     #[cfg(target_os = "windows")]
     {
         // Windows 11 still calls itself 10 in most places. The build tells them apart.
         let v = windows_version::OsVersion::current();
-        if v.build >= 22000 { "Windows 11".into() } else { "Windows 10".into() }
+        format!("{} {}", if v.build >= 22000 { "Windows 11" } else { "Windows 10" }, login::release()).trim().into()
     }
     #[cfg(target_os = "macos")]
     {
@@ -278,23 +423,45 @@ pub fn name() -> String {
 
 /// What this computer is called on a list of devices.
 pub fn machine() -> warble_core::Machine {
-    let mut name = gethostname::gethostname().to_string_lossy().into_owned();
-    for end in [".local", ".lan", ".home"] {
-        if let Some(n) = name.strip_suffix(end) {
-            name = n.to_owned();
-        }
-    }
+    // On a Mac the network's name for it is made from the one in the settings, without spaces and with an end.
+    #[cfg(target_os = "macos")]
+    #[expect(deprecated, reason = "what is to take its place doesn't know that name")]
+    let given = objc2_foundation::NSHost::currentHost().localizedName().map(|n| n.to_string());
+    #[cfg(not(target_os = "macos"))]
+    let given: Option<String> = None;
+    let mut name = given.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        let name = gethostname::gethostname().to_string_lossy().into_owned();
+        let ends = [".localdomain", ".local", ".lan", ".home"];
+        ends.iter().find_map(|end| name.strip_suffix(end)).map(str::to_owned).unwrap_or(name)
+    });
     if name.is_empty() || name == "localhost" {
         name = if cfg!(target_os = "macos") { "Mac".into() } else { "PC".into() };
     }
     warble_core::Machine { name, system: self::name() }
 }
 
+/// Whether this account can have programs that run as administrator. Only Windows asks for that.
+pub fn is_admin() -> bool {
+    #[cfg(windows)]
+    return warble_keys::is_admin();
+    #[cfg(not(windows))]
+    true
+}
+
 /// Whether the sound of what is shared can go along without the voices of the call.
+pub fn desk_keys() -> Option<crate::app::DeskKeys> {
+    warble_keys::by_desktop().then(Default::default)
+}
+
 pub fn shares_sound() -> bool {
     warble_screen::find::shares_sound()
 }
 
 pub fn free_space(dir: &Path) -> u64 {
     fs4::available_space(dir).unwrap_or(0)
+}
+
+/// Whether so little is free that not even the database can be opened.
+pub fn is_full(dir: &Path) -> bool {
+    fs4::available_space(dir).is_ok_and(|n| n < 8 << 20)
 }

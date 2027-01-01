@@ -51,6 +51,13 @@ impl<S> Stage<S> {
         self.ui.frame(self.now);
     }
 
+    /// Does what was asked for while nothing was on the screen yet, as a window does it: with the next picture.
+    pub fn wish(&mut self, state: &mut S, asks: Vec<crate::cx::Ask>) {
+        self.ui.stale = true;
+        self.ui.asks.extend(asks);
+        self.asks(state);
+    }
+
     fn asks(&mut self, state: &mut S) {
         for a in std::mem::take(&mut self.ui.asks) {
             if let Some(a) = self.ui.grant(a, state, self.now) {
@@ -116,6 +123,32 @@ impl<S> Stage<S> {
         there
     }
 
+    /// Presses it the way a screen reader does, without the pointer.
+    pub fn press_told(&mut self, state: &mut S, what: &str) -> bool {
+        self.told_to(state, what, accesskit::Action::Click)
+    }
+
+    /// Opens it the way a screen reader does, as a button with a menu.
+    pub fn open_told(&mut self, state: &mut S, what: &str) -> bool {
+        self.told_to(state, what, accesskit::Action::Expand)
+    }
+
+    fn told_to(&mut self, state: &mut S, what: &str, action: accesskit::Action) -> bool {
+        let nodes = &self.ui.tree.nodes;
+        let up = |i: &usize| Some(nodes[*i].parent as usize).filter(|p| *p != NONE as usize);
+        let mut around = std::iter::successors(self.find(what), up);
+        let Some(i) = around.find(|i| nodes[*i].handler(On::Click).is_some()) else { return false };
+        let ask = accesskit::ActionRequest {
+            action,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(nodes[i].id),
+            data: None,
+        };
+        self.ui.asked(&ask, state, self.now);
+        self.asks(state);
+        true
+    }
+
     /// Whether anything on the screen reacts to a click there.
     pub fn clicks(&self, what: &str) -> bool {
         self.find(what).is_some_and(|i| self.ui.tree.nodes[i].handler(On::Click).is_some())
@@ -131,5 +164,5 @@ impl<S> Stage<S> {
 
 /// A graphics card without a window.
 pub fn gpu() -> Result<Gpu, String> {
-    Gpu::open(wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()), None)
+    Gpu::open(wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()), None, false)
 }

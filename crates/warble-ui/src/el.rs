@@ -42,6 +42,9 @@ pub enum On {
     /// The element has another size than before.
     Size,
     Scroll,
+    /// A list gets close to its end, or away from it, for whatever reason. It is also told where it starts out.
+    /// [`Cx::scroll`] says how far it is.
+    End,
     Focus,
     Blur,
     /// Something that is dragged is over the element, or is let go there. It is named by [`Cx::text`].
@@ -130,6 +133,17 @@ pub struct Frame {
     pub strides: [u32; 3],
 }
 
+/// Where a [`Body::Hole`] ended up, in window coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hole {
+    pub name: Arc<str>,
+    pub rect: Rect,
+    /// The part of it that isn't scrolled or cut away.
+    pub seen: Rect,
+    /// What is drawn over it.
+    pub under: Vec<Rect>,
+}
+
 /// A stretch of a text field that looks different from the rest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ink {
@@ -172,6 +186,8 @@ pub enum Body {
         step: f32,
         value: f32,
     },
+    /// Room for something that isn't drawn by Warble, such as the player of a site. The program is told where it is.
+    Hole(Arc<str>),
     /// Draws itself. `true` asks for a new frame every time the screen is ready for one.
     Draw(Draw, bool),
 }
@@ -197,6 +213,8 @@ pub struct El<S> {
     pub inert: bool,
     /// Stays scrolled to the end while it is there.
     pub stick: bool,
+    /// More comes after its end, so that is no place to stay at.
+    pub open: bool,
     /// The size a drawing has unless the sheet says otherwise.
     pub size: Option<(f32, f32)>,
     pub anchor: Option<Anchor>,
@@ -262,6 +280,7 @@ impl<S> El<S> {
             disabled: false,
             inert: false,
             stick: false,
+            open: false,
             size: None,
             anchor: None,
         }
@@ -313,8 +332,9 @@ impl<S> El<S> {
         self.attr("aria-label", text)
     }
 
-    /// What appears when the pointer rests on the element.
-    pub fn tip(self, text: impl Into<String>) -> Self {
+    /// What appears when the pointer rests on the element, in place of what was said before.
+    pub fn tip(mut self, text: impl Into<String>) -> Self {
+        self.attrs.retain(|(n, _)| *n != "data-tip");
         self.attr("data-tip", text)
     }
 
@@ -356,6 +376,11 @@ impl<S> El<S> {
 
     pub fn stick(mut self) -> Self {
         self.stick = true;
+        self
+    }
+
+    pub fn open_if(mut self, yes: bool) -> Self {
+        self.open = yes;
         self
     }
 

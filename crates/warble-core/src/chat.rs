@@ -4,28 +4,40 @@
 //! Writing messages, taking them in, and putting a chat together from what the database holds.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use warble_crypto::file::new_key;
-use warble_crypto::{Hash, pack, seal, unpack};
+use warble_crypto::{Hash, pack, seal, unpack_open};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
-use warble_sync::members::{Bot, Did, Kind};
+use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::store::Op;
 
-use crate::api::{AskView, Attach, ChatView, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
+use crate::api::{AskView, Attach, ChatView, Cmd, Event, Have, MsgView, Notice, RequestView, Tell, Told, Wait};
 use crate::files::{SMALL, plain_name};
-use crate::node::{Node, Place};
+use crate::node::{Node, PAGE, PAGES, Place};
 use crate::papers::Version;
 use crate::people::clean;
 use crate::{Res, account, files};
 
 /// A message shows that it is still waiting only after this long, so that an ordinary one never does.
 const SOON: i64 = 2000;
+/// Someone hears of a message that has to wait if it isn't for longer than this, and of so many at most.
+const SLOWED: (i64, usize) = (600_000, 500);
+/// How long a message waits for this device to be let into its room.
+const LET_IN: Duration = Duration::from_secs(30);
 
 /// The text of a message without what could confuse the eye.
 pub fn tidy(text: &str) -> String {
     let ok = |c: &char| *c == '\n' || *c == '\t' || !c.is_control();
     let hidden = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().filter(|c| ok(c) && !hidden(*c)).collect()
+    // No language needs more than a few accents on one letter. A pile of them runs over the messages around it.
+    let accent = |c: char| matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
+    let mut pile = 0;
+    let mut fits = |c: char| {
+        pile = if accent(c) { pile + 1 } else { 0 };
+        pile <= 4
+    };
+    text.chars().filter(|c| ok(c) && !hidden(*c) && fits(*c)).collect()
 }
 
 /// Whether a text names someone, as in `@Alice`.
@@ -46,15 +58,85 @@ pub fn behind(room: &Hash) -> String {
     format!("behind {}", room.hex())
 }
 
+/// Where it is kept when those changes of a room's member list came here that are dated later.
+pub fn lines(room: &Hash) -> String {
+    format!("lines {}", room.hex())
+}
+
+/// A call that this person didn't want is nothing they missed.
+fn turned_down(call: &Hash) -> String {
+    format!("turned down {}", call.hex())
+}
+
+/// Under which name the last call in a chat that this person turned down is kept for their other devices.
+fn declined(room: &Hash) -> String {
+    format!("declined/{}", room.hex())
+}
+
 impl Node {
     // ---- writing ----
 
     pub fn post(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
+        let was = text.clone();
+        let done = self.post_it(chat, text, re, files);
+        if done.is_err() {
+            self.tell(Event::Unsaid { chat: *chat, text: was });
+        }
+        done
+    }
+
+    /// Whether this person is in a room again and this device isn't yet. Their other devices are let in a moment after the
+    /// first one.
+    pub fn is_let_in(&self, chat: &Hash) -> bool {
+        let p = self.chat_room(chat).and_then(|r| self.places.get(&r));
+        let m = p.and_then(|p| p.room.list().members.get(&self.me.id));
+        m.is_some_and(|m| !m.devices.contains_key(&self.me.device))
+    }
+
+    /// Sends what waited for that, all in the order it was written. If it takes too long, whoever wrote it hears why.
+    pub fn say_unsent(&mut self) {
+        for (since, c) in std::mem::take(&mut self.unsent) {
+            match c {
+                Cmd::Say { chat, .. } if self.is_let_in(&chat) && since.elapsed() < LET_IN => {
+                    self.unsent.push((since, c))
+                }
+                Cmd::Say { chat, text, re, files } => {
+                    if let Err(e) = self.post(&chat, text, re, files) {
+                        self.tell(Event::Refused(e.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Puts what still waits for that back where it was written, before whatever is there by now.
+    pub fn keep_unsent(&mut self) -> Res {
+        let mut drafts = self.store.drafts()?;
+        for (_, c) in std::mem::take(&mut self.unsent).into_iter().rev() {
+            let Cmd::Say { chat, text, .. } = c else { continue };
+            if !drafts.iter().any(|(c, ..)| *c == chat) {
+                drafts.push((chat, String::new(), None));
+            }
+            let (_, was, re) = drafts.iter_mut().find(|(c, ..)| *c == chat).expect("it is there now");
+            let parts = [text.trim(), was.trim()];
+            *was = parts.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+            self.store.set_draft(&chat, was, re.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn post_it(&mut self, chat: &Hash, text: String, re: Option<Hash>, files: Vec<Attach>) -> Res {
         let room = match self.chat_room(chat) {
             Some(r) => r,
             None if self.doors.asking.contains_key(chat) => return self.say_more(chat, &text),
-            None => self.direct(chat)?,
+            None => {
+                // Writing back is an answer as well.
+                self.answer_request(chat, true)?;
+                self.direct(chat)?
+            }
         };
+        let was = text.clone();
         let mut text = tidy(text.trim_end()).trim_start_matches('\n').to_owned();
         if text.is_empty() && files.is_empty() {
             return Ok(());
@@ -70,9 +152,13 @@ impl Node {
         if files.is_empty() {
             return self.send_message(&room, text, re, long.into_iter().collect()).map(|_| ());
         }
-        self.attach_files(files, move |n, mut list| {
-            list.extend(long);
-            n.send_message(&room, text, re, list).map(|_| ())
+        let chat = *chat;
+        self.try_files(files, move |n, list| {
+            let list = list.map(|l| l.into_iter().chain(long).collect());
+            if let Err(e) = list.and_then(|l| n.send_message(&room, text, re, l)) {
+                n.tell(Event::Unsaid { chat, text: was });
+                n.tell(Event::Refused(e.to_string()));
+            }
         });
         Ok(())
     }
@@ -120,10 +206,22 @@ impl Node {
     }
 
     /// Answers a bot's question. Unless everyone may see the answers, only the bot can open it.
-    pub fn answer(&mut self, room: &Hash, msg: &Hash, choice: Option<u32>, values: Vec<Given>) -> Res {
+    pub fn answer(&mut self, room: &Hash, msg: &Hash, mut choice: Option<u32>, mut values: Vec<Given>) -> Res {
         let op = self.store.op(self.places[room].room.n, msg)?.ok_or("there is no such message")?;
         let what = self.opened(room, &op);
         let Some(What::Say { ask: Some(ask), .. }) = what else { return Err("nothing was asked there".into()) };
+        // An answer takes the place of the one before. With both buttons and fields, people answer one after the other,
+        // so the other half goes along.
+        let now = self.msg_view(room, &op)?.and_then(|m| m.ask);
+        if let Some(v) = now.filter(|v| !v.ask.choices.is_empty() && !v.ask.fields.is_empty())
+            && let Some((_, picked, given)) = v.answers.into_iter().find(|(w, ..)| *w == self.me.id)
+        {
+            if !values.is_empty() {
+                choice = picked;
+            } else if given.len() == v.ask.fields.len() {
+                values = given;
+            }
+        }
         let answer = What::Answer { of: *msg, choice, values };
         let h = if ask.open && ask.only.is_empty() {
             self.say(room, &answer)?
@@ -159,7 +257,7 @@ impl Node {
         let Some((_, key)) = to.iter().find(|(d, _)| *d == self.me.device) else { return Ok(None) };
         let open = || -> Option<What> {
             let k = account::inbox(&self.account.device).open(&room.0, key).ok()?;
-            unpack(&seal::open(&k.try_into().ok()?, &room.0, body).ok()?).ok()
+            unpack_open(&seal::open(&k.try_into().ok()?, &room.0, body).ok()?).ok()
         };
         let Some(w) = open() else { return Ok(None) };
         let who = self.places[room].room.person_of(&o.link.by).unwrap_or(o.link.by);
@@ -192,20 +290,20 @@ impl Node {
 
     pub fn on_ops(&mut self, room: &Hash, new: &[Hash]) -> Res {
         let n = self.places[room].room.n;
-        let mut gone = false;
+        let mut gone = vec![];
         for h in new {
             let Some(op) = self.store.op(n, h)? else { continue };
             let Some(what) = &op.what else {
-                gone = true;
+                gone.push(*h);
                 continue;
             };
             let Some(who) = self.places[room].room.person_of(&op.link.by) else { continue };
             self.on_op(room, &who, &op, what)?;
         }
-        if gone {
-            self.sweep_files(room)?;
+        if !gone.is_empty() {
+            self.tell(Event::Untold(gone.clone()));
         }
-        Ok(())
+        self.files_of_deleted(room, &gone)
     }
 
     fn on_op(&mut self, room: &Hash, who: &Hash, op: &Op, what: &What) -> Res {
@@ -218,42 +316,68 @@ impl Node {
                 }
                 return Ok(());
             }
-            What::Say { text, re, files, ask, .. } => {
+            What::Say { text, .. } => {
+                if !own && self.places[room].is_direct() && self.was_asked(room, text)? {
+                    self.heard_first(room)?;
+                }
                 self.note_files(room, &op.hash, who, what)?;
                 self.note_flood(room, who, op);
                 if own || op.seen {
+                    if !op.seen {
+                        // Another device of yours wrote it.
+                        self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+                    }
                     self.for_program(room, who, op, what);
                     return Ok(());
                 }
-                // Someone who is let in with history hasn't missed what was said before they came.
-                let since = self.list(room).and_then(|l| l.members.get(&self.me.id).map(|m| m.joined)).unwrap_or(0);
-                if op.link.at.ms < since {
+                // Someone who is let in with history hasn't missed what was said before they came. The clock of whoever let
+                // them in may be ahead, but what is only just written wasn't said before that.
+                let new = self.age(op) < 10_000;
+                let joined = self
+                    .places
+                    .get(room)
+                    .and_then(|p| Some((&p.room, &p.room.list().members.get(&self.me.id)?.joined)));
+                // What another device of yours has read before this one was linked isn't new here either.
+                let read =
+                    || self.keeps.get::<Moment>(&format!("read/{}", room.hex())).is_some_and(|m| op.link.at <= m);
+                let before = joined.is_some_and(|(r, j)| r.is_before(&self.store, j, &op.link));
+                let had = joined.is_some_and(|(r, j)| r.had(&self.store, j, &op.link));
+                // Of what was said before a direct message was here, only the message request has been read, which let it begin.
+                let old = if self.places[room].is_direct() {
+                    before && self.was_asked(room, text)?
+                } else {
+                    before && (had || !new)
+                };
+                if old || op.link.said() < self.me.card.what.made && read() {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
-                } else if op.shows <= self.now && !self.is_blocked(who) {
-                    let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
-                    // Without any words, it says what came.
-                    let what = match (text.trim(), ask, files.first()) {
-                        ("", Some(q), _) => clean(&q.title, 200),
-                        ("", _, Some(f)) => plain_name(&f.name),
-                        _ => text.clone(),
-                    };
-                    self.tell_of(room, who, &op.hash, &what, at_you);
-                    if self.looking == Some(*room) {
-                        self.store.set_seen(self.places[room].room.n, &[op.hash])?;
-                        self.read_mark(room)?;
-                    }
+                } else if op.shows <= self.now {
+                    self.on_shown(room, who, op, what, false)?;
+                } else if op.shows < self.now + SLOWED.0 && self.slowed.len() < SLOWED.1 {
+                    self.slowed.push((op.shows, *room, op.hash));
+                    self.next_show = self.next_show.map(|t| t.min(op.shows));
+                }
+            }
+            What::Edit { of, text } => {
+                let by = self.store.op(self.places[room].room.n, of)?.map(|o| o.link.by);
+                if by.is_some_and(|d| self.places[room].room.person_of(&d) == Some(*who)) {
+                    self.tell(Event::Retold { msg: *of, text: text.clone() });
                 }
             }
             What::EditAsk { .. } | What::Answer { .. } => self.note_files(room, &op.hash, who, what)?,
             What::Command { bot, .. } => {
                 self.note_files(room, &op.hash, who, what)?;
                 // It is there to be seen, but only the bot has to do something about it.
-                if !own && !op.seen && *bot != self.me.id {
+                if !op.seen && (own || *bot != self.me.id) {
                     self.store.set_seen(self.places[room].room.n, &[op.hash])?;
                 }
             }
+            // It may be the one that hasn't come yet.
+            What::Delete { .. } if !own && self.places[room].is_direct() => self.heard_first(room)?,
             What::Profile(p) => {
                 self.want_icon(&p.what.profile.face, who, room)?;
+                if own && self.places[room].room.person_of(&p.what.by) == Some(self.me.id) {
+                    self.recall_name(&p.what)?;
+                }
                 self.dirty.people.insert(*who);
                 self.dirty.rooms.insert(*room);
             }
@@ -261,12 +385,95 @@ impl Node {
                 self.take_keep(name, op.link.at, value.clone())?;
             }
             What::InviteKeys { id, answer, contacts } => self.note_invite(room, id, answer, contacts)?,
-            What::Call { ms: None } if !own && self.places[room].is_direct() => {
-                self.tell(Event::Missed { who: *who, out: false });
+            // Whoever was in the call knows of it.
+            What::Call { ms: Some(_) } if !own => self.store.set_seen(self.places[room].room.n, &[op.hash])?,
+            What::Call { ms: None } | What::HungUp if !own && self.places[room].is_direct() => {
+                if self.calls.was_turned_down(room) {
+                    self.keep(&declined(room), Some(&op.hash))?;
+                }
+                if self.keeps.get(&declined(room)) == Some(op.hash) {
+                    self.turn_down(room)?;
+                } else if !self.is_blocked(who) {
+                    self.tell(Event::Missed { who: *who, out: false });
+                }
             }
             _ => {}
         }
         self.for_program(room, who, op, what);
+        Ok(())
+    }
+
+    /// The last call that this person turned down in this chat, here or on another device, is nothing they missed.
+    pub fn turn_down(&mut self, room: &Hash) -> Res {
+        if let (Some(call), Some(p)) = (self.keeps.get::<Hash>(&declined(room)), self.places.get(room)) {
+            self.store.set(&turned_down(&call), &true)?;
+            self.store.set_seen(p.room.n, &[call])?;
+            self.dirty.chats.insert(*room);
+        }
+        Ok(())
+    }
+
+    /// Something new from someone else shows now. If it came `late` because there was too much at once, nobody hears about
+    /// it unless it is for them.
+    fn on_shown(&mut self, room: &Hash, who: &Hash, op: &Op, what: &What, late: bool) -> Res {
+        let What::Say { text, re, files, ask, .. } = what else { return Ok(()) };
+        if self.is_blocked(who) {
+            return Ok(());
+        }
+        let at_you = self.is_at_me(room, text, re.as_ref(), ask.is_some() && !self.is_quiet(who))?;
+        // Without any words, it says what came.
+        let what = match (text.trim(), ask, files.first()) {
+            ("", Some(q), _) => clean(&q.title, 200),
+            ("", _, Some(f)) => plain_name(&f.name),
+            _ => text.clone(),
+        };
+        if at_you || !late {
+            self.tell_of(room, who, &op.hash, &what, at_you);
+        }
+        if self.looking == Some(*room) {
+            self.store.set_seen(self.places[room].room.n, &[op.hash])?;
+            self.read_mark(room)?;
+        }
+        // Also while something else is in front of the chat, which is still at the same place afterwards.
+        let main = self.directs_beside(room).first().copied().unwrap_or(*room);
+        if let Some(p) = self.places.get_mut(&main) {
+            p.came = p.around.is_some();
+        }
+        Ok(())
+    }
+
+    /// Tells about the messages that had to wait because there were too many at once, and show by now.
+    pub fn tell_slowed(&mut self) -> Res {
+        let now = self.now;
+        let due: Vec<_> = self.slowed.extract_if(.., |s| s.0 <= now).collect();
+        for (_, room, h) in due {
+            let Some(p) = self.places.get(&room) else { continue };
+            // It may have been read on another device meanwhile, or deleted.
+            let Some(op) = self.store.op(p.room.n, &h)?.filter(|o| !o.seen) else { continue };
+            let Some(who) = p.room.person_of(&op.link.by) else { continue };
+            if let Some(what) = self.opened(&room, &op) {
+                self.on_shown(&room, &who, &op, &what, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this was in the message request that a direct message began with.
+    fn was_asked(&self, room: &Hash, text: &str) -> Res<bool> {
+        for r in self.directs_beside(room) {
+            let first: Option<(i64, String)> = self.store.get(&format!("first {}", r.hex()))?;
+            if first.is_some_and(|(_, all)| format!("\n\n{all}\n\n").contains(&format!("\n\n{text}\n\n"))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The message itself is there, so what the message request said doesn't have to stand in for it any more.
+    fn heard_first(&mut self, room: &Hash) -> Res {
+        for r in self.directs_beside(room) {
+            self.store.unset(&format!("unheard {}", r.hex()))?;
+        }
         Ok(())
     }
 
@@ -304,12 +511,13 @@ impl Node {
     fn note_flood(&mut self, room: &Hash, who: &Hash, op: &Op) {
         let runs = self.runs(room, &self.me.id);
         let Some(p) = self.places.get_mut(room) else { return };
-        if op.shows - op.link.at.ms < 5000 {
+        let said = op.link.said();
+        if op.shows - said < LATE {
             p.flood.remove(who);
             return;
         }
-        let since = *p.flood.entry(*who).or_insert(op.link.at.ms);
-        if op.link.at.ms - since > 600_000 && runs && *who != self.me.id {
+        let long = p.flood.entry(*who).or_insert(Flood { since: said, count: 0 }).goes_on(said);
+        if long && runs && *who != self.me.id {
             p.flooder = Some(*who);
         }
     }
@@ -377,7 +585,7 @@ impl Node {
     // ---- showing ----
 
     pub fn chat_view(&self, room: &Hash) -> Res<Option<ChatView>> {
-        let Some(p) = self.places.get(room) else { return Ok(None) };
+        let Some(p) = self.places.get(room) else { return Ok(self.asking_view(room)) };
         if p.kind == Kind::Own {
             return Ok(None);
         }
@@ -389,23 +597,20 @@ impl Node {
         let id = with.unwrap_or(*room);
         let mut v =
             ChatView { id, new: p.new, late: p.late.clone(), flood: p.flooder, newest: true, ..ChatView::default() };
-        let around = match p.around {
-            Some(h) => {
-                let room = self.room_of(&id, &h)?;
-                self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash))
-            }
-            None => None,
-        };
+        let around = self.around(main)?;
         for r in &rooms {
-            self.collect(r, around, p.loaded, &mut v)?;
+            self.collect(r, around, p.loaded, p.after, &mut v)?;
         }
-        if let Some(who) = with
-            && !v.msgs.iter().any(|m| m.who == who && m.notice.is_none())
-            && let Some((at, text)) = self.store.get::<(i64, String)>(&format!("first {}", main.hex()))?
-        {
-            v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&main.0]), who, at) });
+        for r in &rooms {
+            if let Some(who) = with
+                && let Some((at, text)) = self.store.get::<(i64, String)>(&format!("unheard {}", r.hex()))?
+            {
+                v.msgs.push(MsgView { text: tidy(&text), ..blank(Hash::of("warble first", &[&r.0]), who, at) });
+            }
         }
-        v.msgs.sort_by_key(|m| (m.at, m.id));
+        v.came = p.came && !v.newest;
+        // What came in the same millisecond is in order already, and stays that way.
+        v.msgs.sort_by_key(|m| m.at);
         for r in &rooms {
             let new = self.store.unseen(self.places[r].room.n, self.now)?;
             for o in new.iter().filter(|o| !self.is_hidden(r, o)) {
@@ -424,9 +629,15 @@ impl Node {
             }
         }
         if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| *c == id) {
-            (v.draft, v.reply) = (text, re);
+            // What it answers may have been deleted while Warble wasn't running.
+            let there = |h: &Hash| {
+                let op = |r| self.store.op(self.places[r].room.n, h).ok().flatten();
+                rooms.iter().filter_map(op).any(|o| o.what.is_some())
+            };
+            (v.draft, v.reply) = (text, re.filter(there));
         }
         v.old = self.too_old(room)?;
+        v.moved = rooms.iter().any(|r| self.places[r].room.has_moved());
         Ok(Some(v))
     }
 
@@ -440,24 +651,92 @@ impl Node {
         Ok(l.members.iter().find(|(w, m)| !gone.contains(w) && m.devices.keys().any(old)).map(|(w, _)| *w))
     }
 
-    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, v: &mut ChatView) -> Res {
+    /// Where the message is that the chat was opened at.
+    fn around(&self, room: &Hash) -> Res<Option<(Moment, Hash)>> {
+        let Some(h) = self.places.get(room).and_then(|p| p.around) else { return Ok(None) };
+        let room = self.room_of(&self.chat_of(room), &h)?;
+        Ok(self.store.op(self.places[&room].room.n, &h)?.map(|o| (o.link.at, o.hash)))
+    }
+
+    /// Puts one more page of earlier messages on the screen. If that gets too many, those furthest below go.
+    pub fn load_older(&mut self, room: &Hash) -> Res {
+        let at = self.around(room)?;
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let (most, after) = (p.loaded, if at.is_some() { p.after } else { 0 });
+        let mut edge = None;
+        if most + after + PAGE > PAGES {
+            let from = at.unwrap_or((Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48])));
+            for r in self.directs_beside(room) {
+                let ops = self.store.before(self.places[&r].room.n, from, self.now, most)?;
+                // Where there is no more of one room, the others say how far this got.
+                edge = edge.max(ops.last().filter(|_| ops.len() == most).map(|o| (o.link.at, o.hash)));
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        match edge {
+            Some((_, h)) => (p.around, p.loaded, p.after) = (Some(h), PAGE, PAGES - PAGE),
+            None => p.loaded += PAGE,
+        }
+        Ok(())
+    }
+
+    /// The same for later ones.
+    pub fn load_newer(&mut self, room: &Hash) -> Res {
+        let Some(at) = self.around(room)? else { return Ok(()) };
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let (before, most) = (p.loaded, p.after);
+        let mut edge: Option<(Moment, Hash)> = None;
+        if before + most + PAGE > PAGES {
+            for r in self.directs_beside(room) {
+                let ops = self.store.after(self.places[&r].room.n, at, self.now, most)?;
+                if let Some(o) = ops.last().filter(|_| ops.len() == most) {
+                    let last = (o.link.at, o.hash);
+                    edge = Some(edge.map_or(last, |e| e.min(last)));
+                }
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        match edge {
+            Some((_, h)) => (p.around, p.loaded, p.after) = (Some(h), PAGES - PAGE, PAGE),
+            None => p.after += PAGE,
+        }
+        Ok(())
+    }
+
+    /// Once the newest messages are on the screen again, the chat goes on from its end, so that new ones show.
+    pub fn reach_end(&mut self, room: &Hash) -> Res {
+        let at = self.around(room)?;
+        let Some(p) = self.places.get(room) else { return Ok(()) };
+        let mut all = PAGE;
+        if let Some(at) = at {
+            for r in self.directs_beside(room) {
+                let n = self.places[&r].room.n;
+                let later = self.store.after(n, at, self.now, p.after)?.len();
+                if later == p.after {
+                    return Ok(());
+                }
+                all = all.max(later + self.store.before(n, at, self.now, p.loaded)?.len());
+            }
+        }
+        let p = self.places.get_mut(room).expect("it was there a moment ago");
+        (p.around, p.loaded) = (None, all);
+        Ok(())
+    }
+
+    fn collect(&self, room: &Hash, around: Option<(Moment, Hash)>, most: usize, after: usize, v: &mut ChatView) -> Res {
         let p = &self.places[room];
         let n = p.room.n;
         let end = (Moment { ms: i64::MAX, tick: u32::MAX }, Hash([255; 48]));
-        let mut ops;
+        let mut ops = self.store.before(n, around.unwrap_or(end), self.now, most)?;
+        let more = ops.len() == most;
+        v.more |= more;
+        ops.reverse();
         if let Some(at) = around {
-            ops = self.store.before(n, at, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
-            let later = self.store.after(n, at, self.now, most)?;
-            v.newest &= later.len() < most;
+            let later = self.store.after(n, at, self.now, after)?;
+            v.newest &= later.len() < after;
             ops.extend(later);
-        } else {
-            ops = self.store.before(n, end, self.now, most)?;
-            v.more |= ops.len() == most;
-            ops.reverse();
         }
-        let first = if ops.len() >= most { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
+        let first = if more { ops.first().map_or(0, |o| o.link.at.ms) } else { i64::MIN };
         let last = if v.newest { i64::MAX } else { ops.last().map_or(i64::MAX, |o| o.link.at.ms) };
         for op in &ops {
             if !self.is_hidden(room, op)
@@ -466,38 +745,65 @@ impl Node {
                 v.msgs.push(m);
             }
         }
+        let lines: Vec<(Hash, i64)> = self.store.get(&lines(room))?.unwrap_or_default();
+        let ahead: Vec<(i64, i64)> =
+            ops.iter().map(|o| (o.link.at.ms, o.link.said())).filter(|(at, said)| at > said).collect();
         for e in &p.room.list().events {
-            if (first..=last).contains(&e.time)
-                && let Some((who, notice)) = self.notice(p, &e.did)
+            let came = || lines.iter().find(|(id, _)| *id == e.id).map_or(e.said, |l| l.1);
+            let at = if ahead.is_empty() { e.time } else { line_at(e.time, came().min(e.said), &ahead) };
+            if (first..=last).contains(&at)
+                && let Some((who, notice)) = self.notice(p, &e.id, &e.did)
             {
-                v.msgs.push(MsgView { notice: Some(notice), ..blank(e.id, who, e.time) });
+                let time = came().min(self.now);
+                v.msgs.push(MsgView { notice: Some(notice), time, ..blank(e.id, who, at) });
+            }
+        }
+        for (d, place) in p.room.clashes() {
+            if let Some(who) = p.room.person_of(d)
+                && let Some((_, l)) = self.store.at_place(n, d, place)?
+                && (first..=last).contains(&l.at.ms)
+            {
+                let id = Hash::of("warble clash", &[&room.0, &d.0]);
+                v.msgs.push(MsgView {
+                    notice: Some(Notice::TwoWays { who }),
+                    time: l.said(),
+                    ..blank(id, who, l.at.ms)
+                });
             }
         }
         Ok(())
     }
 
     /// The line in the chat for a change of the member list, if it has one.
-    fn notice(&self, p: &Place, did: &Did) -> Option<(Hash, Notice)> {
+    fn notice(&self, p: &Place, change: &Hash, did: &Did) -> Option<(Hash, Notice)> {
         let l = p.room.list();
-        Some(match did {
-            Did::Made { by } if p.is_room() => (*by, Notice::Made { by: *by }),
+        // Someone who has reset their identity since is still the same person, as with what they said.
+        let now = |who: &Hash| l.now(who);
+        let all = |who: &[Hash]| who.iter().map(now).collect::<Vec<_>>();
+        let (who, n) = match did {
+            Did::Made { by } if p.is_room() => (now(by), Notice::Made { by: now(by) }),
             Did::Joined { who, by, .. } => {
-                let open = l.members.get(who).is_some_and(|m| m.from < m.joined);
-                (*who, Notice::Joined { who: *who, by: *by, like: self.looks_like(&p.room, who), open })
+                let who = now(who);
+                let open = l.members.get(&who).is_some_and(Member::sees_more);
+                (who, Notice::Joined { who, by: now(by), like: self.looks_like(&p.room, &who), open })
             }
-            Did::Bot { who, by } => (*who, Notice::Bot { who: *who, by: *by }),
-            Did::DeviceAdded { who, .. } if p.is_room() => (*who, Notice::DeviceAdded { who: *who }),
-            Did::DeviceGone { who, .. } => (*who, Notice::DeviceGone { who: *who }),
+            Did::Bot { who, by } => (*who, Notice::Bot { who: *who, by: now(by) }),
+            Did::DeviceAdded { who, .. } if p.is_room() => (now(who), Notice::DeviceAdded { who: now(who) }),
+            Did::DeviceGone { who, .. } => (now(who), Notice::DeviceGone { who: now(who) }),
             Did::Removed { who, by, since } => {
-                let links =
-                    l.invites.values().any(|i| i.by == self.me.id && i.off.is_some() && i.card.until > self.now);
-                (*by, Notice::Removed { who: who.clone(), by: *by, cleared: since.is_some(), links })
+                let ended = |i: &&Invite| i.off == Some(*change) && i.card.until > self.now;
+                let links = l.invites.values().filter(ended).any(|i| i.by == self.me.id);
+                (now(by), Notice::Removed { who: all(who), by: now(by), cleared: since.is_some(), links })
             }
-            Did::Left { who } => (*who, Notice::Left { who: *who }),
-            Did::Reset { new, .. } => (*new, Notice::Reset { who: *new }),
-            Did::Owner { who } => (*who, Notice::Owner { who: *who }),
+            Did::Left { who } => (now(who), Notice::Left { who: now(who) }),
+            Did::Reset { new, .. } => (now(new), Notice::Reset { who: now(new) }),
+            Did::Owner { who } => (now(who), Notice::Owner { who: now(who) }),
+            Did::Overruled { who, by, role } => {
+                (now(by), Notice::Overruled { who: all(who), by: now(by), role: *role })
+            }
             _ => return None,
-        })
+        };
+        Some((who, n))
     }
 
     fn msg_view(&self, room: &Hash, op: &Op) -> Res<Option<MsgView>> {
@@ -505,17 +811,24 @@ impl Node {
         let n = p.room.n;
         let Some(who) = p.room.person_of(&op.link.by) else { return Ok(None) };
         let mut m = blank(op.hash, who, op.link.at.ms);
+        m.time = op.link.said().min(op.shows);
         let mut asked = None;
         match self.opened(room, op) {
             Some(What::Say { text, re, files, preview, ask }) => {
                 m.text = tidy(&text);
                 m.re = re;
                 m.files = files.into_iter().map(|f| self.file_view(f, room)).collect();
-                m.preview = preview;
+                m.preview = preview.filter(|p| p.url.contains("://") && m.text.contains(&p.url));
                 asked = ask;
             }
             Some(What::Command { name, values, .. }) => m.command = Some((clean(&name, 100), values)),
+            Some(What::Call { ms: None } | What::HungUp)
+                if self.store.get(&turned_down(&op.hash))?.unwrap_or(false) =>
+            {
+                m.notice = Some(Notice::TurnedDown { who });
+            }
             Some(What::Call { ms }) => m.notice = Some(Notice::Call { who, ms }),
+            Some(What::HungUp) => m.notice = Some(Notice::HungUp { who }),
             _ => return Ok(None),
         }
         let mut answers: Vec<(Hash, Option<u32>, Vec<Given>)> = vec![];
@@ -527,7 +840,7 @@ impl Node {
             for (name, (_, c, vals)) in
                 self.store.all::<(Moment, Option<u32>, Vec<Given>)>(&format!("answer {n} {} ", op.hash.hex()))?
             {
-                if let Some(w) = name.rsplit_once(' ').and_then(|(_, h)| crate::own::hash(h)) {
+                if let Some(w) = name.rsplit(' ').next().and_then(crate::own::hash) {
                     put(w, c, vals);
                 }
             }
@@ -544,9 +857,17 @@ impl Node {
                 continue;
             }
             match o.what {
-                Some(What::Edit { text, .. }) if w == who => (m.text, m.edited) = (tidy(&text), true),
+                Some(What::Edit { text, .. }) if w == who => {
+                    let text = tidy(&text);
+                    // The picture of a page goes with the link to it.
+                    m.preview = m.preview.take().filter(|_| link(&m.text) == link(&text));
+                    (m.text, m.edited) = (text, true);
+                }
                 Some(What::EditAsk { ask, .. }) if w == who => asked = Some(ask),
-                Some(What::Preview { preview, .. }) if w == who => m.preview = preview,
+                Some(What::Preview { preview, .. }) if w == who => {
+                    // A card is only ever about a link that the message has.
+                    m.preview = preview.filter(|p| p.url.contains("://") && m.text.contains(&p.url));
+                }
                 Some(What::React { emoji, on, .. }) => {
                     let emoji = clean(&emoji, 32);
                     let i = m.reactions.iter().position(|(e, _)| *e == emoji);
@@ -588,17 +909,21 @@ impl Node {
         let files = m.files.iter().any(|(f, _)| f.size <= SMALL && self.files.is_unsent(&f.id));
         // Another device of this person has it, but only this one knows if anyone else does.
         let elsewhere = op.link.by != self.me.device;
-        if (op.reached && !files) || elsewhere || m.held.is_some() || self.now - op.link.at.ms < SOON {
+        if (op.reached && !files) || elsewhere || m.held.is_some() || self.now - op.link.said() < SOON {
             return None;
         }
         let list = p.room.list();
         let own = |b: &Option<Bot>| b.as_ref().is_some_and(|b| b.owner == self.me.id);
-        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && !own(&m.bot)) {
-            // Nobody else is in the room yet, so there is nobody to wait for.
+        let for_them = |m: &Member| !own(&m.bot) && !p.room.is_before(&self.store, &m.from, &op.link);
+        if !p.is_direct() && !list.members.iter().any(|(w, m)| *w != self.me.id && for_them(m)) {
+            // Nobody else was in the room yet, and whoever came later doesn't get what was said before.
             return None;
         }
         if self.is_cut_off() {
             return Some(Wait::Net);
+        }
+        if p.room.is_apart() {
+            return Some(Wait::Versions);
         }
         Some(p.with(&self.me.id).map_or(Wait::Anyone, Wait::Person))
     }
@@ -637,11 +962,17 @@ impl Node {
     }
 
     pub fn request_views(&self) -> Vec<RequestView> {
-        self.doors
-            .requests()
-            .map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at })
-            .collect()
+        let all = self.doors.requests();
+        let mut all: Vec<_> =
+            all.map(|r| RequestView { who: r.who, name: clean(&r.name, 32), text: tidy(&r.text), at: r.at }).collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.at));
+        all
     }
+}
+
+/// The first link in a text, with whatever touches it.
+fn link(text: &str) -> Option<&str> {
+    text.split_whitespace().find(|w| w.contains("://"))
 }
 
 /// A line in the chat with nothing in it yet.
@@ -650,6 +981,7 @@ pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
         id,
         who,
         at,
+        time: at,
         text: String::new(),
         edited: false,
         re: None,
@@ -664,9 +996,69 @@ pub fn blank(id: Hash, who: Hash, at: i64) -> MsgView {
     }
 }
 
+/// Whatever shows this much later than it was said was held back.
+const LATE: i64 = 5000;
+
+/// Someone who says more than can show.
+pub struct Flood {
+    since: i64,
+    count: i64,
+}
+
+impl Flood {
+    /// Counts one more message, and says whether this has gone on for ten minutes. After a clock that was ahead, a few
+    /// messages show late as well, but whoever floods a room says something every second or so.
+    fn goes_on(&mut self, said: i64) -> bool {
+        self.count += 1;
+        let long = said - self.since;
+        long > 600_000 && self.count * 2000 > long
+    }
+}
+
+/// Where the line for a change of the member list goes. After someone's clock was ahead, messages are dated later than they
+/// were said, for a day at most. The line comes after those that were there before it.
+fn line_at(time: i64, said: i64, ahead: &[(i64, i64)]) -> i64 {
+    ahead.iter().filter(|(_, s)| *s <= said).map(|(at, _)| *at).fold(time, i64::max)
+}
+
 #[cfg(test)]
 mod tests {
+    use warble_sync::log::Pace;
+
     use super::*;
+
+    #[test]
+    fn a_wrong_clock_is_no_flood() {
+        // It all comes in at once, long after it was said.
+        let floods = |said: &[i64]| {
+            let (mut pace, mut flood) = (Pace::default(), None);
+            said.iter().any(|at| {
+                if pace.show(*at) - at < LATE {
+                    flood = None;
+                    return false;
+                }
+                flood.get_or_insert(Flood { since: *at, count: 0 }).goes_on(*at)
+            })
+        };
+        let start = 1_800_000_000_000;
+        // One message is dated half an hour ahead, and the next ones are right again.
+        let mut said = vec![start, start + 30 * 60_000];
+        said.extend((1..8).map(|i| start + i * 110_000));
+        assert!(!floods(&said));
+        let many = |every: i64| (0..12 * 60_000 / every).map(|i| start + i * every).collect::<Vec<_>>();
+        assert!(!floods(&many(1500)));
+        assert!(floods(&many(300)));
+    }
+
+    #[test]
+    fn lines_stay_where_they_were_said() {
+        // Two messages are dated ahead. Someone is removed between them, and someone else had come before both.
+        let ahead = [(1200, 1000), (1201, 1100)];
+        assert_eq!(line_at(1050, 1050, &ahead), 1200);
+        assert_eq!(line_at(1150, 1150, &ahead), 1201);
+        assert_eq!(line_at(900, 900, &ahead), 900);
+        assert_eq!(line_at(1300, 1300, &ahead), 1300);
+    }
 
     #[test]
     fn mentions() {
@@ -681,5 +1073,6 @@ mod tests {
     #[test]
     fn text_is_tidied() {
         assert_eq!(tidy("a\u{202e}b\nc\u{7}"), "ab\nc");
+        assert_eq!(tidy(&format!("a{}b", "\u{301}".repeat(30))), format!("a{}b", "\u{301}".repeat(4)));
     }
 }

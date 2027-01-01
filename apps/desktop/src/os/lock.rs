@@ -2,7 +2,8 @@
 // Copyright (C) The Warble Contributors
 
 //! The lock in front of the identity. The system gives the key out only to the person at this computer: Windows Hello,
-//! or Touch ID and the Mac's password. Linux has nothing like it, so people pick a passphrase there.
+//! or Touch ID and the Mac's password. Linux has nothing like it, so people pick a passphrase there, and also on a PC
+//! where Windows Hello isn't set up.
 
 use zeroize::Zeroizing;
 
@@ -59,8 +60,12 @@ mod sys {
         });
     }
 
+    pub fn works() -> bool {
+        KeyCredentialManager::IsSupportedAsync().and_then(|a| a.join()).unwrap_or(false)
+    }
+
     pub fn make() -> Result<Key, Error> {
-        if !KeyCredentialManager::IsSupportedAsync()?.join()? {
+        if !works() {
             return Err("Windows Hello isn't set up".into());
         }
         bring_up();
@@ -98,6 +103,11 @@ mod sys {
         fn warble_lock_open(blob: *const u8, size: usize, why: *const std::ffi::c_char, key: *mut u8) -> bool;
     }
 
+    /// Every Mac that Warble runs on has it. Without a password it fails later, when the lock is made.
+    pub fn works() -> bool {
+        true
+    }
+
     pub fn make() -> Result<Key, Error> {
         let (mut blob, mut key) = (vec![0; 4096], Zeroizing::new([0; 32]));
         // SAFETY: the buffers are as large as they say, and the key has 32 bytes.
@@ -121,6 +131,10 @@ mod sys {
 mod sys {
     use super::{Error, Key};
 
+    pub fn works() -> bool {
+        false
+    }
+
     pub fn make() -> Result<Key, Error> {
         Err("Linux has none".into())
     }
@@ -130,4 +144,4 @@ mod sys {
     }
 }
 
-pub use sys::{make, open};
+pub use sys::{make, open, works};

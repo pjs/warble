@@ -11,6 +11,7 @@ use super::art::{face, ic, ic_w, room_face};
 use super::people;
 use super::tags::{Element, button, div, h2, span};
 use crate::app::{App, Item, Line, Menu, Open, Os, Popup};
+use crate::model::Button;
 use crate::t;
 
 /// An icon-only button. The label doubles as the tooltip and the name a screen reader says.
@@ -25,7 +26,7 @@ pub fn ib_s(icon: &'static str, size: f32, label: impl Into<String>) -> El<App> 
 
 /// The shortcut that is shown next to a label.
 pub fn with_key(a: &App, e: El<App>, key: &str) -> El<App> {
-    e.attr("data-key", a.keys(key))
+    if key.is_empty() { e } else { e.attr("data-key", a.keys(key)) }
 }
 
 pub fn pressed(e: El<App>, on: bool) -> El<App> {
@@ -167,15 +168,31 @@ pub struct Dialog {
     pub foot: Vec<Kid<App>>,
     /// What closing it does.
     pub close: crate::app::Act,
+    /// Whether a click beside it leaves it open.
+    pub stays: bool,
 }
 
 impl Dialog {
     pub fn new(title: impl Into<String>, close: crate::app::Act) -> Self {
-        Self { title: title.into(), sub: None, width: 460.0, icon: None, body: Vec::new(), foot: Vec::new(), close }
+        Self {
+            title: title.into(),
+            sub: None,
+            width: 460.0,
+            icon: None,
+            body: Vec::new(),
+            foot: Vec::new(),
+            close,
+            stays: false,
+        }
     }
 
     pub fn sub(mut self, text: impl Into<String>) -> Self {
         self.sub = Some(text.into());
+        self
+    }
+
+    pub fn stays(mut self) -> Self {
+        self.stays = true;
         self
     }
 
@@ -200,7 +217,7 @@ impl Dialog {
     }
 
     pub fn show(self) -> El<App> {
-        let (shut, shut2) = (self.close.clone(), self.close);
+        let (shut, shut2, stays) = (self.close.clone(), self.close, self.stays);
         let head = div("hd")
             .kid(self.icon)
             .kid(
@@ -225,7 +242,7 @@ impl Dialog {
             .on(On::Down, move |a, c| {
                 // Only a click beside the window closes it.
                 let w = c.pointer;
-                if c.rect.has(w) {
+                if c.rect.has(w) && !stays {
                     shut2(a, c)
                 }
             })
@@ -237,7 +254,8 @@ impl Dialog {
 pub fn menu(a: &App, m: &Menu) -> El<App> {
     let room = match m.at {
         Anchor::Above { of, .. } => of.y,
-        _ => a.size.1,
+        _ if &*m.win == "main" => a.size.1,
+        _ => m.room,
     } - 14.0;
     let role = if matches!(m.what, Popup::Items(_)) { "menu" } else { "dialog" };
     let mut e = div("menu")
@@ -265,11 +283,16 @@ pub fn menu(a: &App, m: &Menu) -> El<App> {
 }
 
 /// Arrow keys walk through a menu.
-fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
+fn menu_keys(a: &mut App, c: &mut warble_ui::Cx) {
     use warble_ui::Key;
     let by = match c.key() {
         Some(Key::Down) => 1,
         Some(Key::Up) => -1,
+        Some(Key::Escape) => {
+            a.menu = None;
+            c.take();
+            return;
+        }
         _ => return,
     };
     c.ask(warble_ui::Ask::Step(by));
@@ -279,6 +302,8 @@ fn menu_keys(_: &mut App, c: &mut warble_ui::Cx) {
 /// The lines of a menu. `depth` tells a submenu from the menu it belongs to.
 fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize) -> Vec<El<App>> {
     let mut out = Vec::new();
+    // In a list to pick from, the keyboard starts at what is picked.
+    let pick = depth == 0 && list.iter().all(|x| x.check.is_some() || matches!(x.line, Line::Separator));
     for (i, x) in list.iter().enumerate() {
         let e = match x.line {
             Line::Separator => div("msep"),
@@ -321,18 +346,38 @@ fn items(a: &App, list: &[Item], open: &[(usize, warble_ui::Rect)], depth: usize
                         }
                     });
                 let b = if let Some(c) = x.check { b.attr("aria-checked", c.to_string()) } else { b };
-                let b = if more { b.attr("aria-expanded", there.is_some().to_string()) } else { b };
+                let b = if pick && x.check == Some(true) { b.attr("data-first", "") } else { b };
+                let b = if depth > 0 && i == 0 { b.attr("data-first", "") } else { b };
+                let b = if more {
+                    b.attr("aria-expanded", there.is_some().to_string()).on(On::Key, move |a, c| {
+                        if c.key() == Some(&warble_ui::Key::Right) {
+                            unfold(a, depth, Some((i, c.around)));
+                            c.take();
+                        }
+                    })
+                } else {
+                    b
+                };
                 let sub = there.filter(|_| more).map(|r| {
                     // It opens beside its row, moved just enough to stay inside the window.
                     let of = warble_ui::Rect::new(r.x, r.y - 5.0, r.w, r.h);
-                    div("menu").role("menu").anchor(Anchor::Beside { of, gap: 3.0, middle: false }).kids(items(
-                        a,
-                        &x.sub,
-                        open,
-                        depth + 1,
-                    ))
+                    div("menu")
+                        .role("menu")
+                        .label(x.label.clone())
+                        .attr("tabindex", "-1")
+                        .css("outline:none")
+                        .anchor(Anchor::Beside { of, gap: 3.0, middle: false })
+                        .kids(items(a, &x.sub, open, depth + 1))
+                        .on(On::Key, move |a, c| {
+                            if c.key() == Some(&warble_ui::Key::Left) {
+                                unfold(a, depth, None);
+                                c.take();
+                            }
+                        })
                 });
-                div("").css("position:relative").kid(b).kid(sub).on(On::Enter, move |a, c| {
+                // In a narrow window it lies over the rows below.
+                let over = sub.is_some();
+                div("").css("position:relative").css_if(over, "z-index:1").kid(b).kid(sub).on(On::Enter, move |a, c| {
                     unfold(a, depth, more.then_some((i, c.rect)));
                 })
             }
@@ -350,22 +395,39 @@ fn unfold(a: &mut App, depth: usize, which: Option<(usize, warble_ui::Rect)>) {
 
 /// The buttons of the window, drawn the way each system draws them: right on Windows and Linux. A Mac draws its own.
 pub fn window_buttons(a: &App, big: bool) -> Option<El<App>> {
+    match a.os {
+        Os::Mac => None,
+        Os::Linux => linux_buttons(&a.buttons.1, big),
+        Os::Windows => {
+            let three = [Button::Minimize, Button::Maximize, Button::Close];
+            Some(div("wctl").kids(three.map(|b| window_button(b, big, [(16.0, 1.4), (14.0, 1.7), (16.0, 1.5)]))))
+        }
+    }
+}
+
+/// The ones that some Linux desktops have on the left.
+pub fn left_buttons(a: &App, big: bool) -> Option<El<App>> {
+    if a.os == Os::Linux { linux_buttons(&a.buttons.0, big).map(|e| e.cls("left")) } else { None }
+}
+
+fn linux_buttons(b: &[Button], big: bool) -> Option<El<App>> {
+    let one = |b: &Button| window_button(*b, big, [(14.0, 2.0), (12.0, 2.4), (14.0, 2.0)]);
+    (!b.is_empty()).then(|| div("lctl").kids(b.iter().map(one)))
+}
+
+fn window_button(b: Button, big: bool, [min, max, close]: [(f32, f32); 3]) -> El<App> {
     use warble_ui::Ask;
-    let max = if big { t!("Restore") } else { t!("Maximize") };
-    let b = |label: String, icon: El<App>, ask: Ask| {
-        button("").label(label).kid(icon).attr("data-keep-focus", "").click(move |_, c| c.ask(ask.clone()))
+    let (label, icon, (size, width), ask) = match b {
+        Button::Minimize => (t!("Minimize"), "minus", min, Ask::Minimize),
+        Button::Maximize if big => (t!("Restore"), "copy", max, Ask::Maximize),
+        Button::Maximize => (t!("Maximize"), "square", max, Ask::Maximize),
+        Button::Close => (t!("Close"), "x", close, Ask::Close),
     };
-    Some(match a.os {
-        Os::Mac => return None,
-        Os::Linux => div("lctl")
-            .kid(b(t!("Minimize"), ic_w("minus", 14.0, 2.0), Ask::Minimize))
-            .kid(b(max, ic_w(if big { "copy" } else { "square" }, 12.0, 2.4), Ask::Maximize))
-            .kid(b(t!("Close"), ic_w("x", 14.0, 2.0), Ask::Close)),
-        Os::Windows => div("wctl")
-            .kid(b(t!("Minimize"), ic_w("minus", 16.0, 1.4), Ask::Minimize))
-            .kid(b(max, ic_w(if big { "copy" } else { "square" }, 14.0, 1.7), Ask::Maximize))
-            .kid(b(t!("Close"), ic_w("x", 16.0, 1.5), Ask::Close)),
-    })
+    button("")
+        .label(label)
+        .kid(ic_w(icon, size, width))
+        .attr("data-keep-focus", "")
+        .click(move |_, c| c.ask(ask.clone()))
 }
 
 /// The number on a badge. Big ones stop, so a count never covers what it counts.

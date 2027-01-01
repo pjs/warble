@@ -5,10 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Seed, Use};
-use warble_crypto::identity::{Master, Person, device_id};
+use warble_crypto::identity::{Master, Person};
 use warble_crypto::mls::MemberKey;
 use warble_crypto::vault::{self, Cost, Locked};
 use warble_crypto::{Hash, pack, random, seal, unpack};
+use warble_net::Finder;
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::room::Me;
 use warble_sync::store::Store;
@@ -110,6 +111,15 @@ pub fn inbox(device: &Seed) -> seal::Box {
     seal::Box::from_seed(warble_crypto::derive(&device.0, b"", "warble inbox"))
 }
 
+/// What a device finds others by in the DHT. Whoever takes its place needs it, too, because others leave their records for
+/// the old device until they know the new one.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Trace {
+    /// The secret half of its address key.
+    pub address: [u8; 32],
+    pub finder: Finder,
+}
+
 /// What a device is called, and what it runs on.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -119,26 +129,20 @@ pub struct Machine {
 
 impl Account {
     /// A new device of a person.
-    pub fn new(person: Person, identity: &Key, copy: Vec<u8>, m: &Machine, now: i64) -> Self {
+    pub fn new(person: Person, identity: &Key, copy: Vec<u8>, now: i64) -> Self {
         let device = Seed::new();
         let key = Key::from_seed(&device);
         let address: [u8; 32] = random();
-        let card = DeviceCard {
-            person: person.id(),
-            key: key.public().clone(),
-            address: warble_net::address_of(&address),
-            inbox: inbox(&device).public(),
-            name: m.name.clone(),
-            system: m.system.clone(),
-            made: now,
-            version: 0,
-        };
+        // Every room gets the card, and what someone calls their computer is nobody's business there. Their own devices
+        // tell each other.
+        let card = DeviceCard::new(person.id(), key.public().clone(), &address, inbox(&device).public(), now);
+        let id = card.id();
         let badge = Badge { person: person.id(), key: key.public().clone() };
         Self {
             card: Signed::new(identity, Use::Device, card),
-            badge: Signed::new(identity, Use::Device, badge),
+            badge: Signed::new(identity, Use::Badge, badge),
             person,
-            member: pack(&MemberKey::new(device_id(key.public()), &key)),
+            member: pack(&MemberKey::new(id, &key)),
             device,
             address,
             copy,
@@ -152,11 +156,16 @@ impl Account {
         Ok(Me {
             person: self.person.clone(),
             id: self.person.id(),
-            device: device_id(key.public()),
+            device: self.card.what.id(),
             member: unpack(&self.member).map_err(|_| "the keys of this device are damaged")?,
             key,
             card: self.card.clone(),
         })
+    }
+
+    /// What this device finds others by.
+    pub fn trace(&self) -> Trace {
+        Trace { address: self.address, finder: Finder::new(&self.device.0, &self.card.what.inbox) }
     }
 
     pub fn load(store: &Store) -> Res<Option<Self>> {
@@ -174,4 +183,18 @@ pub fn keep(store: &Store, k: &Kept) -> Res {
 
 pub fn kept(store: &Store) -> Res<Kept> {
     store.get("kept")?.ok_or_else(|| Fail::from("the keys of this person are missing"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever links to a device knows it by the address on its card.
+    #[test]
+    fn a_card_names_the_address_that_the_network_uses() {
+        let m = Master::new();
+        let a = Account::new(m.person(), &Secrets::of(&m, false).key(), m.copy().public(), 1);
+        assert_eq!(a.card.what.address, warble_net::address_of(&a.address));
+        assert!(warble_sync::cards::check_device(&a.person, &a.card));
+    }
 }

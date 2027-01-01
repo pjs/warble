@@ -7,22 +7,29 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use warble_crypto::{Hash, pack};
+use warble_net::Link;
 use warble_sync::call::{Call, CallCx, CallMsg, CallOut};
 use warble_sync::log::What;
 
 use crate::Res;
 use crate::api::{Event, Showing, Talker};
-use crate::media::{Fan, Path, Route, tag};
+use crate::media::{Fan, Kind, Path, Route, mostly, tag};
 use crate::node::{Node, clock};
-use crate::people::clean;
-use crate::wire::{Beat, InVoice, Signal, Wire};
+use crate::people::{BEAT, clean};
+use crate::spread::Seat;
+use crate::wire::{Beat, InVoice, Signal, Want, Wire};
 
+/// A call that has been going on for this long, in milliseconds, goes on when there is another one, and not the one with the
+/// lower name.
+const SETTLED: i64 = 5000;
 /// How long it rings.
 const RING: Duration = Duration::from_secs(30);
-/// With more people than this, one member sends everything to everyone.
-const MESH: usize = 10;
 /// Someone who only looks at a beat once in a while counts as gone after this long.
 const STALE: Duration = Duration::from_secs(65);
+/// Not everyone tells the same thing at the same moment.
+const MOMENT: Duration = Duration::from_secs(3);
+/// Whoever comes into voice tells it once more when they are inside. After this long they aren't on the way any more.
+const ON_THE_WAY: Duration = Duration::from_secs(15);
 
 struct Mine {
     room: Hash,
@@ -35,7 +42,29 @@ struct Mine {
     /// Someone else has been in it.
     met: bool,
     watching: bool,
+    /// Since when nobody else has been in it any more.
+    alone: Option<Instant>,
+    /// How often in a row this device's line was too weak for the call, up to `WEAK`. From there on one member sends
+    /// everything to everyone, so it can't be told any more whether it got better.
+    weak: u8,
+    /// Since when it has been like that, and how often it was before.
+    weakened: (Option<Instant>, u32),
 }
+
+const WEAK: u8 = 3;
+/// It may only have been a short jam, so after this long the call goes straight to everyone again. Each time that this
+/// turns out to be too much, it takes twice as long.
+const STRONGER: Duration = Duration::from_secs(600);
+/// What a device scores that would be no help as a host. Then everyone rather sends to everyone else.
+const NO_HELP: u32 = 1;
+/// What a device whose line is poor right now scores as a host. Only one that is too weak for the call is worse.
+const POOR: u32 = 2;
+/// What the voices take on their way to one of the others, in kbps, with everything around them: three who speak at once.
+const VOICES: u32 = 3 * 190;
+/// Whoever had to pass on more than they want to isn't asked again for this long, if there is someone else.
+const OVER: Duration = Duration::from_secs(600);
+/// What each device in the call that a host gets through to badly takes off its score. The rest of it is less than this.
+const REACH: u32 = 1000;
 
 #[derive(Default)]
 pub struct Calls {
@@ -44,17 +73,46 @@ pub struct Calls {
     pub deaf: bool,
     hears: bool,
     shows: Option<Showing>,
-    watches: BTreeMap<Hash, u8>,
-    /// The room that has to hear at once what changed.
-    pub news: Option<Hash>,
+    watches: BTreeMap<Hash, Want>,
+    /// The rooms that still have to hear with a signature what changed, and from when on.
+    news: HashMap<Hash, Instant>,
+    /// Someone else in the room came into voice or went over to another call.
+    news_of_others: bool,
+    /// Someone came into the call of this device, or left it.
+    new_faces: bool,
+    /// Who has the keys of this device's call without saying that they are in it.
+    unsaid: Unsaid,
     /// Who is ringing, in which chat, since when.
     rings: HashMap<Hash, (Hash, Instant)>,
     /// Calls that this person turned down or let ring.
     refused: HashSet<Hash>,
+    /// The call that this device left last, and the last moment it knew. The next one goes on from there.
+    left: Option<Hash>,
+    until: i64,
+    /// The chats where this person has just turned a call down, here or on another device.
+    turned_down: HashMap<Hash, Instant>,
     seen: VecDeque<Hash>,
+    /// Packages of those who asked over this device to come into a call: the name, where the question came from, and who
+    /// wants to have it.
+    ways: VecDeque<(Hash, Hash, HashSet<Hash>)>,
     /// The large call that this device passes on for the others.
     host: Option<Hash>,
+    /// Who passed the voices on at the last look, for the log.
+    through: Option<Hash>,
+    /// Whom this device only reaches through a public relay, as it last told each room. The others aren't in here.
+    far: HashMap<Hash, Vec<Hash>>,
     beats: u32,
+    /// How many looks in a row found this device's line poor, and when it last was.
+    poor: (u8, Option<Instant>),
+    /// To how many of those in voice the way is a bad one, at the last look and for longer than that.
+    bad: [u32; 2],
+    /// When the voices that this device passes on last took more than it may give to others.
+    pub over: Option<Instant>,
+    /// For how many looks in a row someone else would have been the better host for that reason.
+    fewer: u32,
+    /// The score that the others know. They decide by it, so this device does, too. Otherwise two could each wait for the
+    /// other to pass a call on.
+    pub told: u32,
 }
 
 impl Calls {
@@ -70,9 +128,53 @@ impl Calls {
         self.rings.contains_key(chat)
     }
 
+    /// Whether the call that nobody took in this chat is one that this person turned down. It is nothing they missed then.
+    pub fn was_turned_down(&mut self, chat: &Hash) -> bool {
+        self.turned_down.remove(chat).is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    }
+
     /// Whoever was removed from the room is out of its call, too. The call's own keys change with the member list.
     pub fn drop_people(&mut self, _: &Hash, who: &[Hash]) {
         self.watches.retain(|w, _| !who.contains(w));
+    }
+}
+
+/// The apps of those in a call tell that they are, but only its keys say who can really hear it. So whoever has them is
+/// shown to everyone in the call, whatever their app says.
+#[derive(Default)]
+struct Unsaid(HashMap<Hash, (Instant, Instant)>);
+
+impl Unsaid {
+    /// Notes who has the keys right now and doesn't say so. Whoever comes and goes doesn't start anew each time.
+    fn look(&mut self, all: impl Iterator<Item = Hash>, says: impl Fn(&Hash) -> bool, now: Instant) {
+        for d in all.filter(|d| !says(d)) {
+            self.0.entry(d).or_insert((now, now)).1 = now;
+        }
+        self.0.retain(|d, (_, last)| !says(d) && now.duration_since(*last) < Duration::from_secs(60));
+    }
+
+    /// Who is to be shown. What someone says about themselves may come a bit later than the keys, and after a goodbye it
+    /// takes a while until these change.
+    fn shown(&self, has: impl Fn(&Hash) -> bool, leaves: impl Fn(&Hash) -> bool, now: Instant) -> Vec<Hash> {
+        let long = |d: &Hash| Duration::from_secs(if leaves(d) { 20 } else { 5 });
+        let all = self.0.iter().filter(|(d, (since, _))| has(d) && now.duration_since(*since) >= long(d));
+        all.map(|(d, _)| *d).collect()
+    }
+}
+
+/// What this device has to offer as a host.
+pub struct Offer {
+    place: warble_net::Place,
+    /// The most it has uploaded without trouble, in kbps.
+    upload: u32,
+    looked: Option<Instant>,
+    /// How much it had sent in all, and when.
+    sent: (u64, Instant),
+}
+
+impl Offer {
+    pub fn new(upload: u32) -> Self {
+        Self { place: warble_net::Place::default(), upload, looked: None, sent: (0, Instant::now()) }
     }
 }
 
@@ -80,6 +182,12 @@ macro_rules! call_cx {
     ($n:expr, $list:expr) => {
         CallCx { me: &$n.me, list: &$list, now: clock() }
     };
+}
+
+/// Whether one device went into voice later than another one, from how many milliseconds ago each of them did. If it was
+/// at nearly the same time, their names decide, so that both come to the same answer.
+fn later(a: &Hash, a_ago: i64, b: &Hash, b_ago: i64) -> bool {
+    if (a_ago - b_ago).abs() < 2000 { a > b } else { a_ago < b_ago }
 }
 
 impl Node {
@@ -94,46 +202,163 @@ impl Node {
         let side = clean(&side, 32);
         if let Some(m) = self.calls.mine.as_mut().filter(|m| m.room == room) {
             m.side = side;
+            if m.watching && !watching {
+                m.since = clock();
+            }
             m.watching = watching;
             self.voice_news(&room);
             return Ok(());
         }
-        self.leave_voice();
+        self.hang_up();
         let list = self.list(&room).ok_or("there is no such room")?;
         if !list.members.contains_key(&self.me.id) {
             return Err("only members join".into());
         }
-        let cx = call_cx!(self, list);
+        let cx = CallCx { now: clock().max(self.calls.until), ..call_cx!(self, list) };
         let there = self.best_call(&room);
         let call = match there {
-            Some(id) => Call::join(cx, id)?,
+            Some(id) => Call::join(cx, id, self.wait_for(&room, &id), self.first_in(&room, &id))?,
             None => Call::start(cx)?,
         };
         let now = clock();
         let first = there.is_none();
-        self.calls.mine = Some(Mine { room, call, side, since: now, began: now, first, met: !first, watching });
+        self.calls.mine = Some(Mine {
+            room,
+            call,
+            side,
+            since: now,
+            began: now,
+            first,
+            met: !first,
+            watching,
+            alone: None,
+            weak: 0,
+            weakened: (None, 0),
+        });
         self.stop_ringing(&room);
         self.tell(Event::InCall(Some(self.chat_of(&room))));
         self.voice_news(&room);
-        self.drain_call()
+        self.drain_call(None)
     }
 
-    /// The call that is going on in a room, the larger one if there are two.
+    /// The call that is going on in a room. When several people start one at the same moment, all of them have to come to
+    /// the same answer, whatever they have heard of so far. So among calls that have just begun only the name counts, and
+    /// it is only for the others how many are in them. One that nobody is in any more comes last.
     fn best_call(&self, room: &Hash) -> Option<Hash> {
-        let all =
-            self.places.get(room)?.beats.iter().filter(|(d, (_, t))| **d != self.me.device && t.elapsed() < STALE);
-        let all = all.filter_map(|(_, (b, _))| b.voice.as_ref());
-        all.map(|v| (std::cmp::Reverse(v.size), v.call)).min().map(|(_, id)| id)
+        let p = self.places.get(room)?;
+        // When one of two hangs up, the call is over for both, even if the other one hasn't said so yet.
+        let over = self.calls.left.filter(|_| p.is_direct());
+        let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
+        // Who is in the call of this device is known for certain.
+        let inside = mine.filter(|m| m.call.is_in()).map(|m| (m.call.id, m.call.who()));
+        let mut all: HashMap<Hash, (usize, i64)> = HashMap::new();
+        for (d, v, ago) in self.voices_with_time(room) {
+            if Some(v.call) == over || self.is_lost(&d) {
+                continue;
+            }
+            let is_in = match inside {
+                Some((id, who)) if id == v.call => who.contains(&d),
+                _ => v.size > 0,
+            };
+            let c = all.entry(v.call).or_default();
+            if is_in {
+                *c = (c.0 + 1, c.1.max(ago));
+            }
+        }
+        if let Some(m) = mine {
+            let c = all.entry(m.call.id).or_default();
+            if m.call.is_in() {
+                *c = (c.0 + 1, c.1.max(clock() - m.since));
+            }
+        }
+        let rank = |(id, (n, age)): (Hash, (usize, i64))| {
+            let settled = if n > 0 && age > SETTLED { n } else { 0 };
+            (std::cmp::Reverse(settled), n == 0, id)
+        };
+        all.into_iter().map(rank).min().map(|(.., id)| id)
+    }
+
+    /// How long the answer of those in a call can take, in milliseconds.
+    fn wait_for(&self, room: &Hash, call: &Hash) -> i64 {
+        // A public relay may still be busy with something else.
+        let slow = self.net.links().iter().any(Link::is_public);
+        let way = |d: &Hash| match self.net.link(d) {
+            Some(l) => l.rtt().as_millis() as i64 + if l.is_public() { 2000 } else { 0 },
+            // Over someone in between.
+            None => 500 + if slow { 4000 } else { 0 },
+        };
+        1000 + self.inside(room, call).iter().map(way).max().unwrap_or(0).min(5000)
+    }
+
+    /// Whoever has been in a call the longest. Most likely they let it in, so they get what they need for that unasked.
+    /// That is big, and when several people have just started calls at the same moment, some of them give theirs up again.
+    /// So over a slow line they have to ask for it.
+    fn first_in(&self, room: &Hash, call: &Hash) -> Option<Hash> {
+        let all: Vec<_> = self.voices_with_time(room).into_iter().filter(|(_, v, _)| v.call == *call).collect();
+        let new = !all.iter().any(|(_, v, ago)| v.size > 0 && *ago > SETTLED);
+        if new && self.net.links().iter().any(Link::is_public) {
+            return None;
+        }
+        all.into_iter().max_by_key(|(d, v, ago)| (v.size > 0, *ago, std::cmp::Reverse(*d))).map(|(d, ..)| d)
+    }
+
+    /// Whether a device is gone, even if it never said so in this room.
+    fn is_lost(&self, d: &Hash) -> bool {
+        match self.net.link(d) {
+            Some(l) => l.is_silent(),
+            // What it says may still come over others, but not for long if none of them has a link to it either.
+            None => self.heard.get(d).is_some_and(|h| {
+                let nobody = || !self.places.values().any(|p| p.room.between(d).next().is_some());
+                h.bye
+                    || h.lost.is_some_and(|t| h.last.is_none_or(|l| l < t))
+                    || h.last.is_none_or(|l| l.elapsed() > MOMENT) && nobody()
+            }),
+        }
+    }
+
+    /// Goes over to another call in the same room if that is the one that goes on.
+    fn go_to_best(&mut self) -> Res {
+        let Some((room, id)) = self.calls.mine.as_ref().map(|m| (m.room, m.call.id)) else { return Ok(()) };
+        let Some(best) = self.best_call(&room).filter(|b| *b != id) else { return Ok(()) };
+        let Some(list) = self.list(&room) else { return Ok(()) };
+        tracing::info!("call {}: goes over to call {}", id.short(), best.short());
+        let until = self.calls.mine.as_ref().map_or(0, |m| m.call.time());
+        let cx = CallCx { now: clock().max(until), ..call_cx!(self, list) };
+        let new = Call::join(cx, best, self.wait_for(&room, &best), self.first_in(&room, &best))?;
+        let Some(m) = &mut self.calls.mine else { return Ok(()) };
+        let mut old = std::mem::replace(&mut m.call, new);
+        (m.met, m.first) = (true, false);
+        // Whoever is in the other one has to know that this device isn't any more.
+        old.leave(cx);
+        for o in old.take() {
+            if let CallOut::Send(to, msg) = o {
+                self.send_call(&room, old.id, to, msg);
+            }
+        }
+        self.drain_call(None)?;
+        self.voice_news(&room);
+        Ok(())
     }
 
     pub fn leave_voice(&mut self) {
+        self.end_call(false);
+    }
+
+    /// The same, because this person wants to. Nobody can say then that the other one didn't answer.
+    pub fn hang_up(&mut self) {
+        self.end_call(true);
+    }
+
+    fn end_call(&mut self, wanted: bool) {
         let Some(mut m) = self.calls.mine.take() else { return };
+        self.calls.left = Some(m.call.id);
         if let Some(list) = self.list(&m.room) {
             m.call.leave(call_cx!(self, list));
+            self.calls.until = m.call.time();
             let room = m.room;
             for o in m.call.take() {
                 if let CallOut::Send(to, msg) = o {
-                    self.send_call(&room, m.call.id, to, msg, None);
+                    self.send_call(&room, m.call.id, to, msg);
                 }
             }
         }
@@ -141,9 +366,14 @@ impl Node {
         self.calls.shows = None;
         self.calls.watches.clear();
         if m.first && self.places.get(&m.room).is_some_and(crate::node::Place::is_direct) {
-            let ms = m.met.then(|| (clock() - m.began).clamp(0, i64::from(u32::MAX)) as u32);
-            let _ = self.say(&m.room, &What::Call { ms });
+            // The time after the other one was lost is no part of the call.
+            let end = clock() - m.alone.map_or(0, |t| t.elapsed().as_millis() as i64);
+            let ms = m.met.then(|| (end - m.began).clamp(0, i64::from(u32::MAX)) as u32);
+            let hung_up = wanted && !m.met;
+            let what = if hung_up { What::HungUp } else { What::Call { ms } };
+            let _ = self.say(&m.room, &what);
             if !m.met
+                && !hung_up
                 && let Some(who) = self.places[&m.room].with(&self.me.id)
             {
                 self.tell(Event::Missed { who, out: true });
@@ -154,11 +384,12 @@ impl Node {
         self.program_left();
     }
 
-    /// Something about this person's voice changed, so the room hears of it at once.
+    /// Something about this person's voice changed, so the room hears of it at once. When many people come at the same
+    /// moment, it changes a few times, and only how it is in the end gets a signature.
     fn voice_news(&mut self, room: &Hash) {
-        self.calls.news = Some(*room);
+        self.calls.news.entry(*room).or_insert_with(|| Instant::now() + Duration::from_secs(1));
         self.dirty.rooms.insert(*room);
-        self.beat();
+        self.beat_in(room, false);
         self.set_routes();
     }
 
@@ -180,7 +411,8 @@ impl Node {
         let m = self.calls.mine.as_ref().filter(|m| m.room == *room)?;
         Some(InVoice {
             call: m.call.id,
-            size: m.call.who().len().max(1) as u32,
+            // Nobody is to come to a call because of someone who only asks to come in.
+            size: m.call.who().len() as u32,
             side: m.side.clone(),
             mute: self.calls.mute,
             deaf: self.calls.deaf,
@@ -188,6 +420,7 @@ impl Node {
             watches: self.calls.watches.clone(),
             watching: m.watching,
             hears: self.calls.hears,
+            weak: m.weak >= WEAK,
             since: m.since,
         })
     }
@@ -200,20 +433,21 @@ impl Node {
     }
 
     /// Watches someone's stream, or stops. Whoever isn't in voice comes into the call only to watch.
-    pub fn watch(&mut self, who: &Hash, level: u8, on: bool) -> Res {
-        if !on {
+    pub fn watch(&mut self, who: &Hash, how: Option<Want>) -> Res {
+        if let Some(Want { level, plays }) = how {
+            let here = self.calls.room().filter(|r| self.shows_in(r, who));
+            let room = here.or_else(|| self.places.keys().find(|r| self.shows_in(r, who)).copied());
+            // The stream may have ended while this was on its way.
+            let Some(room) = room else { return Ok(()) };
+            if !self.calls.is_in(&room) {
+                self.enter_voice(&room, String::new(), true)?;
+            }
+            self.calls.watches.insert(*who, Want { level: level.min(crate::media::LEVELS as u8 - 1), plays });
+        } else {
             self.calls.watches.remove(who);
             if self.calls.watches.is_empty() && self.calls.mine.as_ref().is_some_and(|m| m.watching) {
                 self.leave_voice();
             }
-        } else {
-            let here = self.calls.room().filter(|r| self.shows_in(r, who));
-            let room = here.or_else(|| self.places.keys().find(|r| self.shows_in(r, who)).copied());
-            let room = room.ok_or("they show nothing right now")?;
-            if !self.calls.is_in(&room) {
-                self.enter_voice(&room, String::new(), true)?;
-            }
-            self.calls.watches.insert(*who, level.min(2));
         }
         if let Some(room) = self.calls.room() {
             self.voice_news(&room);
@@ -221,7 +455,7 @@ impl Node {
         Ok(())
     }
 
-    fn shows_in(&self, room: &Hash, who: &Hash) -> bool {
+    pub fn shows_in(&self, room: &Hash, who: &Hash) -> bool {
         self.talkers(room).iter().any(|(d, v)| v.shows.is_some() && self.known.get(d).is_some_and(|k| k.person == *who))
     }
 
@@ -282,6 +516,7 @@ impl Node {
             return self.join_voice(&room, String::new());
         }
         self.stop_ringing(&room);
+        self.calls.turned_down.insert(room, Instant::now());
         self.signal(&room, &Signal::Decline { call }, true);
         Ok(())
     }
@@ -289,8 +524,12 @@ impl Node {
     pub fn on_declined(&mut self, room: &Hash, call: &Hash) -> Res {
         self.calls.refused.insert(*call);
         self.stop_ringing(room);
-        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call && !m.met) {
-            self.leave_voice();
+        if self.calls.mine.as_ref().is_some_and(|m| m.room == *room && m.call.id == *call) {
+            if self.calls.mine.as_ref().is_some_and(|m| !m.met) {
+                self.leave_voice();
+            }
+        } else {
+            self.calls.turned_down.insert(*room, Instant::now());
         }
         Ok(())
     }
@@ -318,12 +557,15 @@ impl Node {
     pub fn on_voice_beat(&mut self, room: &Hash, from: Hash, b: &Beat) -> Res {
         self.set_routes();
         let who = self.known.get(&from).map(|k| k.person);
-        // This person is in voice on one device at a time.
+        // This person is in voice on one device at a time. Another one may show a stream meanwhile.
         if who == Some(self.me.id) {
             if let (Some(v), Some(m)) = (&b.voice, &self.calls.mine)
-                && v.since > m.since
+                && !v.watching
+                && !m.watching
+                && later(&from, b.time - v.since, &self.me.device, clock() - m.since)
             {
                 self.calls.mine.as_mut().expect("checked above").first = false;
+                self.tell(Event::InCallOn(from));
                 self.leave_voice();
             }
             if b.voice.is_some() {
@@ -335,23 +577,26 @@ impl Node {
         match (&b.voice, self.calls.mine.as_mut().filter(|m| m.room == *room)) {
             (Some(v), Some(m)) => {
                 m.met |= v.call == m.call.id;
-                // If two started at once, the larger call goes on, then the one with the lower name.
-                let theirs = (std::cmp::Reverse(v.size), v.call);
-                let mine = (std::cmp::Reverse(m.call.who().len().max(1) as u32), m.call.id);
-                if v.call != m.call.id && theirs < mine {
-                    let list = self.places[room].room.list().clone();
-                    let new = Call::join(call_cx!(self, list), v.call)?;
-                    let m = self.calls.mine.as_mut().expect("it was there a moment ago");
-                    (m.call, m.met) = (new, true);
-                    m.first &= mine.0 < theirs.0;
-                    self.drain_call()?;
-                    self.voice_news(room);
+                // They may have to know that this device asks to come in.
+                if v.call == m.call.id {
+                    m.call.meet(from);
                 }
+                self.drain_call(None)?;
+                // Several beats may come at once, and only what all of them say counts.
+                self.calls.news_of_others = true;
             }
             (Some(v), None) if direct => {
-                let new = clock() - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                // How long they have been calling is told by their clock, which may not be right.
+                let new = b.time - v.since < RING.as_millis() as i64 && !self.calls.refused.contains(&v.call);
+                // Another device of this person is in it already, because it called or answered.
+                let there = self.places[room].beats.iter().any(|(d, (b, t))| {
+                    b.voice.is_some()
+                        && t.elapsed() < STALE
+                        && self.known.get(d).is_some_and(|k| k.person == self.me.id)
+                });
                 if let Some(w) = who
                     && new
+                    && !there
                     && !self.is_blocked(&w)
                     && !v.watching
                     && !self.calls.rings.contains_key(&w)
@@ -373,17 +618,57 @@ impl Node {
 
     // ---- the call's keys ----
 
+    /// A link got better or worse, so some things may have to go another way.
+    pub fn on_way(&mut self) {
+        if self.calls.mine.is_some() || self.calls.host.is_some() {
+            self.set_routes();
+        }
+    }
+
     pub fn on_call_msg(&mut self, d: &Hash, room: Hash, call: Hash, msg: CallMsg) -> Res {
         let Some(list) = self.list(&room) else { return Ok(()) };
         if list.device(d).is_none() {
             return Ok(());
         }
+        let mine = self.calls.mine.as_mut().filter(|m| m.room == room && m.call.id == call);
+        // Whoever has no link to someone who wants to come in asks this device for the package.
+        let ways = &mut self.calls.ways;
+        match &msg {
+            CallMsg::Ask { package, .. } if !ways.iter().any(|w| w.0 == *package) => {
+                ways.push_back((*package, *d, HashSet::new()));
+                if ways.len() > 50 {
+                    ways.pop_front();
+                }
+            }
+            CallMsg::Want(h) if mine.as_ref().is_none_or(|m| !m.call.has(h)) => {
+                if let Some((_, from, who)) = ways.iter_mut().find(|w| w.0 == *h && w.1 != *d) {
+                    who.insert(*d);
+                    let from = *from;
+                    self.send(&from, &Wire::Call { room, call, msg });
+                }
+                return Ok(());
+            }
+            CallMsg::Package(_) => {
+                let name = msg.name();
+                let who = ways.iter_mut().find(|w| w.0 == name).map(|w| std::mem::take(&mut w.2)).unwrap_or_default();
+                if !who.is_empty() {
+                    self.share_call(&room, call, &who, msg.clone());
+                }
+            }
+            _ => {}
+        }
         match self.calls.mine.as_mut().filter(|m| m.room == room && m.call.id == call) {
             Some(m) => {
-                if let Err(e) = m.call.receive(call_cx!(self, list), msg) {
+                if let Err(e) = m.call.receive(call_cx!(self, list), d, msg) {
                     tracing::debug!("something about a call made no sense: {e}");
                 }
-                self.drain_call()?;
+                self.drain_call(Some(d))?;
+            }
+            None if matches!(msg, CallMsg::Has(..) | CallMsg::Want(_) | CallMsg::Package(_)) => {}
+            None if matches!(msg, CallMsg::Hand(..)) => {
+                if let CallMsg::Hand(to, msg) = msg {
+                    self.share_call(&room, call, &to.into_iter().collect(), *msg);
+                }
             }
             None => {
                 // Whoever isn't in the call passes it on, for those in it who have no link to each other.
@@ -392,34 +677,45 @@ impl Node {
                     return Ok(());
                 }
                 self.calls.seen.push_back(h);
-                self.calls.seen.truncate(400);
+                if self.calls.seen.len() > 400 {
+                    self.calls.seen.pop_front();
+                }
                 if self.talkers(&room).iter().any(|(_, v)| v.call == call) {
-                    self.send_call(&room, call, None, msg, Some(d));
+                    self.pass_on(&room, call, msg, d);
                 }
             }
         }
         Ok(())
     }
 
-    fn drain_call(&mut self) -> Res {
+    /// Does what the call asks for. If that comes from a message, `from` is who sent it.
+    fn drain_call(&mut self, from: Option<&Hash>) -> Res {
         let Some(m) = &mut self.calls.mine else { return Ok(()) };
         let (room, id, outs) = (m.room, m.call.id, m.call.take());
         for o in outs {
             match o {
-                CallOut::Send(to, msg) => self.send_call(&room, id, to, msg, None),
-                CallOut::Keys => {
+                CallOut::Send(to, msg) => self.send_call(&room, id, to, msg),
+                CallOut::Share(to, msg) => self.share_call(&room, id, &to.into_iter().collect(), msg),
+                CallOut::Pass(msg) => {
+                    if let Some(d) = from {
+                        self.pass_on(&room, id, msg, d);
+                    }
+                }
+                CallOut::Speak => self.hub.speak(),
+                CallOut::There => self.set_routes(),
+                CallOut::Keys { wait, out } => {
                     let Some(m) = &mut self.calls.mine else { continue };
                     if let Some((place, base)) = m.call.media() {
                         let at = (0..4096).filter_map(|i| Some((i, m.call.at(i)?))).collect();
                         m.met |= m.call.who().len() > 1;
-                        self.hub.set_call(id, place, base, at);
+                        self.hub.set_call(id, place, base, at, wait, out);
                     }
                     self.set_routes();
                 }
                 CallOut::Who => {
                     self.dirty.rooms.insert(room);
-                    self.calls.news = Some(room);
-                    self.beat_soon();
+                    // Someone who came into the call may have missed what was said before.
+                    self.calls.new_faces = true;
                     self.set_routes();
                 }
             }
@@ -427,53 +723,154 @@ impl Node {
         Ok(())
     }
 
-    /// Sends something about a call to everyone in it that this device has a link to, and to those who can pass it on.
-    fn send_call(&self, room: &Hash, call: Hash, to: Option<Hash>, msg: CallMsg, not: Option<&Hash>) {
-        let w = Wire::Call { room: *room, call, msg };
-        if let Some(d) = to
-            && self.net.link(&d).is_some()
-        {
-            self.send(&d, &w);
-            return;
+    /// Those in a call who aren't this device: whoever says so, and whoever has its keys. Two sides that lost each other
+    /// still have to hear of it, and so has someone who hasn't said yet that they are in it.
+    fn inside(&self, room: &Hash, call: &Hash) -> HashSet<Hash> {
+        let mut all: HashSet<Hash> =
+            self.voices(room).into_iter().filter(|(_, v)| v.call == *call).map(|(d, _)| d).collect();
+        if let Some(m) = self.calls.mine.as_ref().filter(|m| m.call.id == *call) {
+            all.extend(m.call.who());
         }
-        let inside: HashSet<Hash> =
-            self.talkers(room).into_iter().filter(|(_, v)| v.call == call).map(|(d, _)| d).collect();
+        all.remove(&self.me.device);
+        all
+    }
+
+    /// Sends something about a call to one device, or to everyone in it that this device has a link to, and to those who
+    /// can pass it on.
+    fn send_call(&self, room: &Hash, call: Hash, to: Option<Hash>, msg: CallMsg) {
+        let Some(d) = to else { return self.share_call(room, call, &self.inside(room, &call), msg) };
+        if self.net.link(&d).is_some() {
+            return self.share_call(room, call, &HashSet::from([d]), msg);
+        }
+        if !msg.is_big() {
+            // Someone has a link to them, and passes it on.
+            let mut all = self.inside(room, &call);
+            all.insert(d);
+            return self.share_call(room, call, &all, msg);
+        }
+        // What is big only goes where it has to, over one of those in between.
+        let msg = match msg {
+            CallMsg::Hand(mut to, m) => {
+                to.insert(0, d);
+                CallMsg::Hand(to, m)
+            }
+            m => CallMsg::Hand(vec![d], Box::new(m)),
+        };
         let linked = self.linked_in(room);
-        let mut to: HashSet<Hash> = linked.iter().filter(|d| inside.contains(d)).copied().collect();
-        if not.is_none() {
-            // For those without a link, one member in between is enough.
-            for d in inside.iter().filter(|d| !linked.contains(d) && **d != self.me.device) {
-                if let Some(p) = self.places.get(room) {
-                    to.extend(p.room.between(d).next().copied());
-                }
+        let between = self.places.get(room).and_then(|p| p.room.between(&d).find(|b| linked.contains(b)).copied());
+        if let Some(b) = between {
+            self.share_call(room, call, &HashSet::from([b]), msg);
+        }
+    }
+
+    fn share_call(&self, room: &Hash, call: Hash, who: &HashSet<Hash>, msg: CallMsg) {
+        let linked = self.linked_in(room);
+        let mut to: HashSet<Hash> = who.iter().filter(|d| self.net.link(d).is_some()).copied().collect();
+        // For those without a link, one member in between is enough.
+        for d in who.iter().filter(|d| !to.contains(d)).copied().collect::<Vec<_>>() {
+            if let Some(p) = self.places.get(room) {
+                to.extend(p.room.between(&d).find(|b| linked.contains(b)).copied());
             }
         }
-        for d in to.iter().filter(|d| Some(*d) != not) {
-            self.send(d, &w);
+        let (big, w) = (msg.is_big(), Wire::Call { room: *room, call, msg });
+        for d in &to {
+            if big { self.send_big(d, &w) } else { self.send(d, &w) }
         }
+    }
+
+    /// Passes something about a call on to those in it who have no link to whoever it came from. A link may also have died
+    /// without anyone knowing yet, so two of those in the call pass it on to everyone. If it is big, they only say that
+    /// they have it.
+    fn pass_on(&self, room: &Hash, call: Hash, msg: CallMsg, from: &Hash) {
+        let Some(p) = self.places.get(room) else { return };
+        let inside = self.inside(room, &call);
+        let theirs: HashSet<&Hash> = p.room.between(from).collect();
+        let me = &self.me.device;
+        let is_in = self.calls.mine.as_ref().is_some_and(|m| m.call.id == call);
+        let spare = is_in && theirs.iter().filter(|d| **d < me && inside.contains(**d)).count() < 2;
+        let linked = self.linked_in(room);
+        let has = match &msg {
+            CallMsg::Commit { count, .. } => Some(CallMsg::Has(msg.name(), *count)),
+            // This is for one device only.
+            CallMsg::Welcome { to, .. } => {
+                let left: HashSet<Hash> =
+                    to.iter().filter(|d| *d != me && *d != from && !theirs.contains(*d)).copied().collect();
+                return self.share_call(room, call, &left, msg);
+            }
+            _ => None,
+        };
+        let has = has.map(|msg| Wire::Call { room: *room, call, msg });
+        let (big, w) = (msg.is_big(), Wire::Call { room: *room, call, msg });
+        for d in linked.iter().filter(|d| inside.contains(d) && *d != from) {
+            if !theirs.contains(d) {
+                if big { self.send_big(d, &w) } else { self.send(d, &w) }
+            } else if spare && let Some(w) = has.as_ref().or((!big).then_some(&w)) {
+                self.send(d, w);
+            }
+        }
+    }
+
+    /// Every other device that says it is in voice in a room.
+    fn voices(&self, room: &Hash) -> Vec<(Hash, InVoice)> {
+        self.voices_with_time(room).into_iter().map(|(d, v, _)| (d, v)).collect()
+    }
+
+    /// The same, with how many milliseconds ago each of them came in. Their clocks may differ from this one.
+    fn voices_with_time(&self, room: &Hash) -> Vec<(Hash, InVoice, i64)> {
+        let Some(p) = self.places.get(room) else { return vec![] };
+        let list = p.room.list();
+        let there = |d: &Hash, t: &Instant| *d != self.me.device && t.elapsed() < STALE && list.device(d).is_some();
+        let all = p.beats.iter().filter(|(d, (_, t))| there(d, t));
+        let ago = |b: &Beat, v: &InVoice, t: &Instant| b.time - v.since + t.elapsed().as_millis() as i64;
+        all.filter_map(|(d, (b, t))| b.voice.as_ref().map(|v| (*d, v.clone(), ago(b, v, t)))).collect()
     }
 
     /// Every other device in voice in a room.
     fn talkers(&self, room: &Hash) -> Vec<(Hash, InVoice)> {
-        let Some(p) = self.places.get(room) else { return vec![] };
-        let list = p.room.list();
-        let mut out: Vec<_> = p
-            .beats
-            .iter()
-            .filter(|(d, (_, t))| **d != self.me.device && t.elapsed() < STALE && list.device(d).is_some())
-            .filter_map(|(d, (b, _))| Some((*d, b.voice.clone()?)))
-            .collect();
+        let mut out = self.voices_with_time(room);
         // For the call this device is in, only the keys say who is there.
         if let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) {
-            out.retain(|(d, v)| v.call != m.call.id || m.call.who().contains(d) || clock() - v.since < 5000);
+            out.retain(|(d, v, ago)| v.call != m.call.id || m.call.who().contains(d) || *ago < 5000);
         }
+        let mut out: Vec<(Hash, InVoice)> = out.into_iter().map(|(d, v, _)| (d, v)).collect();
         out.sort_by_key(|(d, v)| (v.since, *d));
+        out
+    }
+
+    /// Those who only seem to be in a call that this device isn't in, because their computer went off before they could say
+    /// goodbye. Everyone who is still inside tells how many they are when that changes. This is only about what is shown:
+    /// it may be wrong for a moment, and nobody's voice may get lost because of that.
+    fn ghosts(&self, room: &Hash) -> HashSet<Hash> {
+        let Some(p) = self.places.get(room) else { return HashSet::new() };
+        let own = self.calls.mine.as_ref().filter(|m| m.call.is_in()).map(|m| m.call.id);
+        let mut calls: HashMap<Hash, Vec<(Instant, u32, Hash)>> = HashMap::new();
+        let mut out = HashSet::new();
+        for (d, (b, t)) in &p.beats {
+            let Some(v) = b.voice.as_ref().filter(|v| Some(v.call) != own) else { continue };
+            if v.size > 0 {
+                calls.entry(v.call).or_default().push((*t, v.size, *d));
+            } else if t.elapsed() > ON_THE_WAY || t.elapsed() > MOMENT && self.is_lost(d) {
+                out.insert(*d);
+            }
+        }
+        for mut all in calls.into_values() {
+            all.sort_unstable_by(|a, b| b.cmp(a));
+            let (last, size, _) = all[0];
+            let old = |t: &Instant| last.duration_since(*t) > MOMENT;
+            out.extend(all.iter().skip(size as usize).filter(|(t, ..)| old(t)).map(|(.., d)| *d));
+            // Nobody is left who could tell it.
+            if all.iter().all(|(.., d)| out.contains(d) || self.is_lost(d)) {
+                out.extend(all.iter().map(|(.., d)| *d));
+            }
+        }
         out
     }
 
     pub fn voice_view(&self, room: &Hash) -> Vec<(String, Vec<Talker>)> {
         let mut out: Vec<(String, Vec<Talker>)> = vec![(String::new(), vec![])];
         let mut all = self.talkers(room);
+        let ghosts = self.ghosts(room);
+        all.retain(|(d, _)| !ghosts.contains(d));
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
@@ -484,33 +881,181 @@ impl Node {
                 mute: v.mute,
                 deaf: v.deaf,
                 quiet: mine.is_some_and(|m| m.call.is_quiet(&d, clock())),
+                far: v.shows.is_some() && d != self.me.device && self.is_far(room, &d),
                 shows: v.shows,
                 watches: v.watches.into_keys().collect(),
                 watching: v.watching,
             };
             let side = clean(&v.side, 32);
             match out.iter_mut().find(|(s, _)| *s == side) {
-                Some((_, l)) if l.iter().any(|x| x.who == who) => {}
-                Some((_, l)) => l.push(t),
+                Some((_, l)) => match l.iter_mut().find(|x| x.who == who) {
+                    // The device they talk on says more than one that only shows a stream.
+                    Some(x) if x.watching && !t.watching => {
+                        let more = std::mem::replace(x, t);
+                        x.watches.extend(more.watches);
+                    }
+                    Some(x) => x.watches.extend(t.watches),
+                    None => l.push(t),
+                },
                 None => out.push((side, vec![t])),
+            }
+        }
+        if let Some(m) = mine {
+            let has = |d: &Hash| m.call.who().contains(d);
+            let mut unsaid = self.calls.unsaid.shown(has, |d| m.call.is_leaving(d), Instant::now());
+            unsaid.sort_unstable();
+            for d in unsaid {
+                let who = self.known.get(&d).map_or(d, |k| k.person);
+                if !out.iter().any(|(_, l)| l.iter().any(|t| t.who == who)) {
+                    out[0].1.push(Talker {
+                        who,
+                        mute: false,
+                        deaf: false,
+                        quiet: false,
+                        shows: None,
+                        far: false,
+                        watches: vec![],
+                        watching: true,
+                    });
+                }
             }
         }
         out
     }
 
+    /// Whether a device tells that it is in this call.
+    fn says_in(&self, room: &Hash, d: &Hash, call: &Hash) -> bool {
+        let beat = self.places.get(room).and_then(|p| p.beats.get(d));
+        beat.is_some_and(|(b, t)| t.elapsed() < STALE && b.voice.as_ref().is_some_and(|v| v.call == *call))
+    }
+
     // ---- which way ----
 
-    /// How good a host this device would be: whether others can reach it, whether it is plugged in, and how fast it is.
+    /// How many devices in one call this one only gets through to over a public relay.
+    fn most_far(&self) -> usize {
+        let mut each: HashMap<Hash, usize> = HashMap::new();
+        for (d, v) in self.places.keys().flat_map(|r| self.talkers(r)) {
+            if self.net.link(&d).is_some_and(|l| l.is_public()) {
+                *each.entry(v.call).or_default() += 1;
+            }
+        }
+        each.into_values().max().unwrap_or(0)
+    }
+
+    /// How good a host this device would be: whether others can reach it, whether it hangs on a cable and a power plug,
+    /// and how much it is known to upload without trouble. Nobody picks one that is no help.
     pub fn host_score(&self) -> u32 {
         if !self.helps.forward {
             return 0;
         }
+        if self.calls.mine.as_ref().is_some_and(|m| m.weak >= WEAK) {
+            return NO_HELP;
+        }
+        // A public relay gives each device a small share. A host sends every voice to each of them, which is more than fits,
+        // while everyone's own share is enough for their own voice.
+        if self.most_far() > 1 {
+            return NO_HELP;
+        }
+        if self.is_poor() || self.is_over() {
+            return POOR;
+        }
         let links = self.net.links();
         let straight = links.iter().filter(|l| !l.is_relayed()).count() as u32;
-        1 + straight * 10
+        let all = 1
+            + straight * 10
             + if self.ladder.open { 200 } else { 0 }
             + if self.account.bot.is_some() { 100 } else { 0 }
-            + if self.net.links().iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 }
+            + if self.host.place.wired { 60 } else { 0 }
+            + if self.host.place.mains { 60 } else { 0 }
+            + (self.host.upload / 50).min(200)
+            + if links.iter().any(|l| l.delay() > Duration::from_millis(80)) { 0 } else { 50 };
+        // To get through well to all of them counts more than anything else.
+        (REACH * 100u32.saturating_sub(self.calls.bad[1])).max(POOR + 1) + all.min(REACH - 10)
+    }
+
+    /// Whether passing a call on takes more than this device may give to others.
+    fn is_over(&self) -> bool {
+        let most = self.helps.most;
+        if most == 0 {
+            return false;
+        }
+        let mut each: HashMap<Hash, u32> = HashMap::new();
+        for r in self.places.keys() {
+            for v in self.talkers(r).into_iter().map(|(_, v)| v).chain(self.my_voice(r)) {
+                *each.entry(v.call).or_default() += 1;
+            }
+        }
+        // Whoever is in a call or hosts one has nothing to do with the others.
+        let own = [self.calls.mine.as_ref().map(|m| m.call.id), self.calls.host];
+        if own.iter().any(Option::is_some) {
+            each.retain(|id, _| own.contains(&Some(*id)));
+        }
+        let n = each.into_values().max().unwrap_or(0);
+        self.calls.over.is_some_and(|t| t.elapsed() < OVER) || n.saturating_sub(1) * VOICES > most
+    }
+
+    /// Shares what this device may give to others between voices, streams and its relay. This is to be called about once a
+    /// second.
+    pub fn share_upload(&mut self) {
+        let ([voices, streams], most) = (self.hub.passed(), self.helps.most);
+        if most > 0 && voices > most {
+            self.calls.over = Some(Instant::now());
+        }
+        // The relay always keeps a little, because it may be the only way to someone.
+        let rest = most.saturating_sub(voices).saturating_sub(streams).max(most / 8);
+        let relayed = self.limit_relay(rest);
+        self.hub.set_relayed(relayed);
+    }
+
+    /// Whether the way to most others has been a bad one in the last minute.
+    fn is_poor(&self) -> bool {
+        self.calls.poor.1.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    }
+
+    /// Notices when the way to most others is a bad one, and not only the way to one of them.
+    fn look_at_line(&mut self) {
+        let links = self.net.links();
+        let long = Duration::from_millis;
+        let poor = |l: &&Link| l.is_silent() || l.loss() > 0.03 || l.rtt() > long(200) || l.delay() > long(80);
+        let bad = links.iter().filter(poor).count();
+        let voices: HashSet<Hash> = self.places.keys().flat_map(|r| self.talkers(r)).map(|(d, _)| d).collect();
+        let worse = |l: &&Link| l.is_silent() || l.loss() > 0.08 || l.rtt() > long(200) || l.delay() > long(120);
+        let now = links.iter().filter(worse).filter(|l| voices.contains(&l.device())).count() as u32;
+        self.calls.bad = [now, now.min(self.calls.bad[0])];
+        let (n, last) = &mut self.calls.poor;
+        *n = if mostly(links.len(), bad) { n.saturating_add(1) } else { 0 };
+        if *n >= 2 {
+            if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                tracing::info!("this line is poor, so someone else passes a call on if they can");
+            }
+            *last = Some(Instant::now());
+        }
+        self.hub.set_poor(*n >= 2);
+    }
+
+    /// Learns what this device has to offer as a host. Its line is at least as fast as what went over it without anyone
+    /// having to wait.
+    pub fn look_at_host(&mut self) {
+        // What goes to a computer in the same home says nothing about the line that leads out of it.
+        let links: Vec<_> = self.net.links().into_iter().filter(|l| l.way() != warble_net::Way::Lan).collect();
+        let sent: u64 = links.iter().map(warble_net::Link::sent).sum();
+        let (was, at) = std::mem::replace(&mut self.host.sent, (sent, Instant::now()));
+        let ms = at.elapsed().as_millis().max(1) as u64;
+        // A link that closed took its count with it.
+        let kbps = sent.saturating_sub(was) * 8 / ms;
+        let calm = links.iter().all(|l| l.delay() < Duration::from_millis(80));
+        if was > 0 && calm && kbps > u64::from(self.host.upload) {
+            self.host.upload = kbps.min(1_000_000) as u32;
+            let _ = self.store.set("upload", &self.host.upload);
+        }
+        if self.host.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(120)) {
+            self.host.looked = Some(Instant::now());
+            let jobs = self.jobs.clone();
+            tokio::task::spawn_blocking(move || {
+                let place = warble_net::Place::look();
+                jobs.run(move |n| n.host.place = place);
+            });
+        }
     }
 
     /// The call that this device passes on, if it hosts one.
@@ -523,7 +1068,7 @@ impl Node {
     /// Who hosts a large call: whoever says so, the best one if there are two.
     fn host_of(&self, room: &Hash, call: &Hash) -> Option<Hash> {
         let p = self.places.get(room)?;
-        let all = p.beats.iter().filter(|(_, (b, t))| b.host == Some(*call) && !b.bye && t.elapsed() < STALE);
+        let all = p.beats.iter().filter(|(d, (b, _))| b.host == Some(*call) && self.can_host(d, room));
         let mut all: Vec<(u32, Hash)> = all.map(|(d, (b, _))| (b.score, *d)).collect();
         if self.calls.host == Some(*call) {
             all.push((self.host_score(), self.me.device));
@@ -531,33 +1076,59 @@ impl Node {
         all.into_iter().max_by_key(|(s, d)| (*s, std::cmp::Reverse(*d))).map(|(_, d)| d)
     }
 
+    /// Whether someone is there to pass a call on. In a call, a sign of life also comes over others, so nobody else takes
+    /// over only because one of them has lost their link to the host.
+    fn can_host(&self, d: &Hash, room: &Hash) -> bool {
+        let there = self.places.get(room).and_then(|p| p.beats.get(d));
+        let call = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.who().contains(d)).map(|m| &m.call);
+        let call = call.filter(|c| !c.is_leaving(d));
+        there.is_some_and(|(b, t)| !b.bye && t.elapsed() < STALE)
+            && match call {
+                // Nobody gets the voices who can hear them and doesn't say so.
+                Some(c) => !c.is_quiet(d, clock()) && self.says_in(room, d, &c.id),
+                None => self.net.link(d).is_none_or(|l| !l.is_silent()),
+            }
+    }
+
     /// Takes over a large call that nobody hosts, if this device is the best one for it.
     fn run_for_host(&mut self) {
-        let mut large: Vec<(Hash, Hash, usize)> = vec![];
+        let mut large: Vec<(Hash, Hash)> = vec![];
         for id in self.places.keys() {
-            let mut each: HashMap<Hash, usize> = HashMap::new();
-            for (_, v) in self.talkers(id) {
-                *each.entry(v.call).or_default() += 1;
+            // How many are in each call, and whether someone's line is too weak to send to all of them.
+            let mut each: HashMap<Hash, (usize, bool)> = HashMap::new();
+            for v in self.talkers(id).into_iter().map(|(_, v)| v).chain(self.my_voice(id)) {
+                let e = each.entry(v.call).or_default();
+                *e = (e.0 + 1, e.1 || v.weak);
             }
-            if let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *id) {
-                *each.entry(m.call.id).or_default() += 1;
-            }
-            large.extend(each.into_iter().filter(|(_, n)| *n > MESH).map(|(c, n)| (*id, c, n)));
+            let need = |n: usize, weak: bool| n > self.crowd || weak && n > 2;
+            large.extend(each.into_iter().filter(|(_, (n, weak))| need(*n, *weak)).map(|(c, _)| (*id, c)));
         }
         let mut host = None;
-        for (room, call, _) in large {
+        for (room, call) in large {
             let now = self.host_of(&room, &call);
             if now.is_some_and(|d| d != self.me.device) {
                 continue;
             }
             let p = &self.places[&room];
-            let best = p.beats.values().filter(|(b, t)| !b.bye && t.elapsed() < STALE).map(|(b, _)| b.score).max();
-            let score = self.host_score();
-            if now == Some(self.me.device) || (score > 0 && best.is_none_or(|b| score >= b)) {
+            let best = p.beats.iter().filter(|(d, _)| self.can_host(d, &room)).map(|(_, (b, _))| b.score).max();
+            let (score, told) = (self.host_score(), self.calls.told);
+            // Whoever hosts goes on with it, unless it is too much for them and someone else can do it, or someone else
+            // has been getting through to more of them for a while.
+            let fewer = score > POOR && best.is_some_and(|b| b / REACH > score / REACH);
+            if now == Some(self.me.device) {
+                self.calls.fewer = if fewer { self.calls.fewer + 1 } else { 0 };
+            }
+            let fine = score > POOR && self.calls.fewer < 5;
+            let stays = now == Some(self.me.device) && score > NO_HELP && (fine || best.is_none_or(|b| b <= score));
+            if stays || now.is_none() && told > NO_HELP && best.is_none_or(|b| told >= b) {
                 host = Some(call);
             }
         }
         if host != self.calls.host {
+            tracing::info!(
+                "this device {} a call on for the others",
+                if host.is_some() { "passes" } else { "stops passing" }
+            );
             self.calls.host = host;
             self.beat_soon();
             self.set_routes();
@@ -568,20 +1139,26 @@ impl Node {
     pub fn set_routes(&mut self) {
         let people = self.known.iter().map(|(d, k)| (*d, k.person)).collect();
         self.hub.set_people(people);
+        self.net.watch_closely(self.calls.mine.is_some() || self.calls.host.is_some());
         // What this device passes on for others.
         let mut fans = vec![];
         if let Some(call) = self.calls.host {
             let room = self.places.keys().find(|r| self.hosting(r) == Some(call)).copied();
             if let Some(r) = room {
-                let all = self.talkers(&r);
-                let mut f = Fan { call: tag(&call), to: vec![], watchers: HashMap::new() };
-                for (d, v) in all.iter().filter(|(_, v)| v.call == call) {
-                    f.to.push(*d);
-                    for (w, size) in &v.watches {
-                        for s in all.iter().filter(|(s, _)| self.known.get(s).is_some_and(|k| k.person == *w)) {
-                            f.watchers.entry(tag(&s.0)).or_default().push((*d, *size));
-                        }
+                let mut all = self.talkers(&r);
+                all.retain(|(_, v)| v.call == call);
+                let person = |d: &Hash| self.known.get(d).map(|k| k.person);
+                let mine = self.calls.mine.as_ref().filter(|m| m.call.id == call);
+                let comes = |d: &Hash| mine.is_some_and(|m| m.call.is_coming(d));
+                let mut f = Fan { call: tag(&call), ..Fan::default() };
+                for (s, t) in &all {
+                    let who = person(s).unwrap_or(*s);
+                    let mut to = [vec![], vec![]];
+                    for (d, v) in all.iter().filter(|(d, _)| d != s && !comes(d)) {
+                        let kinds = hears(v, t, &who);
+                        to.iter_mut().zip(kinds).filter(|(_, yes)| *yes).for_each(|(l, _)| l.push(*d));
                     }
+                    f.hears.insert(tag(s), to);
                 }
                 fans.push(f);
             }
@@ -591,47 +1168,109 @@ impl Node {
         if !m.call.is_in() {
             return;
         }
-        let host = self.host_of(&m.room, &m.call.id).filter(|h| *h != self.me.device && self.net.link(h).is_some());
-        let sizes = self.calls.shows.as_ref().map_or(1, |s| s.layers.len()).clamp(1, crate::media::LEVELS) as u8;
+        let Some(own) = self.my_voice(&m.room) else { return };
+        let host = self.host_for(m);
+        if host != self.calls.through {
+            tracing::info!(
+                "voices go {}",
+                host.map_or("straight to everyone".into(), |h| format!("through {}", h.short()))
+            );
+        }
+        let rates: Vec<u32> = self.calls.shows.iter().flat_map(|s| &s.layers).map(|l| l.3).collect();
         let mut routes = vec![];
-        for (d, v) in self.talkers(&m.room) {
+        let (mut seats, mut passes) = (BTreeMap::new(), HashMap::<_, HashSet<Hash>>::new());
+        let all = self.talkers(&m.room);
+        for (d, v) in &all {
+            // Nobody gets anything who hasn't the keys of the call.
+            for w in v.watches.keys().filter(|w| own.watches.contains_key(w) && m.call.who().contains(d)) {
+                let by =
+                    all.iter().filter(|(b, x)| x.shows.is_some() && self.known.get(b).is_some_and(|k| k.person == *w));
+                by.for_each(|(b, _)| _ = passes.entry(tag(b)).or_default().insert(*d));
+            }
+        }
+        for (d, v) in all {
             if v.call != m.call.id || !m.call.who().contains(&d) {
                 continue;
             }
-            let link = self.net.link(&d);
-            let between = || {
-                let p = self.places.get(&m.room)?;
-                let mut all: Vec<Hash> = p.room.between(&d).copied().filter(|f| self.may_pass(f)).collect();
-                all.sort_by_key(|f| (self.net.link(f).map(|l| (l.is_relayed(), l.rtt())), *f));
-                all.first().copied()
-            };
-            let path = match (host, &link) {
-                (Some(h), _) if h != d => Path::Host(h),
-                (_, Some(l)) if !l.is_relayed() => Path::Direct,
-                // A member who passes it on is better than any relay, where one lost packet holds up the rest.
-                (_, l) => match between() {
-                    Some(f) => Path::Via(f),
-                    None if l.is_some() => Path::Direct,
-                    None => continue,
-                },
-            };
-            let listens = !v.deaf && !v.watching && !m.watching;
+            let Some((path, _)) = self.path(&m.room, host, &d) else { continue };
+            let who = self.known.get(&d).map_or(d, |k| k.person);
+            let to = if m.call.is_coming(&d) { [false; 3] } else { hears(&v, &own, &self.me.id) };
+            if let Some(want) = v.watches.get(&self.me.id).filter(|_| own.shows.is_some())
+                && let Some((way, false)) = self.path(&m.room, None, &d)
+            {
+                let via = if let Path::Via(f) = way { Some(f) } else { None };
+                seats.insert(d, Seat { want: *want, via, helps: self.may_pass(&d) });
+            }
+            let straight = self.net.link(&d).is_some_and(|l| !l.is_relayed());
+            let between = self.places.get(&m.room).filter(|_| !straight);
             routes.push(Route {
                 to: d,
                 path,
-                voice: listens && v.side == m.side,
-                room: listens && (v.side.is_empty() || v.hears),
-                watches: v.watches.get(&self.me.id).filter(|_| self.calls.shows.is_some()).map(|l| (*l).min(sizes - 1)),
+                between: between.map(|p| p.room.between(&d).copied().collect()).unwrap_or_default(),
+                voice: to[Kind::Voice as usize],
+                room: to[Kind::Room as usize],
+                hears: hears(&own, &v, &who),
+                shown: own.watches.contains_key(&who),
             });
         }
-        // Someone in the room's own voice is also heard quietly by those in side rooms who asked for it.
-        if m.side.is_empty() {
-            let all: HashMap<Hash, InVoice> = self.talkers(&m.room).into_iter().collect();
-            for r in &mut routes {
-                r.voice |= all.get(&r.to).is_some_and(|v| v.hears && !v.deaf && !v.watching) && !m.watching;
-            }
+        self.hub.set_routes(routes);
+        self.hub.set_show(&seats, &rates, self.host.upload);
+        let most = Some(self.helps.most).filter(|m| *m > 0);
+        self.hub.set_passes(if self.helps.forward { passes } else { HashMap::new() }, most, self.host.upload);
+        self.calls.through = host;
+    }
+
+    /// The member who sends everything to everyone in this device's call, if there is one and it is another.
+    fn host_for(&self, m: &Mine) -> Option<Hash> {
+        let near = |h: &Hash| self.net.link(h).is_some_and(|l| !l.is_silent());
+        self.host_of(&m.room, &m.call.id).filter(|h| *h != self.me.device && near(h))
+    }
+
+    /// The way to another device in the same call, and whether a public relay is part of it. Those carry no streams.
+    fn path(&self, room: &Hash, host: Option<Hash>, d: &Hash) -> Option<(Path, bool)> {
+        let p = self.places.get(room)?;
+        let is_far = |l: &Link, f: &Hash| l.is_public() || p.far.get(f).is_some_and(|(all, _)| all.contains(d));
+        if let Some(h) = host.filter(|h| h != d) {
+            return Some((Path::Host(h), self.net.link(&h).is_some_and(|l| is_far(&l, &h))));
         }
-        self.hub.set_routes(routes, sizes);
+        let link = self.net.link(d);
+        let straight = link.as_ref().is_some_and(|l| !l.is_relayed());
+        let silent = |d: &Hash| self.net.link(d).is_none_or(|l| l.is_silent());
+        if straight && !silent(d) {
+            return Some((Path::Direct, false));
+        }
+        let between = p.room.between(d).filter(|f| self.may_pass(f) && !silent(f));
+        let all = between.filter_map(|f| self.net.link(f).map(|l| (is_far(&l, f), l.is_relayed(), l.rtt(), *f)));
+        around(link.map(|l| l.is_public()), all)
+    }
+
+    /// Whether every way to a device needs a public relay.
+    fn is_far(&self, room: &Hash, d: &Hash) -> bool {
+        self.path(room, None, d).is_some_and(|(_, far)| far)
+    }
+
+    /// Those in voice in a room that this device only reaches through a public relay.
+    fn far_in(&self, room: &Hash) -> Vec<Hash> {
+        let all = self.talkers(room).into_iter().map(|(d, _)| d);
+        all.filter(|d| self.net.link(d).is_some_and(|l| l.is_public())).collect()
+    }
+
+    /// Tells a room who they are, if there are any or were some until now.
+    pub fn tell_far(&mut self, room: &Hash) {
+        let all = self.far_in(room);
+        let was = if all.is_empty() { self.calls.far.remove(room) } else { self.calls.far.insert(*room, all.clone()) };
+        if was.is_some() || !all.is_empty() {
+            self.signal(room, &Signal::Far(all), false);
+        }
+    }
+
+    pub fn on_far(&mut self, room: &Hash, from: Hash, all: Vec<Hash>) {
+        let Some(p) = self.places.get_mut(room) else { return };
+        let was = p.far.insert(from, (all.clone(), Instant::now())).map(|(was, _)| was).unwrap_or_default();
+        if was != all {
+            self.dirty.rooms.insert(*room);
+            self.set_routes();
+        }
     }
 
     /// Whether someone passes voices on for others.
@@ -658,6 +1297,15 @@ impl Node {
         if rung {
             self.leave_voice();
         }
+        // Someone whose Warble crashed or whose computer went off says no goodbye. When they count as offline, a call
+        // between two is over. Until then they may come back into it.
+        if let Some(m) = &mut self.calls.mine {
+            let alone = m.met && m.call.who().len() < 2 && self.places[&m.room].is_direct();
+            m.alone = if alone { m.alone.or_else(|| Some(Instant::now())) } else { None };
+            if m.alone.is_some_and(|t| t.elapsed() > STALE) {
+                self.leave_voice();
+            }
+        }
         let old: Vec<Hash> = self.calls.rings.iter().filter(|(_, r)| r.1.elapsed() > RING).map(|(w, _)| *w).collect();
         for who in old {
             if let Some((call, _)) = self.calls.rings.remove(&who) {
@@ -665,23 +1313,162 @@ impl Node {
             }
             self.tell(Event::Ringing { who, on: false });
         }
+        if std::mem::take(&mut self.calls.new_faces)
+            && let Some(room) = self.calls.room()
+        {
+            self.beat_in(&room, false);
+        }
+        let due: Vec<Hash> = self.calls.news.iter().filter(|(_, t)| **t <= Instant::now()).map(|(r, _)| *r).collect();
+        for room in due {
+            self.calls.news.remove(&room);
+            self.beat_in(&room, true);
+        }
+        // Once a second it is looked at anyway, because someone may have fallen silent.
+        if std::mem::take(&mut self.calls.news_of_others) || self.calls.beats.is_multiple_of(20) {
+            self.go_to_best()?;
+        }
         if let Some(room) = self.calls.room()
             && let Some(list) = self.list(&room)
         {
             let cx = call_cx!(self, list);
             if let Some(m) = &mut self.calls.mine {
+                let links = self.net.links();
+                let late = links.iter().map(|l| (l.device(), l.delay().as_millis() as i64));
+                let slow = links.iter().filter(|l| l.is_public()).map(warble_net::Link::device);
+                m.call.set_late(late.filter(|(_, ms)| *ms > 300).collect(), slow.collect());
                 m.call.tick(cx)?;
             }
-            self.drain_call()?;
+            self.drain_call(None)?;
         }
         self.calls.beats += 1;
         if self.calls.beats.is_multiple_of(20) {
+            self.hub.look();
+            self.look_at_line();
+            let (weak, poor) = (self.hub.is_weak(), self.is_poor());
+            let (mut soon, mine) = (false, self.calls.mine.as_mut());
+            if let Some(m) = mine {
+                let (since, times) = &mut m.weakened;
+                if m.weak < WEAK {
+                    m.weak = if weak { m.weak + 1 } else { 0 };
+                    if m.weak == WEAK {
+                        tracing::info!("this line is too weak to send to everyone in the call");
+                        (*since, soon) = (Some(Instant::now()), true);
+                    }
+                } else if !poor && since.is_none_or(|t| t.elapsed() >= STRONGER * (1 << (*times).min(4))) {
+                    tracing::info!("this line may be good enough again to send to everyone in the call");
+                    *times += 1;
+                    (m.weak, soon) = (0, true);
+                }
+            }
+            if soon {
+                self.beat_soon();
+            }
+            let (score, told) = (self.host_score(), self.calls.told);
+            let old = self.beat_due.is_some_and(|t| t < Instant::now() + BEAT - Duration::from_secs(4));
+            if self.calls.mine.is_some() && old && (score / REACH, score > POOR) != (told / REACH, told > POOR) {
+                self.beat_soon();
+            }
             self.run_for_host();
+            for r in self.places.keys().copied().collect::<Vec<_>>() {
+                if self.calls.far.get(&r).map_or(&[][..], |f| f) != self.far_in(&r) {
+                    self.tell_far(&r);
+                }
+            }
+            let mut unsaid = std::mem::take(&mut self.calls.unsaid);
+            if let Some(m) = &self.calls.mine {
+                let all = m.call.who().iter().filter(|d| **d != self.me.device).copied();
+                unsaid.look(all, |d| self.says_in(&m.room, d, &m.call.id), Instant::now());
+            } else {
+                unsaid = Unsaid::default();
+            }
+            self.calls.unsaid = unsaid;
             if self.calls.mine.is_some() {
                 self.set_routes();
                 self.dirty.rooms.extend(self.calls.room());
             }
         }
         Ok(())
+    }
+}
+
+/// The best way to a device without a straight link, and whether a public relay is part of it. `own` says whether the link
+/// there goes over a public relay, if there is one. The others can pass things on: whether a public relay is part of the
+/// way over them, whether the link to them is relayed, and how long it takes.
+fn around(own: Option<bool>, others: impl Iterator<Item = (bool, bool, Duration, Hash)>) -> Option<(Path, bool)> {
+    let best = others.min();
+    match (best, own) {
+        // A member who passes it on is better than any relay, where one lost packet holds up the rest.
+        (Some((false, .., f)), _) => Some((Path::Via(f), false)),
+        // One who needs a public relay for it is only better than nothing.
+        (_, Some(public)) => Some((Path::Direct, public)),
+        (Some((true, .., f)), None) => Some((Path::Via(f), true)),
+        (None, None) => None,
+    }
+}
+
+/// Which sounds of someone another person in the same call is to hear: their voice, what they say to the room, and the
+/// sound of their stream.
+fn hears(listener: &InVoice, talker: &InVoice, who: &Hash) -> [bool; 3] {
+    let there = !listener.deaf && !listener.watching && !talker.watching;
+    // From a side room, the room itself can be heard quietly by those who want to.
+    let voice = listener.side == talker.side || talker.side.is_empty() && listener.hears;
+    let room = listener.side.is_empty() || listener.hears;
+    [there && voice, there && room, talker.shows.is_some() && listener.watches.contains_key(who)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_device_leaves_when_another_one_joins() {
+        let (a, b) = (Hash([1; 48]), Hash([2; 48]));
+        assert!(later(&a, 100, &b, 60_000) && !later(&b, 60_000, &a, 100));
+        // Both at once: they agree on who stays, also if each thinks that the other one was a little later.
+        assert!(!later(&a, 0, &b, 300) && later(&b, 0, &a, 300));
+    }
+
+    #[test]
+    fn nobody_listens_unseen() {
+        let (a, b, start) = (Hash([1; 48]), Hash([2; 48]), Instant::now());
+        let at = |s: u64| start + Duration::from_secs(s);
+        let no = |_: &Hash| false;
+        let mut u = Unsaid::default();
+        // Both have the keys, and only one says so.
+        u.look([a, b].into_iter(), |d| *d == a, at(0));
+        assert!(u.shown(|_| true, no, at(4)).is_empty());
+        assert_eq!(u.shown(|_| true, no, at(5)), [b]);
+        // After a goodbye, the keys change a bit later. Whoever keeps them is shown all the same.
+        assert!(u.shown(|_| true, |_| true, at(19)).is_empty());
+        assert_eq!(u.shown(|_| true, |_| true, at(20)), [b]);
+        // Leaving for a moment doesn't help.
+        for s in 6..30 {
+            u.look([b].into_iter().filter(|_| s % 4 == 0), no, at(s));
+        }
+        assert!(u.shown(no, no, at(30)).is_empty());
+        assert_eq!(u.shown(|_| true, no, at(30)), [b]);
+        // Now it says so itself.
+        u.look([b].into_iter(), |_| true, at(31));
+        assert!(u.shown(|_| true, no, at(60)).is_empty());
+        // After a while away it is as if nothing had been.
+        u.look([b].into_iter(), no, at(100));
+        u.look([].into_iter(), no, at(161));
+        u.look([b].into_iter(), no, at(162));
+        assert!(u.shown(|_| true, no, at(163)).is_empty());
+    }
+
+    #[test]
+    fn streams_go_around_public_relays() {
+        let (a, b) = (Hash([1; 48]), Hash([2; 48]));
+        let ms = Duration::from_millis;
+        let way = |own, all: &[(bool, bool, Duration, Hash)]| around(own, all.iter().copied());
+        // The quickest member who can pass everything on.
+        assert_eq!(way(None, &[(false, false, ms(30), a), (false, false, ms(20), b)]), Some((Path::Via(b), false)));
+        assert_eq!(way(Some(true), &[(true, false, ms(5), a), (false, true, ms(90), b)]), Some((Path::Via(b), false)));
+        // One who only gets there over a public relay is no better than the link that is there already.
+        assert_eq!(way(Some(false), &[(true, false, ms(5), a)]), Some((Path::Direct, false)));
+        assert_eq!(way(Some(true), &[(true, false, ms(5), a)]), Some((Path::Direct, true)));
+        assert_eq!(way(None, &[(true, false, ms(5), a)]), Some((Path::Via(a), true)));
+        assert_eq!(way(None, &[]), None);
     }
 }

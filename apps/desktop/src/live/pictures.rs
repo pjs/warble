@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use warble_core::Reader;
 use warble_media::{Fail, Image, Opener, Source, What};
@@ -44,6 +45,8 @@ pub struct Key(pub String, pub Size);
 enum Slot {
     /// It is being opened.
     Asked,
+    /// Its file came while it was being opened, which may have been too early.
+    Again,
     There {
         of: Picture,
         first: Picture,
@@ -58,10 +61,16 @@ type Job = Box<dyn FnOnce(&Opener) + Send>;
 
 /// The decoded pictures take no more memory than this, unless they are all on the screen.
 const MOST: usize = 256 << 20;
+/// Those that haven't been on the screen for a minute take no more than this.
+const IDLE: usize = 64 << 20;
 
 pub struct Pictures {
     all: HashMap<Key, Slot>,
     turn: u64,
+    /// The turn a minute ago.
+    old: u64,
+    /// When the window was last drawn after a few seconds, the turn before that, and the one before the time before.
+    drawn: (Instant, u64, u64),
     jobs: mpsc::Sender<Job>,
     wake: Waker<Wake>,
     dir: PathBuf,
@@ -123,6 +132,24 @@ fn weight(p: &Picture) -> usize {
     }
 }
 
+/// Which of these pictures go, if they take more than `most`. Each comes with its last turn and how large it is.
+fn too_much<K: Eq + std::hash::Hash>(mut all: Vec<(u64, usize, K)>, most: usize, until: u64) -> HashSet<K> {
+    let mut sum: usize = all.iter().map(|(_, b, _)| b).sum();
+    let mut gone = HashSet::new();
+    if sum <= most {
+        return gone;
+    }
+    all.sort_by_key(|(u, ..)| *u);
+    for (used, b, k) in all {
+        if sum <= most / 2 || used > until {
+            break;
+        }
+        sum -= b;
+        gone.insert(k);
+    }
+    gone
+}
+
 impl Pictures {
     pub fn new(dir: PathBuf, opener: Opener, wake: Waker<Wake>) -> Self {
         let (jobs, todo) = mpsc::channel::<Job>();
@@ -137,7 +164,17 @@ impl Pictures {
                 }
             });
         }
-        Self { all: HashMap::new(), turn: 0, jobs, wake, dir, opener, off: false }
+        Self {
+            all: HashMap::new(),
+            turn: 0,
+            old: 0,
+            drawn: (Instant::now(), 0, 0),
+            jobs,
+            wake,
+            dir,
+            opener,
+            off: false,
+        }
     }
 
     /// Does something with the helper on a thread that may wait for it.
@@ -146,13 +183,16 @@ impl Pictures {
     }
 
     fn find(&mut self, k: &Key, still: bool) -> Option<Option<Picture>> {
+        if self.drawn.0.elapsed() > Duration::from_secs(5) {
+            self.drawn = (Instant::now(), self.turn, self.drawn.1);
+        }
         self.turn += 1;
         match self.all.get_mut(k)? {
             Slot::There { of, first, used, .. } => {
                 *used = self.turn;
                 Some(Some(if still { first.clone() } else { of.clone() }))
             }
-            Slot::Asked | Slot::Bad => Some(None),
+            Slot::Asked | Slot::Again | Slot::Bad => Some(None),
         }
     }
 
@@ -164,8 +204,8 @@ impl Pictures {
         let wake = self.wake.clone();
         self.run(move |o| {
             let r = match open() {
-                Some(s) => o.look(&*s, k.1.fit(), huge),
-                None => Err(Fail::Broken),
+                Some(s) => o.look(&*s, k.1.fit(), huge).map_err(Some),
+                None => Err(None),
             };
             wake.wake(Wake::Picture(k, r));
         });
@@ -203,8 +243,20 @@ impl Pictures {
         None
     }
 
-    /// The helper is done with one. Says whether there is something new to show.
-    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Fail>) -> bool {
+    /// A file has come. What didn't open before may do so now.
+    pub fn came(&mut self, id: &[u8; 32]) {
+        for size in [Size::Small, Size::Chat, Size::Full] {
+            let k = Key(hex(id).to_string(), size);
+            match self.all.get_mut(&k) {
+                Some(s @ Slot::Asked) => *s = Slot::Again,
+                Some(Slot::Bad) => drop(self.all.remove(&k)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The helper is done with one, or its file isn't here. Says whether there is something new to show.
+    pub fn done(&mut self, k: Key, r: Result<Vec<Image>, Option<Fail>>) -> bool {
         self.turn += 1;
         let slot = match r.map(shown) {
             Ok(Some(of)) => {
@@ -215,43 +267,68 @@ impl Pictures {
                 Slot::There { bytes: weight(&of), of, first, used: self.turn }
             }
             Ok(None) => Slot::Bad,
-            Err(e) => {
-                log::debug!("a picture doesn't open: {e:?}");
+            // It is asked for anew once the file is here.
+            Err(None) => return matches!(self.all.remove(&k), Some(Slot::Again)),
+            Err(Some(e)) => {
+                log::debug!("a picture doesn't open: {e:?}, {:?}", k.1);
                 Slot::Bad
             }
         };
         self.all.insert(k, slot);
+        // Never what is on the screen, or it would be opened again and again.
+        self.fit(MOST, self.drawn.2);
         true
     }
 
-    /// Lets go of what hasn't been shown for the longest time.
+    /// Once a minute: lets go of most of what isn't shown any more.
     pub fn sweep(&mut self) {
-        let mut all: Vec<(u64, usize, Key)> = self
-            .all
-            .iter()
-            .filter_map(|(k, s)| match s {
-                Slot::There { bytes, used, .. } => Some((*used, *bytes, k.clone())),
-                _ => None,
-            })
-            .collect();
-        let mut sum: usize = all.iter().map(|(_, b, _)| b).sum();
-        if sum <= MOST {
-            return;
-        }
-        all.sort_by_key(|(u, ..)| *u);
-        let mut gone = HashSet::new();
-        for (_, b, k) in all {
-            if sum <= MOST / 2 {
-                break;
-            }
-            sum -= b;
-            gone.insert(k);
-        }
+        let shown = std::mem::replace(&mut self.old, self.turn);
+        self.fit(IDLE, shown);
+    }
+
+    /// Lets go of what hasn't been shown for the longest time, if there is too much. What was shown after a turn stays.
+    fn fit(&mut self, most: usize, until: u64) {
+        let all = self.all.iter().filter_map(|(k, s)| match s {
+            Slot::There { bytes, used, .. } => Some((*used, *bytes, k.clone())),
+            _ => None,
+        });
+        let gone = too_much(all.collect(), most, until);
         self.all.retain(|k, _| !gone.contains(k));
     }
 
-    /// Looks at a file on this computer that someone wants to send.
-    pub fn probe(o: &Opener, p: &Path) -> What {
-        Plain::open(p).ok().and_then(|s| o.ask(&s).ok()).unwrap_or_default()
+    /// Looks at a file on this computer that someone wants to send. Gives nothing when the helper doesn't run.
+    pub fn probe(o: &Opener, p: &Path) -> Option<What> {
+        let Ok(s) = Plain::open(p) else { return Some(What::default()) };
+        let r = o.ask(&s).or_else(|e| {
+            if e != Fail::Gone {
+                return Err(e);
+            }
+            // It may have been stopped while the computer was busy, and what goes out as a plain file stays one.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            o.ask(&s)
+        });
+        match r {
+            Err(Fail::Gone) => None,
+            r => Some(r.unwrap_or_default()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_that_nobody_sees_go() {
+        let all = || (0..10).map(|n| (n, 10, n)).collect::<Vec<_>>();
+        let gone = |most, until| {
+            let mut l: Vec<u64> = too_much(all(), most, until).into_iter().collect();
+            l.sort_unstable();
+            l
+        };
+        assert!(gone(100, u64::MAX).is_empty());
+        assert_eq!(gone(90, u64::MAX), [0, 1, 2, 3, 4, 5]);
+        // What was on the screen a moment ago stays, also if that is a lot.
+        assert_eq!(gone(20, 3), [0, 1, 2, 3]);
     }
 }

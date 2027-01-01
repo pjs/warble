@@ -21,11 +21,29 @@ impl App {
             self.done_typing();
         }
         let text = text.trim_start().to_owned();
-        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0) });
+        self.typed = Some(Typed { field, text, save: Some(self.now + 2.0), saved: None });
     }
 
     pub fn being_typed(&self, field: &Field) -> Option<&str> {
         self.typed.as_ref().filter(|t| t.field == *field).map(|t| &*t.text)
+    }
+
+    /// Stops showing a name that was typed and saved, but didn't last: it can't be used, or an admin gave another one at
+    /// the same moment.
+    pub fn check_typed(&mut self) -> bool {
+        let Some(t) = &self.typed else { return false };
+        let text = t.text.trim();
+        let now = match &t.field {
+            Field::Room(id) => self.room(id).map(|r| &*r.name),
+            Field::Relay(id) => self.room(id).map(|r| &*r.relay),
+            Field::Me => return false,
+        };
+        let empty = text.is_empty() && matches!(t.field, Field::Room(_));
+        let lost = !empty && t.saved.is_some_and(|at| at + 1.0 <= self.now) && now != Some(text);
+        if lost {
+            self.typed = None;
+        }
+        lost
     }
 
     pub fn done_typing(&mut self) {
@@ -40,6 +58,7 @@ impl App {
         if t.save.take().is_none() {
             return;
         }
+        t.saved = Some(self.now);
         let t = t.clone();
         let text = t.text.trim().to_owned();
         match t.field {
@@ -69,12 +88,27 @@ impl App {
         self.choose.push(Choose::Portrait(std::rc::Rc::new(then)));
     }
 
+    pub fn own_name(&self) -> Option<String> {
+        // Until it is known, this is what the person themselves reads there.
+        Some(self.name(ME)).filter(|n| !n.is_empty() && *n != t!("You"))
+    }
+
     pub fn greeting(&self) -> String {
-        let name = self.name(ME);
-        match crate::when::hour(self.clock) {
+        let hour = crate::when::hour(self.clock);
+        // A device that was only just linked hears a bit later what you are called.
+        let Some(name) = self.own_name() else {
+            return match hour {
+                5..12 => t!("Good morning"),
+                12..18 => t!("Good afternoon"),
+                18.. => t!("Good evening"),
+                _ => t!("Hello"),
+            };
+        };
+        match hour {
             5..12 => t!("Good morning, {name}", name = name),
             12..18 => t!("Good afternoon, {name}", name = name),
-            _ => t!("Good evening, {name}", name = name),
+            18.. => t!("Good evening, {name}", name = name),
+            _ => t!("Hello, {name}", name = name),
         }
     }
 
@@ -99,7 +133,7 @@ impl App {
         if self.step == Step::Mic && to != Step::Mic && self.mic_test.is_some() {
             self.toggle_mic_test();
         }
-        if self.step == Step::Digits && to != Step::Digits {
+        if std::mem::take(&mut self.filled.asking) || self.step == Step::Digits && to != Step::Digits {
             self.send(Cmd::StopLinking);
         }
         self.filled.wrong = None;
@@ -107,6 +141,13 @@ impl App {
         if matches!(to, Step::Name | Step::Words | Step::Code | Step::Bot) {
             c.focus("first");
         }
+    }
+
+    /// Signs in with the words that another device shows.
+    pub fn link_here(&mut self, words: String) -> bool {
+        self.filled.asking = true;
+        self.filled.wrong = None;
+        self.send(Cmd::LinkHere(words))
     }
 
     pub fn finish_setup(&mut self) {
@@ -120,13 +161,29 @@ impl App {
         self.cur = self.home();
     }
 
+    pub fn finish_linked(&mut self) {
+        let hello = self.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n));
+        self.toast(hello).icon = Some("circle-check");
+        self.filled = Filled::default();
+        self.view = View::App;
+        self.cur = "home".into();
+        self.send(Cmd::Settled);
+    }
+
     // ---- the mic ----
 
     pub fn toggle_mic_test(&mut self) {
         let on = self.mic_test.is_none();
         self.mic_test = on.then_some(0.0);
         self.mic_heard = false;
+        self.mic_since = self.now;
         self.send(Cmd::MicTest(on));
+    }
+
+    /// What to say when the test hears nothing for a while.
+    pub fn mic_silent(&self) -> Option<String> {
+        let silent = self.mic_test.is_some() && !self.mic_heard && self.now - self.mic_since > 5.0;
+        silent.then(|| t!("Nothing heard yet. Try another microphone, or check that yours isn’t muted."))
     }
 
     /// What the mic or the speakers are called. Without a choice, the system's own is used.
@@ -165,7 +222,16 @@ impl App {
         crate::codes::passphrase(5)
     }
 
+    /// Locks the identity with a passphrase, or else with what the system has for that. The system may ask first, and
+    /// it can say no.
     pub fn lock_identity(&mut self, pass: Option<String>) {
+        self.lock_failed = false;
+        if pass.is_none() {
+            if !self.send(Cmd::SeedLocked) {
+                self.done_recovery();
+            }
+            return;
+        }
         self.locked = true;
         self.send(Cmd::SeedSaved(pass));
         self.done_recovery();
@@ -176,8 +242,8 @@ impl App {
         self.done_recovery();
     }
 
-    fn done_recovery(&mut self) {
-        self.code_saved = true;
+    pub fn done_recovery(&mut self) {
+        (self.code_saved, self.code_here) = (true, false);
         self.seed.clear();
         let back = match self.dlg.take() {
             Some(Dlg::Recovery { back, .. }) => back,
@@ -222,9 +288,11 @@ impl App {
 
     pub fn reset_identity(&mut self, _: &mut Cx) {
         let Some(Dlg::Reset { words }) = &self.dlg else { return };
-        let words = words.join(" ");
-        self.shut();
-        self.send(Cmd::NewIdentity(words));
+        // It stays until it worked, so nobody types all the words again because one of them was wrong.
+        let cmd = Cmd::NewIdentity(words.join(" "));
+        if !self.send(cmd) {
+            self.shut();
+        }
     }
 
     // ---- backups ----
@@ -241,17 +309,18 @@ impl App {
 
     pub fn import(&mut self) {
         let Some(Dlg::Import { path, pass, .. }) = &self.dlg else { return };
-        if pass.trim().is_empty() {
+        if pass.trim().is_empty() || self.opening {
             return;
         }
         let cmd = Cmd::Restore { path: path.clone(), secret: pass.trim().to_owned() };
         self.send(cmd);
     }
 
-    pub fn clear_space(&mut self, by: usize, what: &Id, size: u64) {
-        if let Some(x) = self.usage.parts[by].iter_mut().find(|(w, _)| w == what) {
-            x.1 = 0;
-        }
+    /// Clears what others sent. Files that this person sent stay, because the others may still want them.
+    pub fn clear_space(&mut self, by: usize, what: &Id) {
+        let Some((_, x)) = self.usage.parts[by].iter_mut().find(|(w, _)| w == what) else { return };
+        let size = std::mem::take(&mut x.others);
+        x.all -= size;
         self.usage.total = self.usage.total.saturating_sub(size);
         self.send(Cmd::ClearSpace { by, what: what.clone() });
         self.toast(t!("{size} cleared", size = crate::when::size(size)));
@@ -314,6 +383,19 @@ impl App {
             return;
         }
         self.set_bot(id, on);
+    }
+
+    /// Turns a bot on for the first time.
+    pub fn start_bot(&mut self, id: &Id, rooms: Vec<Id>) {
+        if !self.send(Cmd::Bot { id: id.clone(), what: BotSet::Start(rooms.clone()) }) {
+            self.bot_rooms(id, rooms);
+            self.set_bot(id, true);
+            self.started(id);
+        }
+    }
+
+    pub fn started(&mut self, id: &Id) {
+        self.toast(t!("{name} is online", name = self.name(id))).icon = Some("circle-check");
     }
 
     pub fn set_bot(&mut self, id: &Id, on: bool) {

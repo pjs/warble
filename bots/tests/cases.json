@@ -148,7 +148,7 @@
       },
       { "send": { "type": "answer", "room": "r1", "question": "q1", "by": "alice", "values": { "Why": "Because" } } },
       { "expect": { "type": "say", "room": "r1", "text": "Alice wrote Because" } },
-      { "send": { "type": "answer", "room": "r1", "question": "q1", "by": "alice", "button": 0, "values": {} } },
+      { "send": { "type": "answer", "room": "r1", "question": "q1", "by": "alice", "button": 0, "values": { "Why": "Because" } } },
       { "expect": { "type": "close", "room": "r1", "question": "q1", "why": "Done", "winner": 0 } }
     ]
   },

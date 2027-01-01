@@ -21,13 +21,13 @@ use openmls::prelude::{
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
-use openmls_memory_storage::MemoryStorage;
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::types::SignatureScheme;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::hybrid::{Key, Public, Signature, Use};
+use crate::storage::{SECRETS, Storage};
 use crate::{Error, Hash, Result, media, pack, unpack};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87;
@@ -47,23 +47,22 @@ fn failed(e: impl fmt::Debug) -> Error {
 /// The cryptography of one group, with its state in memory. [`Group::changes`] says what to write to disk.
 struct Provider {
     crypto: CryptoProvider,
-    storage: MemoryStorage,
+    storage: Storage,
 }
 
 impl Provider {
     fn new(values: State) -> Self {
-        let storage = MemoryStorage::default();
-        *storage.values.write().expect("nothing panicked while holding it") = values;
-        Self { crypto: CryptoProvider::new().expect("the system's random generator works"), storage }
+        let crypto = CryptoProvider::new().expect("the system's random generator works");
+        Self { crypto, storage: Storage::new(values) }
     }
 }
 
 impl OpenMlsProvider for Provider {
     type CryptoProvider = CryptoProvider;
     type RandProvider = CryptoProvider;
-    type StorageProvider = MemoryStorage;
+    type StorageProvider = Storage;
 
-    fn storage(&self) -> &MemoryStorage {
+    fn storage(&self) -> &Storage {
         &self.storage
     }
     fn crypto(&self) -> &CryptoProvider {
@@ -92,10 +91,15 @@ struct Card {
     proof: Signature,
 }
 
+/// What a device signs for its member key.
+fn vouched(device: &Hash, key: &[u8]) -> Vec<u8> {
+    pack(&(device, key))
+}
+
 impl MemberKey {
     pub fn new(device: Hash, key: &Key) -> Self {
         let pair = SignatureKeyPair::new(SignatureScheme::MLDSA87).expect("the system's random generator works");
-        let credential = pack(&Card { device, proof: key.sign(Use::Member, pair.public()) });
+        let credential = pack(&Card { device, proof: key.sign(Use::Member, &vouched(&device, pair.public())) });
         Self { device, pair, credential }
     }
 
@@ -137,7 +141,7 @@ fn card(credential: &openmls::prelude::Credential) -> Result<Card> {
 fn check_card(credential: &openmls::prelude::Credential, signature_key: &[u8], devices: &dyn Devices) -> Result<Hash> {
     let c = card(credential)?;
     let key = devices.key(&c.device).ok_or(Error::Refused("a device that is not on the list"))?;
-    key.check(Use::Member, signature_key, &c.proof)?;
+    key.check(Use::Member, &vouched(&c.device, signature_key), &c.proof)?;
     Ok(c.device)
 }
 
@@ -173,6 +177,7 @@ fn context(fingerprint: Option<&Hash>) -> Extensions<GroupContext> {
 }
 
 /// What a device hands out so that others can add it to a group. The private half stays in the [`Ticket`].
+#[derive(Clone)]
 pub struct Ticket {
     package: Vec<u8>,
     state: State,
@@ -187,7 +192,7 @@ impl Ticket {
             .build(SUITE, &p, &me.pair.signer(&p.crypto), me.credential())
             .map_err(failed)?;
         let package = openmls::prelude::MlsMessageOut::from(bundle.key_package().clone());
-        let state = p.storage.values.read().expect("nothing panicked while holding it").clone();
+        let state = p.storage.state();
         Ok(Self { package: package.to_bytes().map_err(failed)?, state })
     }
 
@@ -259,12 +264,22 @@ pub struct Staged {
     pub change: Change,
 }
 
+/// What is about to be on disk.
+enum Next {
+    All(State),
+    /// Nothing but the message secrets has changed.
+    Secrets(Vec<u8>),
+}
+
 pub struct Group {
     provider: Provider,
     group: MlsGroup,
-    /// What was last handed out by [`Group::changes`].
+    /// What is on disk.
     saved: State,
+    /// What [`Group::changes`] handed out, until it is on disk as well.
+    next: Option<Next>,
     epoch: Hash,
+    let_in: Option<Hash>,
 }
 
 impl Group {
@@ -287,8 +302,10 @@ impl Group {
         Self::wrap(provider, group)
     }
 
-    /// Joins with a welcome. `check` sees who is in the group and the fingerprint, and says whether to go in.
+    /// Joins the group called `id` with a welcome. `check` sees who is in the group and the fingerprint, and says whether
+    /// to go in.
     pub fn join(
+        id: &[u8],
         ticket: Ticket,
         welcome: &[u8],
         devices: &dyn Devices,
@@ -311,13 +328,18 @@ impl Group {
         if staged.group_context().ciphersuite() != SUITE {
             return Err(Error::Refused("another cipher suite"));
         }
+        if staged.group_context().group_id().as_slice() != id {
+            return Err(Error::Refused("another group"));
+        }
         let members = staged
             .members()
             .map(|m| check_card(&m.credential, &m.signature_key, devices))
             .collect::<Result<Vec<_>>>()?;
         check(&members, read_context(staged.group_context().extensions())?)?;
+        let by = staged.welcome_sender().map_err(failed)?;
+        let by = card(by.credential())?.device;
         let group = staged.into_group(&provider).map_err(failed)?;
-        Self::wrap(provider, group)
+        Ok(Self { let_in: Some(by), ..Self::wrap(provider, group)? })
     }
 
     /// Opens a group from what was saved.
@@ -330,7 +352,7 @@ impl Group {
     }
 
     fn wrap(provider: Provider, group: MlsGroup) -> Result<Self> {
-        let mut g = Self { provider, group, saved: State::new(), epoch: Hash::ZERO };
+        let mut g = Self { provider, group, saved: State::new(), next: None, epoch: Hash::ZERO, let_in: None };
         g.epoch = g.name()?;
         Ok(g)
     }
@@ -345,6 +367,11 @@ impl Group {
         self.epoch
     }
 
+    /// The device whose welcome led this one into the group just now.
+    pub fn let_in(&self) -> Option<Hash> {
+        self.let_in
+    }
+
     /// How many changes the group has been through.
     pub fn count(&self) -> u64 {
         self.group.epoch().as_u64()
@@ -356,11 +383,21 @@ impl Group {
 
     /// The whole state, for going back to it.
     pub fn state(&self) -> State {
-        self.provider.storage.values.read().expect("nothing panicked while holding it").clone()
+        self.provider.storage.state()
     }
 
-    /// What changed since the last call. `None` means the key is gone.
-    pub fn changes(&mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    /// What changed since it was last [saved](Group::saved). `None` means the key is gone. If it can't be written, the
+    /// group is ahead of what is on disk, and what comes later must not be written without it. So the group takes part in
+    /// nothing any more until it is loaded again.
+    pub fn changes(&mut self) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
+        self.sure()?;
+        if self.provider.storage.only_secrets() {
+            let Some(now) = self.provider.storage.secrets() else { return Ok(vec![]) };
+            let same = self.saved.get(SECRETS) == Some(&now);
+            let out = if same { vec![] } else { vec![(SECRETS.to_vec(), Some(now.clone()))] };
+            self.next = Some(Next::Secrets(now));
+            return Ok(out);
+        }
         let now = self.state();
         let mut out: Vec<_> = now
             .iter()
@@ -368,12 +405,29 @@ impl Group {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect();
         out.extend(self.saved.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), None)));
-        self.saved = now;
-        out
+        self.next = Some(Next::All(now));
+        Ok(out)
+    }
+
+    /// Everything from [`Group::changes`] is on disk.
+    pub fn saved(&mut self) {
+        match self.next.take() {
+            Some(Next::All(s)) => self.saved = s,
+            Some(Next::Secrets(s)) => {
+                self.saved.insert(SECRETS.to_vec(), s);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether everything that was handed out is on disk.
+    pub fn sure(&self) -> Result<()> {
+        if self.next.is_some() { Err(Error::Unsaved) } else { Ok(()) }
     }
 
     /// Says what is on disk already, so that [`Group::changes`] gives the difference to it.
     pub fn assume_saved(&mut self, state: State) {
+        self.provider.storage.touch();
         self.saved = state;
     }
 
@@ -407,6 +461,7 @@ impl Group {
         remove: &[Hash],
         fingerprint: Option<&Hash>,
     ) -> Result<Made> {
+        self.sure()?;
         self.drop_change()?;
         let adds = add.iter().map(|p| read_package(p)).collect::<Result<Vec<_>>>()?;
         let removes: Vec<_> = remove.iter().filter_map(|d| self.place(d)).collect();
@@ -451,6 +506,7 @@ impl Group {
 
     /// Reads someone else's commit and holds it against the short list. Nothing counts until [`Group::apply`].
     pub fn read_commit(&mut self, commit: &[u8], devices: &dyn Devices) -> Result<Staged> {
+        self.sure()?;
         let m = self.protocol(commit)?;
         let skip = LeafNodeLifetimePolicy::Skip;
         let m = self.group.process_message_with_lifetime_policy(&self.provider, m, skip).map_err(failed)?;
@@ -513,6 +569,7 @@ impl Group {
 
     /// Encrypts a message for everyone in the group. `about` goes along readable but can't be changed.
     pub fn seal(&mut self, me: &MemberKey, about: &[u8], text: &[u8]) -> Result<Vec<u8>> {
+        self.sure()?;
         let p = &self.provider;
         self.group.set_aad(about.to_vec());
         let m = self.group.create_message(p, &me.pair.signer(&p.crypto), text).map_err(failed)?;
@@ -520,6 +577,7 @@ impl Group {
     }
 
     pub fn open(&mut self, message: &[u8]) -> Result<Message> {
+        self.sure()?;
         let m = self.protocol(message)?;
         let m = self.group.process_message(&self.provider, m).map_err(failed)?;
         let from = card(m.credential())?.device;
@@ -597,7 +655,7 @@ mod tests {
 
     use super::*;
     use crate::hybrid::Seed;
-    use crate::identity::device_id;
+    use crate::identity::{device_id, key_print};
 
     struct Pc {
         id: Hash,
@@ -607,7 +665,7 @@ mod tests {
 
     fn pc(n: u8) -> Pc {
         let k = Key::from_seed(&Seed([n; 32]));
-        let id = device_id(k.public());
+        let id = device_id(&Hash::ZERO, &key_print(k.public()));
         Pc { id, public: k.public().clone(), key: MemberKey::new(id, &k) }
     }
 
@@ -627,7 +685,7 @@ mod tests {
         assert_eq!(package_device(t.package(), devices), Ok(new.id));
         let made = from.change(&by.key, &[t.package().to_vec()], &[], Some(&print)).unwrap();
         from.keep().unwrap();
-        let g = Group::join(t, &made.welcome.unwrap(), devices, |who, f| {
+        let g = Group::join(b"room", t, &made.welcome.unwrap(), devices, |who, f| {
             assert!(who.contains(&new.id) && who.contains(&by.id));
             assert_eq!(f, Some(print));
             Ok(())
@@ -677,24 +735,96 @@ mod tests {
         let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
         let mut disk = State::new();
         let mut write = |g: &mut Group| {
-            for (k, v) in g.changes() {
+            for (k, v) in g.changes().unwrap() {
                 match v {
                     Some(v) => disk.insert(k, v),
                     None => disk.remove(&k),
                 };
             }
+            g.saved();
             disk.clone()
         };
         write(&mut gb);
         let m = ga.seal(&a.key, b"", b"one").unwrap();
         gb.open(&m).unwrap();
         let state = write(&mut gb);
-        assert!(gb.changes().is_empty());
+        assert!(gb.changes().unwrap().is_empty());
+        // Nobody said that this was written, so it does nothing more.
+        assert!(gb.changes().is_err() && gb.seal(&b.key, b"", b"no").is_err());
         let mut gb = Group::load(b"room", state).unwrap();
         assert!(gb.open(&m).is_err(), "a message opens once");
         let m = ga.seal(&a.key, b"", b"two").unwrap();
         assert_eq!(gb.open(&m).unwrap().text, b"two");
         assert_eq!(gb.epoch(), ga.epoch());
+    }
+
+    /// Everything else is only written when the keys change, however big the room is.
+    #[test]
+    fn a_message_changes_one_value() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"room", Some(&list(1))).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        for g in [&mut ga, &mut gb] {
+            assert!(g.changes().unwrap().len() > 1);
+            g.saved();
+        }
+        let m = ga.seal(&a.key, b"", b"one").unwrap();
+        gb.open(&m).unwrap();
+        for g in [&mut ga, &mut gb] {
+            let changes = g.changes().unwrap();
+            assert!(matches!(&changes[..], [(k, Some(_))] if k == SECRETS));
+            g.saved();
+            assert_eq!(g.saved, g.state());
+        }
+    }
+
+    /// The message secrets were kept as JSON at first, by OpenMLS itself.
+    #[test]
+    fn a_group_from_an_older_version_goes_on() {
+        struct Old(CryptoProvider, openmls_memory_storage::MemoryStorage);
+        impl OpenMlsProvider for Old {
+            type CryptoProvider = CryptoProvider;
+            type RandProvider = CryptoProvider;
+            type StorageProvider = openmls_memory_storage::MemoryStorage;
+            fn storage(&self) -> &Self::StorageProvider {
+                &self.1
+            }
+            fn crypto(&self) -> &CryptoProvider {
+                &self.0
+            }
+            fn rand(&self) -> &CryptoProvider {
+                &self.0
+            }
+        }
+        let ([a, b], devices) = pcs();
+        let old = Old(CryptoProvider::new().unwrap(), Default::default());
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .capabilities(capabilities())
+            .lifetime(lifetime())
+            .wire_format_policy(wire())
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(PAST_EPOCHS)
+            .sender_ratchet_configuration(ratchet())
+            .with_group_context_extensions(context(Some(&list(1))))
+            .build();
+        let (signer, id) = (a.key.pair.signer(&old.0), GroupId::from_slice(b"room"));
+        MlsGroup::new_with_group_id(&old, &signer, &config, id, a.key.credential()).unwrap();
+        let before = old.1.values.read().unwrap().clone();
+        let mut ga = Group::load(b"room", before.clone()).unwrap();
+        let sealed = ga.seal(&a.key, b"", b"alone").unwrap();
+        let changes = ga.changes().unwrap();
+        assert_eq!(
+            changes.iter().filter(|(k, v)| before.contains_key(k) && v.is_none()).count(),
+            1,
+            "the JSON is gone"
+        );
+        ga.saved();
+        let mut ga = Group::load(b"room", ga.state()).unwrap();
+        let (mut gb, _) = add(&mut ga, &a, &b, list(2), &devices);
+        assert!(gb.open(&sealed).is_err());
+        let m = gb.seal(&b.key, b"", b"hello").unwrap();
+        assert_eq!(ga.open(&m).unwrap().text, b"hello");
     }
 
     #[test]
@@ -786,7 +916,7 @@ mod tests {
         let r = gb.read_commit(&made.commit, &known);
         assert_eq!(r.err(), Some(Error::Refused("a device that is not on the list")));
         ga.drop_change().unwrap();
-        let r = Group::join(t, &made.welcome.unwrap(), &known, |_, _| Ok(()));
+        let r = Group::join(b"room", t, &made.welcome.unwrap(), &known, |_, _| Ok(()));
         assert!(r.is_err());
 
         // A proposal sent on its own isn't a commit, and one is never picked up from the side.
@@ -836,5 +966,16 @@ mod tests {
         assert_eq!(package_device(t.package(), &devices), Err(Error::Forged));
         assert_eq!(package_claim(t.package()), Ok(a.id));
         assert!(package_device(&b.key.credential, &devices).is_err());
+    }
+
+    /// A welcome only leads into the group that was asked for.
+    #[test]
+    fn a_welcome_to_another_group_is_refused() {
+        let ([a, b], devices) = pcs();
+        let mut ga = Group::create(&a.key, b"other", Some(&list(1))).unwrap();
+        let t = Ticket::new(&b.key).unwrap();
+        let made = ga.change(&a.key, &[t.package().to_vec()], &[], Some(&list(2))).unwrap();
+        let r = Group::join(b"room", t, &made.welcome.unwrap(), &devices, |_, _| Ok(()));
+        assert_eq!(r.err(), Some(Error::Refused("another group")));
     }
 }

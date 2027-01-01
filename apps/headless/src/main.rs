@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use warble_core::api::Linking;
 use warble_core::bots::Tell;
 use warble_core::program::cli;
-use warble_core::{Cmd, Config, Core, Event};
+use warble_core::{Cmd, Config, Core, Event, Fail};
 
 const HELP: &str = "\
 Warble without a window. It runs one of your bots on a machine that stays on.
@@ -41,7 +41,10 @@ fn main() {
         None => start(),
         Some("bot") => {
             let s = Settings::load();
-            cli::run(args[1..].to_vec(), &cli::Places { bots: s.bots, data: vec![s.data] })
+            cli::run(
+                args[1..].to_vec(),
+                &cli::Places { bots: s.bots, data: vec![s.data], called: "warble-headless bot" },
+            )
         }
         Some("--version" | "-V") => {
             println!("Warble {}", env!("CARGO_PKG_VERSION"));
@@ -95,6 +98,7 @@ fn start() -> i32 {
         machine: warble_core::Machine { name: s.name.clone(), system: std::env::consts::OS.into() },
         bots: s.bots.clone(),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
+        crowd: warble_core::CROWD,
         port: s.port,
         beside: false,
         program: s.bot.as_ref().map(|b| s.bots.join(b)),
@@ -103,6 +107,9 @@ fn start() -> i32 {
         Ok(c) => c,
         Err(e) => {
             say(&format!("Warble can't open its data in {}: {e}", s.data.display()));
+            if matches!(e, Fail::Old) {
+                say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
+            }
             return 1;
         }
     };
@@ -200,7 +207,7 @@ impl Watch {
             }
             Event::Linking(Linking::Wrong) => return self.want("This isn't a code for a bot."),
             Event::Linking(Linking::Failed) => {
-                return self.want("This code has expired. Make a new one in Warble.");
+                return self.want("This code has expired, or it wasn't approved on your PC. Make a new one.");
             }
             Event::Bots(Tell::Waiting) => say("Waiting for you to approve this on your PC"),
             Event::Bots(Tell::Log(line)) => say(&line),

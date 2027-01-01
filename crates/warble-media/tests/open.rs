@@ -22,11 +22,13 @@ fn main() {
         Some("--try") => std::process::exit(break_out(&args[1..])),
         _ => {}
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 10] = [
         ("pictures_are_opened_and_fit", pictures_are_opened_and_fit),
         ("a_moving_picture_gives_its_frames", a_moving_picture_gives_its_frames),
         ("a_huge_picture_waits_to_be_asked_for", a_huge_picture_waits_to_be_asked_for),
+        ("a_tiny_file_takes_no_long_time", a_tiny_file_takes_no_long_time),
         ("a_picture_is_cut_to_a_square", a_picture_is_cut_to_a_square),
+        ("a_picture_gets_light_enough_for_a_message", a_picture_gets_light_enough_for_a_message),
         ("files_say_what_they_are", files_say_what_they_are),
         ("rubbish_opens_nothing", rubbish_opens_nothing),
         ("a_clip_plays", a_clip_plays),
@@ -120,10 +122,62 @@ fn a_huge_picture_waits_to_be_asked_for() {
     assert!(matches!(o.look(&gif, (64, 64), true), Err(Fail::Huge)));
 }
 
+/// A moving picture that says how large it is and how large each of its frames is. They have one pixel in them.
+fn empty_gif(all: (u16, u16), each: (u16, u16), n: usize) -> Vec<u8> {
+    let size = |(w, h): (u16, u16)| [w.to_le_bytes(), h.to_le_bytes()].concat();
+    let mut b = [&b"GIF89a"[..], &size(all), &[0x80, 0, 0], &[0; 6]].concat();
+    for _ in 0..n {
+        b.extend([0x21, 0xf9, 4, 4, 5, 0, 0, 0, 0x2c, 0, 0, 0, 0]);
+        b.extend([&size(each)[..], &[0, 2, 2, 0x44, 1, 0]].concat());
+    }
+    b.push(0x3b);
+    b
+}
+
+fn a_tiny_file_takes_no_long_time() {
+    let o = opener();
+    // It goes on for as long as it can without anyone having to wait.
+    let small = o.look(&empty_gif((30, 20), (1, 1), 500), (100, 100), false).unwrap();
+    assert_eq!(small.len(), 500);
+    let large = o.look(&empty_gif((4000, 3000), (1, 1), 500), (100, 100), false).unwrap();
+    assert!((10..100).contains(&large.len()), "{}", large.len());
+    // Frames that are far larger than the picture, and one without any size.
+    let began = Instant::now();
+    for b in [empty_gif((10, 10), (60_000, 60_000), 50), empty_gif((44, 0), (10_000, 60_000), 50)] {
+        assert_eq!(o.look(&b, (100, 100), false), Err(Fail::Broken));
+        assert!(o.shrink(&b, 64).is_err());
+        let _ = o.ask(&b);
+    }
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+}
+
 fn a_picture_is_cut_to_a_square() {
     let b = opener().shrink(&picture(900, 700, ImageFormat::Jpeg), 512).unwrap();
     let i = image::load_from_memory(&b).unwrap();
     assert_eq!((i.width(), i.height()), (512, 512));
+}
+
+fn a_picture_gets_light_enough_for_a_message() {
+    let o = opener();
+    // Noise is the hardest to make small.
+    let mut seed = 1u32;
+    let noise = image::RgbImage::from_fn(1280, 720, |_, _| {
+        image::Rgb([0; 3].map(|_: u8| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        }))
+    });
+    let mut b = std::io::Cursor::new(vec![]);
+    noise.write_to(&mut b, ImageFormat::Png).unwrap();
+    let b = b.into_inner();
+    for most in [40_000, 4000] {
+        let s = o.still(&b, 640, most).unwrap();
+        assert!(s.len() <= most, "{}", s.len());
+        let i = image::load_from_memory(&s).unwrap();
+        assert!((1.6..1.95).contains(&(f64::from(i.width()) / f64::from(i.height()))), "{}x{}", i.width(), i.height());
+    }
+    let i = image::load_from_memory(&o.still(&picture(900, 700, ImageFormat::Jpeg), 640, 40_000).unwrap()).unwrap();
+    assert_eq!(i.width(), 640);
 }
 
 fn files_say_what_they_are() {
@@ -190,22 +244,36 @@ impl Speaker for Shared {
 fn a_clip_plays() {
     let o = opener();
     for (from, frames) in [(0.0, 45..=50), (1.0, 20..=28)] {
-        let ears = Arc::new(Pretend::default());
-        let c = Clip::start(&o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
-        let begin = Instant::now();
-        while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
-            c.serial();
-            std::thread::sleep(Duration::from_millis(5));
+        // A computer that is busy with something else shows fewer pictures, as it should. One of three times it isn't.
+        let mut shown: Vec<(u64, u64)> = vec![];
+        while !shown.last().is_some_and(|(n, late)| n <= frames.end() && n + late >= *frames.start()) {
+            assert!(shown.len() < 3, "from {from} there were {shown:?} pictures, and those that came too late");
+            shown.push(play(&o, from));
         }
-        let took = begin.elapsed().as_secs_f64();
-        assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
-        assert!(frames.contains(&c.serial()), "from {from} there were {} pictures", c.serial());
-        assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
-        let p = c.picture().unwrap();
-        assert_eq!((p.width, p.height), (160, 90));
-        let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
-        assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
     }
+}
+
+/// Plays the clip to its end, and gives back how many pictures there were, and how many this thread slept through.
+fn play(o: &Opener, from: f64) -> (u64, u64) {
+    let ears = Arc::new(Pretend::default());
+    let c = Clip::start(o, Arc::new(CLIP.to_vec()), from, Box::new(Shared(ears.clone()))).unwrap();
+    let begin = Instant::now();
+    let (mut last, mut late) = (begin, 0);
+    while !c.is_over() && begin.elapsed() < Duration::from_secs(6) {
+        c.serial();
+        // There are 25 of them a second.
+        late += last.elapsed().as_millis() as u64 / 40;
+        last = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = begin.elapsed().as_secs_f64();
+    assert!((took - (2.0 - from)).abs() < 0.5, "from {from} it took {took}");
+    assert!((c.at() - 2.0).abs() < 0.15, "it ended at {}", c.at());
+    let p = c.picture().unwrap();
+    assert_eq!((p.width, p.height), (160, 90));
+    let heard = ears.0.lock().unwrap().0 as f64 / 48000.0;
+    assert!((heard - (2.0 - from)).abs() < 0.1, "from {from} there was {heard} s of sound");
+    (c.serial(), late)
 }
 
 fn nothing_gets_out() {

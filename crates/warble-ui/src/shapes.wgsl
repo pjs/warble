@@ -141,15 +141,27 @@ fn soft(p: vec2f, rect: vec4f, radii: vec4f, blur: f32) -> f32 {
     return blurred(p, rect, min(max(max(radii.x, radii.y), max(radii.z, radii.w)), min(rect.z, rect.w) * 0.5), blur * 0.5);
 }
 
+/// A picture that is shown much smaller than it is. One look per pixel would skip most of it, and leave jagged edges and
+/// words that flicker as they move, so this takes the middle of a few. `px` is how far one pixel of the screen goes.
+fn shrunk(t: texture_2d<f32>, uv: vec2f, px: vec2f) -> vec4f {
+    let n = clamp(vec2i(ceil(abs(px) * vec2f(textureDimensions(t)) / 1.5)), vec2i(1), vec2i(6));
+    var sum = vec4f(0.0);
+    for (var y = 0; y < n.y; y++) {
+        for (var x = 0; x < n.x; x++) {
+            let at = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(n) - 0.5;
+            sum += textureSampleLevel(t, smooth_sampler, uv + at * px, 0.0);
+        }
+    }
+    return sum / f32(n.x * n.y);
+}
+
 @fragment
 fn fill(o: Out) -> @location(0) vec4f {
     let t = (o.at - o.rect.xy) / max(o.rect.zw, vec2f(1.0));
     let uv = o.uv.xy + t * o.uv.zw;
     let mask = textureSampleLevel(masks, smooth_sampler, uv, 0.0).r;
     let picture = textureSampleLevel(colors, smooth_sampler, uv, 0.0);
-    let a = textureSampleLevel(plane_a, smooth_sampler, uv, 0.0);
-    let b = textureSampleLevel(plane_b, smooth_sampler, uv, 0.0).r;
-    let c = textureSampleLevel(plane_c, smooth_sampler, uv, 0.0).r;
+    let px = o.uv.zw / max(o.rect.zw, vec2f(1.0));
 
     var color = vec4f(o.color.rgb * o.color.a, o.color.a);
     switch o.kind {
@@ -180,20 +192,20 @@ fn fill(o: Out) -> @location(0) vec4f {
             color *= (1.0 - soft(o.at, rect, max(o.radii - s, vec4f(0.0)), o.extra.z)) * cover(o.at, o.rect, o.radii);
         }
         case MASK: {
-            color *= mask;
+            color *= mask + mask * (1.0 - mask) * o.extra.x;
         }
         case COLOR: {
             color = picture * o.color.a;
         }
         case PICTURE: {
             let inside = all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0));
-            color = select(vec4f(0.0), a, inside) * cover(o.at, o.rect, o.radii);
+            color = select(vec4f(0.0), shrunk(plane_a, uv, px), inside) * cover(o.at, o.rect, o.radii);
         }
         case VIDEO: {
             let inside = all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0));
-            let y = (a.r - 0.0627451) * 1.1643836;
-            let u = b - 0.5019608;
-            let v = c - 0.5019608;
+            let y = (shrunk(plane_a, uv, px).r - 0.0627451) * 1.1643836;
+            let u = shrunk(plane_b, uv, px).r - 0.5019608;
+            let v = shrunk(plane_c, uv, px).r - 0.5019608;
             let rgb = vec3f(y + 1.7927411 * v, y - 0.2132486 * u - 0.5329093 * v, y + 2.1124018 * u);
             color = select(vec4f(0.0), vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), 1.0), inside) * cover(o.at, o.rect, o.radii);
         }

@@ -15,6 +15,9 @@ pub enum Job {
     Look { size: u64, fit: (u32, u32), most: u64 },
     /// Cuts a picture to a square of at most this many pixels and gives it back as a PNG.
     Shrink { size: u64, side: u32 },
+    /// Makes a picture small enough to go along with a message: at most this many pixels a side, and this many bytes as
+    /// a JPEG.
+    Still { size: u64, side: u32, most: u32 },
     /// Says what a file is.
     Ask { size: u64 },
     /// Plays a sound or a clip from this moment on.
@@ -43,7 +46,8 @@ pub enum Say {
         more: u32,
         still: Vec<u8>,
     },
-    Png(Vec<u8>),
+    /// A picture that was made small, as a PNG or a JPEG.
+    Small(Vec<u8>),
     Video {
         at: u32,
         width: u32,
@@ -119,6 +123,7 @@ impl Job {
             Self::Ask { size } => Out::new(3).long(*size).send(&[], to),
             Self::Play { size, from } => Out::new(4).long(*size).n(*from).send(&[], to),
             Self::Bytes(b) => Out::new(5).send(b, to),
+            Self::Still { size, side, most } => Out::new(6).long(*size).n(*side).n(*most).send(&[], to),
         }
     }
 
@@ -130,6 +135,7 @@ impl Job {
             3 => Self::Ask { size: m.long()? },
             4 => Self::Play { size: m.long()?, from: m.n()? },
             5 => Self::Bytes(m.rest()),
+            6 => Self::Still { size: m.long()?, side: m.n()?, most: m.n()? },
             _ => return Err(wrong()),
         })
     }
@@ -143,7 +149,7 @@ impl Say {
             Self::What { kind, width, height, more, still } => {
                 Out::new(3).n(u32::from(*kind)).n(*width).n(*height).n(*more).send(still, to)
             }
-            Self::Png(b) => Out::new(4).send(b, to),
+            Self::Small(b) => Out::new(4).send(b, to),
             Self::Video { at, width, height, planes } => Out::new(5).n(*at).n(*width).n(*height).send(planes, to),
             Self::Sound(s) => Out::new(6).send(&s.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>(), to),
             Self::Done => Out::new(7).send(&[], to),
@@ -171,7 +177,7 @@ impl Say {
                 let (kind, width, height, more) = (m.n()?, m.n()?, m.n()?, m.n()?);
                 Self::What { kind: kind as u8, width, height, more, still: m.rest() }
             }
-            4 => Self::Png(m.rest()),
+            4 => Self::Small(m.rest()),
             5 => {
                 let (at, width, height) = (m.n()?, m.n()?, m.n()?);
                 let planes = m.rest();
@@ -202,6 +208,7 @@ mod tests {
         let jobs = [
             Job::Look { size: 1 << 40, fit: (400, 300), most: 50_000_000 },
             Job::Shrink { size: 9, side: 512 },
+            Job::Still { size: 9, side: 640, most: 40_000 },
             Job::Ask { size: 7 },
             Job::Play { size: 3, from: 1500 },
             Job::Bytes(vec![1, 2, 3]),

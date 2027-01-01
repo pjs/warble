@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::color::Color;
-use crate::el::{Picture, Video};
+use crate::el::{Hole, Picture, Video};
 use crate::geom::Rect;
 use crate::style::{Fade, Gradient};
 use crate::text::{Glyph, Text};
@@ -33,7 +33,8 @@ pub struct Shape {
     pub radii: [f32; 4],
     pub color: [f32; 4],
     pub color2: [f32; 4],
-    /// Gradient: direction, start and end. Shadow: offset, blur and spread. Ring: widths of the four sides.
+    /// Gradient: direction, start and end. Shadow: offset, blur and spread. Ring: widths of the four sides. Letter: how
+    /// much heavier its edges get.
     pub extra: [f32; 4],
     pub uv: [f32; 4],
     pub clip: [f32; 4],
@@ -83,11 +84,13 @@ pub struct Scene {
     pub batches: Vec<Batch>,
     pub sprites: Vec<(u32, Sprite)>,
     pub scale: f32,
+    /// There is a video in it, so it has to be drawn again for each new picture.
+    pub video: bool,
 }
 
 impl Scene {
     pub fn new(scale: f32) -> Self {
-        Self { shapes: Vec::new(), batches: Vec::new(), sprites: Vec::new(), scale }
+        Self { shapes: Vec::new(), batches: Vec::new(), sprites: Vec::new(), scale, video: false }
     }
 
     fn push(&mut self, shape: Shape, source: Source) {
@@ -123,9 +126,21 @@ pub struct Painter<'a> {
     /// The text colour of the element being drawn.
     pub color: Color,
     pub now: f64,
+    pub holes: Vec<Hole>,
 }
 
 impl Painter<'_> {
+    /// Something is drawn here, which may be over a hole.
+    pub fn over_holes(&mut self, r: Rect) {
+        let r = r.cross(&self.frame.clip.rect);
+        for h in &mut self.holes {
+            let c = r.cross(&h.seen);
+            if c.w > 0.0 && c.h > 0.0 && !h.under.iter().any(|u| u.cross(&c) == c) {
+                h.under.push(c);
+            }
+        }
+    }
+
     fn snap(&self, r: Rect) -> [f32; 4] {
         let k = self.scene.scale;
         let (x, y) = ((r.x * k).round(), (r.y * k).round());
@@ -263,6 +278,7 @@ impl Painter<'_> {
         let (key, px, py) = Text::key(g, k, (x + g.x) * k, (baseline + g.y) * k);
         let mut s = self.base([px as f32, py as f32, 0.0, 0.0], [0.0; 4], kind::MASK);
         s.color = color.array();
+        s.extra[0] = if cfg!(windows) { heavier(color) } else { 0.0 };
         let at = self.scene.shapes.len() as u32;
         self.scene.sprites.push((at, Sprite::Glyph(key)));
         self.scene.push(s, Source::Atlas);
@@ -288,6 +304,7 @@ impl Painter<'_> {
         if r.is_empty() || self.off(&r, 0.0) {
             return;
         }
+        self.scene.video = true;
         let Some(f) = of.frame() else { return };
         let rect = self.snap(r);
         let mut s = self.base(rect, radii, kind::VIDEO);
@@ -297,10 +314,30 @@ impl Painter<'_> {
     }
 }
 
+/// How much heavier the edges of a letter get, from 0 to 1. Bright letters look thin when they are mixed with a dark
+/// background as they are. Browsers and other apps on Windows make up for it, those on other systems hardly do.
+fn heavier(c: Color) -> f32 {
+    let bright = c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+    0.7 * ((bright - 0.5) / 0.4).clamp(0.0, 1.0)
+}
+
 /// The part of a picture that shows in a box of another shape. Beyond 0 and 1 there is nothing.
 fn fit(rect: [f32; 4], w: f32, h: f32, cover: bool) -> [f32; 4] {
     let (rw, rh) = (rect[2] / w.max(1.0), rect[3] / h.max(1.0));
     let k = if cover { rw.max(rh) } else { rw.min(rh) };
     let (u, v) = (rect[2] / (w * k), rect[3] / (h * k));
     [(1.0 - u) / 2.0, (1.0 - v) / 2.0, u, v]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bright_letters_get_heavier() {
+        let k = |hex| heavier(Color::from_hex(hex).unwrap());
+        assert_eq!([k("1f1e1b"), k("73716a")], [0.0; 2]);
+        assert!(k("a8a59b") > 0.0 && k("a8a59b") < k("c0bdb3") && k("c0bdb3") < k("f3f1ea"));
+        assert!(k("ffffff") <= 1.0);
+    }
 }

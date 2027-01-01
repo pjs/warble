@@ -36,9 +36,20 @@ pub struct Para {
 struct Flow {
     runs: Rc<[Run]>,
     marks: Rc<[(u32, u16, u16)]>,
+    /// Elements inside the text that can be used, such as a link, with the runs they cover.
+    parts: Vec<(u32, u16, u16)>,
     boxes: Vec<(u16, usize)>,
     fit: Fit,
     align: style::TextAlign,
+}
+
+/// What a paragraph is put together from.
+#[derive(Default)]
+struct Pieces {
+    runs: Vec<Run>,
+    marks: Vec<(u32, u16, u16)>,
+    parts: Vec<(u32, u16, u16)>,
+    boxes: Vec<(u16, usize)>,
 }
 
 struct Item {
@@ -123,7 +134,19 @@ impl<'a, S> Boxes<'a, S> {
         CalcHandle::from_bits((self.calcs.len() as u64) << 3)
     }
 
+    /// What doesn't depend on the element around it is settled here. Taffy only works out the rest once it knows how
+    /// large that element is, and leaves it open where its height follows from what is in it.
+    fn settled(&self, l: &Len, node: u32) -> Option<f32> {
+        match l {
+            Len::Calc(c) if !c.has_share() => Some(c.eval(0.0, &self.basis(node))),
+            _ => None,
+        }
+    }
+
     fn lp(&mut self, l: &Len, node: u32) -> LengthPercentage {
+        if let Some(v) = self.settled(l, node) {
+            return LengthPercentage::length(v);
+        }
         match l {
             Len::Px(v) => LengthPercentage::length(*v),
             Len::Pct(p) => LengthPercentage::percent(*p),
@@ -133,6 +156,9 @@ impl<'a, S> Boxes<'a, S> {
     }
 
     fn lpa(&mut self, l: &Len, node: u32) -> LengthPercentageAuto {
+        if let Some(v) = self.settled(l, node) {
+            return LengthPercentageAuto::length(v);
+        }
         match l {
             Len::Px(v) => LengthPercentageAuto::length(*v),
             Len::Pct(p) => LengthPercentageAuto::percent(*p),
@@ -142,6 +168,9 @@ impl<'a, S> Boxes<'a, S> {
     }
 
     fn dim(&mut self, l: &Len, node: u32) -> Dimension {
+        if let Some(v) = self.settled(l, node) {
+            return Dimension::length(v);
+        }
         match l {
             Len::Px(v) => Dimension::length(*v),
             Len::Pct(p) => Dimension::percent(*p),
@@ -312,10 +341,11 @@ impl<'a, S> Boxes<'a, S> {
     fn paragraph(&mut self, owner: u32, kids: &[u32]) -> NodeId {
         let s = self.nodes[owner as usize].style.clone();
         let i = self.add(TStyle { display: Display::Block, ..TStyle::default() }, owner);
-        let (mut runs, mut marks, mut boxes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut to = Pieces::default();
         for k in kids {
-            self.collect(*k, &mut runs, &mut marks, &mut boxes);
+            self.collect(*k, &mut to);
         }
+        let Pieces { runs, marks, parts, boxes } = to;
         let fit = Fit {
             width: None,
             wrap: s.white.wraps(),
@@ -327,17 +357,13 @@ impl<'a, S> Boxes<'a, S> {
         if fit.ellipsis {
             self.items[i].style.min_size.width = LengthPercentageAuto::length(0.0);
         }
-        self.items[i].flow = Some(Flow { runs: runs.into(), marks: marks.into(), boxes, fit, align: s.text_align });
+        self.items[i].flow =
+            Some(Flow { runs: runs.into(), marks: marks.into(), parts, boxes, fit, align: s.text_align });
         NodeId::from(i)
     }
 
-    fn collect(
-        &mut self,
-        node: u32,
-        runs: &mut Vec<Run>,
-        marks: &mut Vec<(u32, u16, u16)>,
-        boxes: &mut Vec<(u16, usize)>,
-    ) {
+    fn collect(&mut self, node: u32, to: &mut Pieces) {
+        let Pieces { runs, boxes, .. } = to;
         let n = &self.nodes[node as usize];
         let s = n.style.clone();
         if s.display == style::Display::None {
@@ -364,13 +390,17 @@ impl<'a, S> Boxes<'a, S> {
                 runs.push(gap(inner[0]));
             }
             for k in n.flow.clone() {
-                self.collect(k, runs, marks, boxes);
+                self.collect(k, to);
             }
+            let Pieces { runs, marks, parts, .. } = to;
             if inner[1] != 0.0 {
                 runs.push(gap(inner[1]));
             }
             if !s.background.is_clear() {
                 marks.push((node, from, runs.len() as u16));
+            }
+            if self.nodes[node as usize].takes_focus() {
+                parts.push((node, from, runs.len() as u16));
             }
             if outer[1] != 0.0 {
                 runs.push(gap(outer[1]));
@@ -461,8 +491,22 @@ impl<'a, S> Boxes<'a, S> {
             let (runs, marks, boxes) = (f.runs.clone(), f.marks.clone(), f.boxes.clone());
             // A hair of extra room, so rounding never wraps a line that was measured to fit.
             let fit = Fit { width: Some(l.size.width + 0.01), ..f.fit };
-            let align = f.align;
+            let (align, parts) = (f.align, f.parts.clone());
             let lines = self.text.layout(&runs, fit);
+            for (node, from, to) in parts {
+                // One that goes over several lines has the box around all of them.
+                let mut around: Option<Rect> = None;
+                for line in &lines.lines {
+                    let x = x + shift(align, l.size.width, line.width);
+                    for g in line.glyphs.iter().filter(|g| (from..to).contains(&g.run)) {
+                        let r = Rect::new(x + g.left, y + line.top, g.width, line.height);
+                        around = Some(around.map_or(r, |a| a.join(&r)));
+                    }
+                }
+                if let Some(r) = around {
+                    (out[node as usize].rect, out[node as usize].seen) = (r, true);
+                }
+            }
             for (run, item) in boxes {
                 for line in &lines.lines {
                     let Some(g) = line.glyphs.iter().find(|g| g.run == run) else { continue };

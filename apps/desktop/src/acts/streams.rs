@@ -18,6 +18,8 @@ impl App {
     // ---- sharing ----
 
     pub fn open_share(&mut self, c: &mut Cx) {
+        self.sources.retain(|s| !s.gone);
+        self.sources_old = true;
         let names = ["Auto", "Smooth", "Sharp", "Source"];
         let quality = names.iter().position(|n| *n == self.prefs.stream_quality).unwrap_or(0);
         let kind = [Source::Game, Source::Window, Source::Screen]
@@ -29,7 +31,9 @@ impl App {
 
     pub fn start_share(&mut self) {
         let Some(Dlg::Share { kind, at, sound, quality }) = self.dlg.clone() else { return };
-        let Some(s) = self.sources.iter().filter(|s| s.kind == kind).nth(at).cloned() else { return };
+        let Some(s) = self.sources.iter().filter(|s| s.kind == kind).nth(at).filter(|s| !s.gone).cloned() else {
+            return;
+        };
         self.shut();
         let name = Dlg::qualities()[quality].0.clone();
         let sound = sound && !self.no_stream_sound;
@@ -40,10 +44,17 @@ impl App {
             steps: Vec::new(),
             sound,
             watched_by: Vec::new(),
+            far: false,
+            small: false,
             video: None,
             still: s.still,
         };
-        self.share = Some(Share { stream });
+        if self.core.is_some() && self.streams() {
+            // What is shared now goes on until then, so that nothing is lost when you change your mind.
+            self.next_share = Some(stream);
+        } else {
+            self.share = Some(Share { stream, asking: self.core.is_some() });
+        }
     }
 
     pub fn set_share(&mut self, f: impl FnOnce(&mut Stream)) {
@@ -54,6 +65,7 @@ impl App {
     }
 
     pub fn stop_share(&mut self) {
+        self.next_share = None;
         if self.share.take().is_some() {
             self.send(Cmd::StopShare);
         }
@@ -128,7 +140,8 @@ impl App {
 
     pub fn pop(&mut self, who: &Id) -> &mut Pop {
         let at = self.pops.iter().position(|(u, _)| u == who).unwrap_or_else(|| {
-            self.pops.push((who.clone(), Pop { opacity: 100, through: false }));
+            let place = (0..).find(|n| self.pops.iter().all(|(_, p)| p.place != *n)).unwrap_or(0);
+            self.pops.push((who.clone(), Pop { opacity: 100, through: false, place }));
             self.pops.len() - 1
         });
         &mut self.pops[at].1
@@ -156,23 +169,25 @@ impl App {
 
     pub fn pop_in(&mut self, who: &Id) {
         self.pops.retain(|(u, _)| u != who);
-        match &mut self.grid {
-            Some(g) => {
-                if !g.order.contains(who) {
-                    g.order.push(who.clone());
-                }
+        if let Some(g) = &mut self.grid {
+            g.hidden = false;
+            if !g.order.contains(who) {
+                g.order.push(who.clone());
             }
-            None => self.panel = true,
+            self.asks.push(warble_ui::Ask::Raise("streams".into()));
+            return;
         }
+        self.panel = true;
         self.view = crate::app::View::App;
         self.asks.push(warble_ui::Ask::Front);
     }
 
     pub fn open_streams_window(&mut self) {
-        let room = if self.room(&self.cur).is_some() {
-            self.cur.clone()
-        } else {
-            self.voice.as_ref().map_or_else(|| self.home(), |v| v.room.clone())
+        let room = match (&self.call, &self.voice) {
+            _ if self.room(&self.cur).is_some() => self.cur.clone(),
+            (Some(c), _) => dm(&c.with),
+            (None, Some(v)) => v.room.clone(),
+            _ => self.home(),
         };
         let mut order = self.watch.clone();
         for u in self.live(&room) {
@@ -197,11 +212,18 @@ impl App {
 
     /// The button in the top bar.
     pub fn toggle_streams(&mut self) {
+        let alone = !self.panel && !self.mirror && self.streams() && !self.others_stream();
         match &mut self.grid {
             Some(g) if g.hidden => g.hidden = false,
             Some(_) => self.streams_back(),
+            None if alone => self.show_self(),
             None => self.toggle_panel(),
         }
+    }
+
+    /// Whether someone else shares something where you are looking.
+    fn others_stream(&self) -> bool {
+        !self.live(&self.cur).is_empty()
     }
 
     /// What the streams window shows, in the order you left it: whatever is being watched, and everyone else live in its
@@ -262,6 +284,20 @@ impl App {
         if self.panel && !crate::view::streams::any(self) {
             self.panel = false;
             self.wide = false;
+        }
+    }
+
+    /// Opens the streams again that a lost connection had closed. After a few minutes nobody expects that any more.
+    pub fn watch_again(&mut self) {
+        let now = self.now;
+        self.cut_off.retain(|(_, t)| now - t < 180.0);
+        let here: Vec<Id> =
+            self.cut_off.iter().filter(|(u, _)| self.stream(u).is_some()).map(|(u, _)| u.clone()).collect();
+        self.cut_off.retain(|(u, _)| !here.contains(u));
+        for u in here {
+            let menu = self.menu.take();
+            self.watch(&u);
+            self.menu = menu;
         }
     }
 

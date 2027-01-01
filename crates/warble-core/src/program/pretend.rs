@@ -3,7 +3,7 @@
 
 //! A pretend room, where a bot can be tried without a network and without bothering anyone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +33,8 @@ struct Question {
     title: String,
     buttons: Vec<String>,
     fields: Vec<Field>,
+    /// What each person answered so far.
+    answers: BTreeMap<String, (Option<i64>, BTreeMap<String, serde_json::Value>)>,
     closed: bool,
 }
 
@@ -114,8 +116,8 @@ pub async fn test(dir: &Path, steps: impl Iterator<Item = String>) -> bool {
             p.bad = true;
         }
     }
-    let ok = !p.bad;
-    p.program.stop().await;
+    // The bot tells by how it ends whether something went wrong in one of its functions.
+    let ok = p.program.stop().await && !p.bad;
     let _ = std::fs::remove_dir_all(data);
     ok
 }
@@ -350,14 +352,18 @@ impl Pretend {
         Ok(())
     }
 
-    fn answer(
-        &mut self,
-        who: &m::Person,
-        button: Option<i64>,
-        values: std::collections::BTreeMap<String, serde_json::Value>,
-    ) {
-        let Some(q) = self.asked.last() else { return };
-        let e = m::AnswerEvent { room: q.room.clone(), question: q.id.clone(), by: who.clone(), button, values };
+    fn answer(&mut self, who: &m::Person, button: Option<i64>, values: BTreeMap<String, serde_json::Value>) {
+        let Some(q) = self.asked.last_mut() else { return };
+        // The buttons and the fields are answered one after the other.
+        let a = q.answers.entry(who.id.clone()).or_default();
+        if button.is_some() || q.fields.is_empty() {
+            a.0 = button;
+        } else {
+            a.1 = values;
+        }
+        let (button, values) = a.clone();
+        let on = button.is_some() || !values.is_empty();
+        let e = m::AnswerEvent { room: q.room.clone(), question: q.id.clone(), by: who.clone(), button, values, on };
         self.program.hear(&Event::Answer(e));
     }
 
@@ -382,6 +388,12 @@ impl Pretend {
     fn hear(&mut self, n: News) {
         match n {
             News::Line(s) => println!("  log: {s}"),
+            News::Unread(n, why) => {
+                self.bad = true;
+                if let Some(n) = n {
+                    self.program.hear(&Event::Done(m::DoneEvent { n, error: Some(why), ..Default::default() }));
+                }
+            }
             News::Ended(how) => {
                 println!("  {how}");
                 (self.bad, self.over) = (true, true);
@@ -476,6 +488,9 @@ impl Pretend {
             }
             Action::React(a) => {
                 let q = self.quote(&a.message)?;
+                if a.emoji.trim().is_empty() {
+                    return Err("the reaction has no emoji".into());
+                }
                 println!(
                     "{name} {} {q}",
                     if a.on { format!("reacts with {} to", a.emoji) } else { "takes a reaction back from".into() }
@@ -487,6 +502,7 @@ impl Pretend {
                 if a.title.trim().is_empty() {
                     return Err("the question has no title".into());
                 }
+                super::buttons(&a.buttons).map_err(super::text)?;
                 if let Some(p) = &a.picture {
                     attach(&self.program.dir, p).map_err(super::text)?;
                 }
@@ -504,6 +520,7 @@ impl Pretend {
                     title: a.title,
                     buttons: a.buttons,
                     fields,
+                    answers: BTreeMap::new(),
                     closed: false,
                 };
                 self.asked.push(q);
@@ -528,7 +545,13 @@ impl Pretend {
                 let from = self.files.get(&a.file).ok_or("there is no such file")?;
                 let own = self.program.data.join(from.file_name().unwrap_or_default());
                 let to = a.to.map_or(own, |t| self.program.dir.join(t));
-                std::fs::copy(from, &to).map_err(|e| e.to_string())?;
+                let copy = || -> std::io::Result<PathBuf> {
+                    let (mut file, to) = crate::files::create_new(&to)?;
+                    std::io::copy(&mut std::fs::File::open(from)?, &mut file)?;
+                    Ok(to)
+                };
+                let to = copy().map_err(|e| e.to_string())?;
+                self.program.saved(&to);
                 d.path = Some(to.display().to_string());
             }
             Action::ChatWith(a) => {

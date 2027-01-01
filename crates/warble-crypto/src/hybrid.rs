@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use aws_lc_rs::signature::{self, EcdsaKeyPair, KeyPair, UnparsedPublicKey};
+use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use aws_lc_rs::{digest, rand};
 use libcrux_ml_dsa::ml_dsa_87 as mldsa;
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,14 @@ const CURVE_SIGNATURE: usize = 96;
 /// What a signature is for. It goes into every signature, so one made for one purpose never counts for another.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Use {
-    /// The person signs one of their devices, or takes it back.
+    /// The person signs one of their devices.
     Device,
+    /// The person takes one of their devices back.
+    Gone,
+    /// The person signs that a key is theirs, for someone who isn't in a room with them.
+    Badge,
+    /// The key that a device is found by signs whose it is.
+    Address,
     /// The person signs one of their bots.
     Bot,
     /// The recovery key retires an identity and names the next one.
@@ -52,7 +58,7 @@ pub enum Use {
     Record,
     /// Someone signs a message request.
     Request,
-    /// A bot's machine asks its owner.
+    /// A bot says whose it is.
     Machine,
     /// A device asks for a fresh welcome into a group.
     Package,
@@ -61,9 +67,12 @@ pub enum Use {
 }
 
 impl Use {
-    fn context(self) -> &'static [u8] {
+    pub(crate) fn context(self) -> &'static [u8] {
         match self {
             Self::Device => b"warble 1 device",
+            Self::Gone => b"warble 1 gone",
+            Self::Badge => b"warble 1 badge",
+            Self::Address => b"warble 1 address",
             Self::Bot => b"warble 1 bot",
             Self::Reset => b"warble 1 reset",
             Self::Handover => b"warble 1 handover",
@@ -259,9 +268,38 @@ pub fn check_single(public: &[u8], what: Use, data: &[u8], signature: &[u8]) -> 
     mldsa::verify(&key, data, what.context(), &sig).map_err(|_| Error::Forged)
 }
 
+/// Signs with the key that a device is found by on the network. That one is Ed25519 and nothing else, so it only says
+/// where a device is and never who it is.
+pub fn sign_address(secret: &[u8; 32], what: Use, data: &[u8]) -> Vec<u8> {
+    let key = Ed25519KeyPair::from_seed_unchecked(secret).expect("every 32 bytes are a key");
+    key.sign(&message(what, data)).as_ref().to_vec()
+}
+
+/// The public half of an address key.
+pub fn address_of(secret: &[u8; 32]) -> [u8; 32] {
+    let key = Ed25519KeyPair::from_seed_unchecked(secret).expect("every 32 bytes are a key");
+    key.public_key().as_ref().try_into().expect("they are 32 bytes long")
+}
+
+pub fn check_address(public: &[u8; 32], what: Use, data: &[u8], signature: &[u8]) -> Result<()> {
+    let key = UnparsedPublicKey::new(&signature::ED25519, public);
+    key.verify(&message(what, data), signature).map_err(|_| Error::Forged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_says_whose_it_is() {
+        let secret = [7; 32];
+        let public = address_of(&secret);
+        let s = sign_address(&secret, Use::Address, b"me");
+        assert_eq!(check_address(&public, Use::Address, b"me", &s), Ok(()));
+        assert_eq!(check_address(&public, Use::Address, b"you", &s), Err(Error::Forged));
+        assert_eq!(check_address(&public, Use::Device, b"me", &s), Err(Error::Forged));
+        assert_eq!(check_address(&[1; 32], Use::Address, b"me", &s), Err(Error::Forged));
+    }
 
     #[test]
     fn both_halves_must_check_out() {

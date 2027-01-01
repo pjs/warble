@@ -3,19 +3,20 @@
 
 //! The settings of the app and of a room.
 
+use warble_keys::Help;
 use warble_ui::{Cx, El, IntoKid, Key, On};
 
 use super::art::{Look, app_icon, face, face_with, ic, ic_w, room_face};
 use super::bots;
 use super::chat::{asks, own_emoji};
 use super::dialogs::{copy, enter, invites, portraits};
-use super::parts::{btn, btn_i, caps, ib, ib_s, pick, seg, slide, sw, with_key};
+use super::parts::{btn, btn_i, caps, hidden, ib, ib_s, pick, seg, slide, sw, with_key};
 use super::people::open_person;
 use super::tags::{Element, button, div, h1, h3, input, label, p as para, span};
-use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View};
+use crate::app::{App, Field, Open, Os, Prefs, Theme, VERSION, View, commit};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify, Role};
+use crate::model::{Id, ME, Notify, Person, Role};
 use crate::{t, when};
 
 const HOME: &str = "https://github.com/pjs/warble";
@@ -79,6 +80,7 @@ fn list(
             [line].into_iter().chain(l.into_iter().map(|(k, l, i)| {
                 button("ri set-i")
                     .key(k)
+                    .attr("id", format!("tab-{k}"))
                     .cls_if(k == now, "sel")
                     .label(l.clone())
                     .tip(l)
@@ -105,6 +107,7 @@ fn list(
                 l.into_iter().map(|(k, l, i)| {
                     button("nr")
                         .key(k)
+                        .attr("id", format!("tab-{k}"))
                         .cls_if(k == now, "sel")
                         .attr_if(k == now, "aria-current", "page")
                         .kid(ic(i, 18.0))
@@ -153,6 +156,10 @@ impl Page {
 
     fn group(mut self, rows: Vec<Option<El<App>>>) -> Self {
         let head = self.title.take().map(|t| h3("").kid(t));
+        // Without rooms, for example, there is nothing to head.
+        if rows.iter().all(Option::is_none) {
+            return self;
+        }
         self.inner = self.inner.kid(head).kid(div("grp").kids(rows));
         self
     }
@@ -274,7 +281,11 @@ fn profile(a: &App) -> El<App> {
                 .kid(room_face(a, id, 24.0))
                 .kid(div("lt").kid(div("el").kid(r.name.clone())))
                 .kid(span("t3").kid(if r.nick.is_empty() { name.clone() } else { r.nick.clone() }))
-                .kid(btn("s g", t!("Change")).click(move |a, c| a.ask_nick(c, &i))),
+                .kid(
+                    btn("s g", t!("Change"))
+                        .label(t!("Change your name in {name}", name = r.name))
+                        .click(move |a, c| a.ask_nick(c, &i)),
+                ),
         )
     });
     page(t!("Profile"))
@@ -293,7 +304,8 @@ fn profile(a: &App) -> El<App> {
 fn devices(a: &App) -> El<App> {
     let rows = a.devices.iter().map(|d| {
         let (i1, i2) = (d.id.clone(), d.id.clone());
-        let mut about = format!("{}, {}", d.system, d.seen);
+        // A device that was only just linked hasn't said what it runs on.
+        let mut about = if d.system.is_empty() { d.seen.clone() } else { format!("{}, {}", d.system, d.seen) };
         if d.old {
             about += &format!(". {}", t!("Is it still yours?"));
         }
@@ -330,7 +342,9 @@ fn my_bots(a: &App) -> El<App> {
     let rows = a.bots.iter().map(|b| {
         let n = a.name(&b.id);
         let keeps = a.person(&b.id).bot.as_ref().is_some_and(|x| x.keeps);
-        let about = if b.fresh {
+        let about = if let Some(why) = b.broken.as_ref().filter(|_| b.fresh) {
+            t!("Can’t start: {why}", why = why)
+        } else if b.fresh {
             t!("New. Turn it on to pick its rooms.")
         } else if let Some(why) = &b.broken {
             t!("Stopped: {why}", why = why)
@@ -355,10 +369,12 @@ fn my_bots(a: &App) -> El<App> {
                 .key(b.id.clone())
                 .kid(face_with(a, &b.id, look))
                 .kid(div("lt").kid(div("el").kid(n.clone())).kid(div("ld").kid(about)))
-                .kid(ib("ellipsis", t!("More about {name}", name = n)).click(move |a, c| {
-                    let items = bots::manage(a, &i1);
-                    a.items(c, items, Open { right: true, ..Open::default() });
-                }))
+                .kid(ib("ellipsis", t!("More about {name}", name = n)).attr("aria-haspopup", "menu").click(
+                    move |a, c| {
+                        let items = bots::manage(a, &i1);
+                        a.items(c, items, Open { right: true, ..Open::default() });
+                    },
+                ))
                 .kid(sw(b.on, n, move |a, on| a.flip_bot(&i2, on))),
         )
     });
@@ -418,6 +434,8 @@ fn my_bots(a: &App) -> El<App> {
 fn recovery(a: &App) -> El<App> {
     let code = if a.code_saved {
         span("chip o").kid(ic("check", 14.0)).kid(t!("Saved"))
+    } else if !a.code_here {
+        span("chip w").kid(t!("Not saved"))
     } else {
         btn("p", t!("Save it now")).click(|a, c| a.ask(c, Dlg::recovery(None)))
     };
@@ -426,6 +444,10 @@ fn recovery(a: &App) -> El<App> {
             t!("Recovery code"),
             Some(if a.code_saved {
                 t!("Only you have it. Warble can’t show it again.")
+            } else if !a.code_here && a.devices.len() > 1 {
+                t!("You haven’t written it down yet. Only the device you started with can show it, so do it there.")
+            } else if !a.code_here {
+                t!("Nobody wrote it down before the device that knew it was gone. Export a backup, because without the code nothing else brings you back.")
             } else {
                 t!("24 words that get you back in if you lose this {pc}. You haven’t saved yours yet.", pc = a.os.pc())
             }),
@@ -436,7 +458,10 @@ fn recovery(a: &App) -> El<App> {
             line(
                 t!("Export a backup"),
                 Some(t!("An encrypted file of your identity and rooms. You can include message history.")),
-                btn("", t!("Export")).click(|a, c| a.ask(c, Dlg::export())),
+                btn("", t!("Export")).click(|a, c| {
+                    let lost = !a.code_saved && !a.code_here;
+                    a.ask(c, Dlg::Export { history: true, pass: lost.then(String::new), see: false });
+                }),
             ),
             line(
                 t!("Import a backup"),
@@ -454,8 +479,11 @@ fn recovery(a: &App) -> El<App> {
 }
 
 fn blocked(a: &App) -> El<App> {
-    let mut l: Vec<&Id> = a.people.iter().filter(|(_, p)| p.blocked).map(|(u, _)| u).collect();
-    l.sort_by_key(|u| a.name(u));
+    // The bots of someone who is blocked go with them.
+    let along = |p: &Person| p.bot.as_ref().is_some_and(|b| a.person(&b.owner).blocked);
+    let mut l: Vec<&Id> =
+        a.people.iter().filter(|(_, p)| p.blocked && !p.renewed && !along(p)).map(|(u, _)| u).collect();
+    l.sort_by_cached_key(|u| warble_core::by_name(&a.name(u)));
     let p = page(t!("Blocked people"));
     if l.is_empty() {
         let text = t!("You haven’t blocked anyone. To block someone, click their name.");
@@ -469,7 +497,11 @@ fn blocked(a: &App) -> El<App> {
                     div("li")
                         .key(u.clone())
                         .kid(face(a, u, 28.0))
-                        .kid(div("lt").kid(div("").kid(a.name(u))))
+                        .kid(
+                            div("lt")
+                                .kid(div("").kid(a.name(u)))
+                                .kid(a.is_bot(u).then(|| div("ld").kid(bots::owner(a, u)))),
+                        )
                         .kid(btn("", t!("Unblock")).click(move |a, _| a.unblock(&who, false))),
                 )
             })
@@ -517,7 +549,15 @@ fn general(a: &App) -> El<App> {
         ),
         None => (
             here,
-            if a.update.stale { t!("Last checked today.") } else { format!("{}.", t!("You have the latest version")) },
+            if a.update.failed {
+                format!("{}.", t!("Warble couldn’t check for updates"))
+            } else if a.update.stale {
+                t!("Last checked today.")
+            } else if a.update.unsure {
+                t!("Warble hasn’t checked for updates yet.")
+            } else {
+                format!("{}.", t!("You have the latest version"))
+            },
             btn("", t!("Check now")).disabled(a.update.checking).click(|a, _| a.check_updates()),
         ),
     };
@@ -627,9 +667,17 @@ fn voice(a: &App) -> El<App> {
                 Element::new("i", "").css(format!("width:{level}%;animation:none;transition:width 60ms linear"))
             }))
         };
+    // It keeps its width, so that a second click in the same place stops it again.
+    let hear = btn("", if test { t!("Stop") } else { t!("Hear yourself") }).css("min-width:112px");
+    let live = test || a.voice.is_some() || a.call.is_some();
     let mic_test = div("li")
-        .kid(div("lt").kid(div("").kid(t!("Mic test"))).kid(meter(test, "margin-top:9px")))
-        .kid(btn("", if test { t!("Stop") } else { t!("Hear yourself") }).click(|a, _| a.toggle_mic_test()));
+        .kid(
+            div("lt")
+                .kid(div("").kid(t!("Mic test")))
+                .kid(meter(live, "margin-top:9px"))
+                .kid(a.mic_silent().map(|s| div("ld").css("margin-top:8px").kid(s))),
+        )
+        .kid(hear.click(|a, _| a.toggle_mic_test()));
     let modes = seg(
         &p.push,
         vec![(false, t!("Voice activation"), None), (true, t!("Push to talk"), None)],
@@ -640,7 +688,11 @@ fn voice(a: &App) -> El<App> {
     if p.push {
         talking.push(line(
             t!("Hold to talk"),
-            a.talk_commands.then(|| t!("Set in your desktop’s keyboard settings.")),
+            if a.talk_commands {
+                Some(t!("Set in your desktop’s keyboard settings."))
+            } else {
+                a.by_desk("Push to talk")
+            },
             if a.talk_commands {
                 btn("", t!("Show commands")).click(|a, c| a.ask(c, Dlg::TalkCommands))
             } else {
@@ -743,7 +795,7 @@ fn voice(a: &App) -> El<App> {
 }
 
 /// What a shortcut is called in your language.
-fn key_name(k: &str) -> String {
+pub fn key_name(k: &str) -> String {
     match k {
         "Push to talk" => t!("Push to talk"),
         "Talk to the room" => t!("Talk to the room"),
@@ -758,7 +810,11 @@ fn key_name(k: &str) -> String {
 fn capture(a: &App, which: &'static str) -> El<App> {
     let on = a.capture == Some(which);
     let v = a.key(which).to_owned();
-    let said = if v.is_empty() { t!("not set") } else { v.clone() };
+    let said = match (on, v.is_empty()) {
+        (true, _) => t!("Press a key"),
+        (_, true) => t!("not set"),
+        _ => v.clone(),
+    };
     let inner = if on {
         span("t2").kid(t!("Press a key"))
     } else if v.is_empty() {
@@ -828,11 +884,12 @@ fn sharing(a: &App) -> El<App> {
         ])
         .head(t!("Pop-outs"))
         .group(vec![switch(p.remember_windows, t!("Remember their position"), None, |p, v| p.remember_windows = v)])
-        .kid(
-            para("hint")
-                .css("margin-top:12px")
-                .kid(t!("If a full-screen game covers your pop-outs, switch the game to borderless mode.")),
-        )
+        .kid(para("hint").css("margin-top:12px").kid(if a.os == Os::Mac {
+            // Games for a Mac rarely have a borderless mode.
+            t!("If a full-screen game covers your pop-outs, run the game in a window.")
+        } else {
+            t!("If a full-screen game covers your pop-outs, switch the game to borderless mode.")
+        }))
         .show()
 }
 
@@ -849,11 +906,21 @@ fn notifications(a: &App) -> El<App> {
                 .kid(notify_pick(r.notify, &r.name, true, move |a, n| a.set_notify(&i, n))),
         )
     });
+    let blocked = a.notes_blocked.then(|| {
+        line(
+            t!("macOS doesn’t show Warble’s notifications"),
+            Some(t!("Turn on Warble under Notifications to see them.")),
+            btn("", t!("Open System Settings")).click(|a, _| {
+                a.send(Cmd::OpenSystemSettings("notes"));
+            }),
+        )
+    });
     page(t!("Notifications"))
         .group(vec![
+            blocked.flatten(),
             line(
                 title.clone(),
-                Some(t!("You can choose differently for each room below.")),
+                (!a.rooms.is_empty()).then(|| t!("You can choose differently for each room below.")),
                 notify_pick(p.notify, &title, false, |a, n| a.set(|p| p.notify = n)),
             ),
             switch(p.quiet_in_games, t!("Stay quiet in full-screen games"), Some(t!("Calls still ring.")), |p, v| {
@@ -890,11 +957,17 @@ fn chats(a: &App) -> El<App> {
                 p.enter_sends,
                 t!("Send with Enter"),
                 Some(if p.enter_sends {
-                    t!("Shift+Enter starts a new line.")
+                    t!("{keys} starts a new line.", keys = a.keys("Shift+Enter"))
                 } else {
-                    t!("Enter starts a new line. Use the send button to send.")
+                    t!("Enter starts a new line. Use the send button or {keys} to send.", keys = a.keys("Ctrl+Enter"))
                 }),
                 |p, v| p.enter_sends = v,
+            ),
+            switch(
+                p.spelling,
+                t!("Check spelling"),
+                Some(t!("This happens on your device. What you type goes nowhere.")),
+                |p, v| p.spelling = v,
             ),
             switch(
                 p.previews,
@@ -945,7 +1018,7 @@ fn space(a: &App, pg: Page) -> Page {
     };
     let by = a.usage_by;
     let list = &u.parts[by.min(2)];
-    let most = list.first().map_or(1, |x| x.1).max(1);
+    let most = list.first().map_or(1, |x| x.1.all).max(1);
     let mut rows = vec![
         line(
             title.clone(),
@@ -972,7 +1045,7 @@ fn space(a: &App, pg: Page) -> Page {
                 )),
         ),
     ];
-    rows.extend(list.iter().map(|(what, bytes)| {
+    rows.extend(list.iter().map(|(what, used)| {
         let icon = |n: &'static str| span("t2").css("width:24px;display:grid;place-items:center").kid(ic(n, 18.0));
         let (show, name) = match (by, &**what) {
             (0, "direct") => (icon("message-square"), t!("Direct messages")),
@@ -984,23 +1057,20 @@ fn space(a: &App, pg: Page) -> Page {
             _ => (icon("file"), t!("Other files")),
         };
         let mine = by == 1 && &**what == ME;
-        let (w, size) = (what.clone(), *bytes);
+        let (w, size) = (what.clone(), used.all);
         Some(
             div("li use")
                 .key(format!("{by} {what}"))
                 .css("min-height:48px;padding:8px 0")
                 .kid(show)
                 .kid(div("lt el").kid(name))
-                .kid(
-                    span("ub")
-                        .kid(Element::new("i", "").css(format!("width:{}%", *bytes as f64 / most as f64 * 100.0))),
-                )
+                .kid(span("ub").kid(Element::new("i", "").css(format!("width:{}%", size as f64 / most as f64 * 100.0))))
                 .kid(span("num t2 ug").kid(if size == 0 { "0 MB".into() } else { when::size(size) }))
                 .kid(
                     btn("s g", t!("Clear"))
-                        .disabled(size == 0)
+                        .disabled(used.others == 0)
                         .css_if(mine, "visibility:hidden")
-                        .click(move |a, _| a.clear_space(by, &w, size)),
+                        .click(move |a, _| a.clear_space(by, &w)),
                 ),
         )
     }));
@@ -1009,22 +1079,38 @@ fn space(a: &App, pg: Page) -> Page {
 
 /// Only the keys you need in the middle of a game work everywhere. The rest would take shortcuts away from other apps.
 fn keys(a: &App) -> El<App> {
-    let one = |k: &'static str| line(key_name(k), None, capture(a, k));
+    let one = |k: &'static str| {
+        let again = (a.desk_gave(k) == Some("")).then(|| {
+            btn("s g", t!("Ask again")).click(|a, _| {
+                a.send(Cmd::AskKeys);
+            })
+        });
+        line(key_name(k), a.by_desk(k), again)?.kid(capture(a, k)).into()
+    };
     let mut any: Vec<_> = ["Push to talk", "Talk to the room", "Mute", "Deafen"].map(one).into_iter().collect();
     if a.os == Os::Windows {
         any.push(line(
             t!("In games that run as administrator"),
-            Some(if a.helper {
-                t!("The helper watches only the shortcuts above.")
-            } else {
-                t!("Windows blocks shortcuts there. A small helper fixes that.")
+            Some(match a.helper {
+                Help::Asking => t!("Windows is asking you about the helper now."),
+                Help::There => t!("The helper watches only the shortcuts above."),
+                Help::Old => t!("The helper still has your earlier shortcuts, so it’s off until you update it."),
+                Help::No if a.admin => t!("Windows blocks shortcuts there. A small helper fixes that."),
+                Help::No => t!(
+                    "Windows blocks shortcuts there. Only an administrator’s account can have the helper that fixes that."
+                ),
             }),
-            if a.helper {
-                btn("", t!("Remove helper")).click(|a, _| {
+            match a.helper {
+                Help::Asking => None,
+                Help::There => Some(btn("", t!("Remove helper")).click(|a, _| {
                     a.send(Cmd::RemoveTalkHelper);
-                })
-            } else {
-                btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None }))
+                })),
+                Help::Old => Some(btn("", t!("Update helper")).click(|a, _| {
+                    a.send(Cmd::InstallTalkHelper);
+                })),
+                Help::No => a
+                    .admin
+                    .then(|| btn("", t!("Set up")).click(|a, c| a.ask(c, Dlg::TalkHelper { game: None }))),
             },
         ));
     }
@@ -1039,7 +1125,27 @@ fn keys(a: &App) -> El<App> {
     ];
     let mut here: Vec<_> = ["Share screen", "Leave voice"].map(one).into_iter().collect();
     here.extend(fixed.map(|(l, k)| line(l, None, caps(a, k)).map(|e| e.css("min-height:46px;padding:8px 0"))));
-    let mut hint = t!("Click a shortcut, then press a key, mouse button or controller button.");
+    if a.desk_keys.is_some() && !crate::os::may_ask(&a.prefs) {
+        any.push(line(
+            t!("In other apps"),
+            Some(t!("Your desktop has to allow these shortcuts. It asks you the next time you’re in voice.")),
+            btn("", t!("Set up")).click(|a, _| a.set(|p| p.ask_desk = true)),
+        ));
+    }
+    if a.desk_keys.as_ref().is_some_and(|d| d.opens) {
+        any.push(line(
+            t!("Your desktop’s own list"),
+            Some(t!("Your desktop gives out these shortcuts and can change them.")),
+            btn("", t!("Open")).click(|a, _| {
+                a.send(Cmd::OpenDeskKeys);
+            }),
+        ));
+    }
+    let mut hint = if a.desk_keys.is_some() {
+        t!("Click a shortcut, then press a key or controller button. Your desktop takes no mouse buttons.")
+    } else {
+        t!("Click a shortcut, then press a key, mouse button or controller button.")
+    };
     match a.os {
         Os::Mac => hint += &format!(" {}", t!("The first time, macOS asks you to allow it.")),
         Os::Linux => hint += &format!(" {}", t!("Your desktop may ask you to allow it.")),
@@ -1071,9 +1177,12 @@ fn connection(a: &App) -> El<App> {
             "arrow-up-down"
         } else if x.how == t!("Relay") {
             "server"
+        } else if x.how == t!("Reconnecting") {
+            "wifi-off"
         } else {
             "users"
         };
+        let ms = (x.ms > 0).then(|| t!("{n} ms", n = x.ms));
         let tone = if x.ms > 80 { "var(--warnt)" } else { "var(--t3)" };
         Some(
             div("li")
@@ -1082,7 +1191,7 @@ fn connection(a: &App) -> El<App> {
                 .kid(face(a, u, 26.0))
                 .kid(div("lt").kid(div("").kid(a.name(u))))
                 .kid(span("row t2").css("gap:8px;width:190px").kid(ic(icon, 16.0)).kid(x.how.clone()))
-                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(t!("{n} ms", n = x.ms))),
+                .kid(span("num").css(format!("width:56px;text-align:right;color:{tone}")).kid(ms)),
         )
     });
     let rows: Vec<_> = rows.collect();
@@ -1104,10 +1213,21 @@ fn connection(a: &App) -> El<App> {
         )
         .head(t!("Improve connections"))
         .group(vec![
+            a.lan_blocked
+                .then(|| {
+                    line(
+                        t!("macOS keeps Warble off your local network"),
+                        Some(t!("Friends in the same home may connect less directly.")),
+                        btn("", t!("Open System Settings")).click(|a, _| {
+                            a.send(Cmd::OpenSystemSettings("network"));
+                        }),
+                    )
+                })
+                .flatten(),
             switch(
                 p.forward,
                 t!("Help friends connect through you"),
-                Some(t!("For when two of them can’t reach each other directly.")),
+                Some(t!("For when two of them can’t reach each other directly, or one shares a stream with many.")),
                 |p, v| p.forward = v,
             ),
             p.forward
@@ -1127,9 +1247,9 @@ fn connection(a: &App) -> El<App> {
 
 fn about(a: &App) -> El<App> {
     let from = if a.update.own {
-        t!("Version {version} beta", version = VERSION)
+        t!("Version {version} beta", version = VERSION) + &commit()
     } else {
-        t!("Version {version} beta, from GitHub", version = VERSION)
+        t!("Version {version} beta, from GitHub", version = VERSION) + &commit()
     };
     page(t!("About"))
         .kid(
@@ -1138,11 +1258,15 @@ fn about(a: &App) -> El<App> {
                 .kid(app_icon(72.0))
                 .kid(
                     div("")
-                        .kid(div("").css("font:600 22px/28px var(--sans);letter-spacing:-.02em").kid("Warble"))
+                        .kid(div("").css("font:600 22px/28px var(--sans);letter-spacing:-.02em").kid(crate::os::NAME))
                         .kid(div("t2").kid(from)),
                 )
                 .kid(span("f1"))
-                .kid(copy(format!("Warble {VERSION} beta, GitHub, {}", a.system), t!("Copy details"), "")),
+                .kid(copy(
+                    format!("{} {VERSION} beta{}, GitHub, {}", crate::os::NAME, commit(), a.system),
+                    t!("Copy details"),
+                    "",
+                )),
         )
         .group(vec![
             line(
@@ -1247,7 +1371,7 @@ pub fn room_settings(a: &App) -> El<App> {
                         .css("min-height:48px;padding:8px 0")
                         .kid(own_emoji(&e.name, &e.picture).css("width:26px;height:26px"))
                         .kid(div("lt").kid(div("mono").css("font-size:13px").kid(format!(":{}:", e.name))))
-                        .kid((ok || &*e.by == ME).then(|| {
+                        .kid(ok.then(|| {
                             ib("trash-2", t!("Delete {name}", name = e.name)).click(move |a, _| a.delete_emoji(&r, &n))
                         })),
                 )
@@ -1255,10 +1379,12 @@ pub fn room_settings(a: &App) -> El<App> {
             let none = r.emoji.is_empty().then(|| div("li t3").kid(t!("No emoji yet")));
             page(t!("Emoji"))
                 .group(rows.chain([none]).collect())
-                .kid(div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
-                    let name = String::new();
-                    a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
-                })))
+                .kid(ok.then(|| {
+                    div("").css("margin-top:12px").kid(btn_i("", "plus", t!("Add emoji")).click(move |a, c| {
+                        let name = String::new();
+                        a.ask(c, Dlg::NewEmoji { room: i.clone(), name, face: Default::default() });
+                    }))
+                }))
                 .show()
         }
         "voice" => {
@@ -1277,7 +1403,11 @@ pub fn room_settings(a: &App) -> El<App> {
                             })
                             .disabled(!ok),
                         )
-                        .kid(span("num t2").css("width:64px;text-align:right").kid(t!("{n} kbps", n = r.rate))),
+                        .kid(
+                            span("num t2")
+                                .css("width:72px;text-align:right;white-space:nowrap")
+                                .kid(t!("{n} kbps", n = r.rate)),
+                        ),
                 )])
                 .show()
         }
@@ -1292,7 +1422,12 @@ pub fn room_settings(a: &App) -> El<App> {
                             .attr("id", "relay")
                             .disabled(!ok),
                     )
-                    .kid(btn("", t!("Test")).disabled(empty).click(|a, _| a.test_relay()))
+                    .kid(
+                        btn("", if a.testing { t!("Testing") } else { t!("Test") })
+                            .css("min-width:72px")
+                            .disabled(empty || a.testing)
+                            .click(|a, _| a.test_relay()),
+                    )
             });
             let title = t!("Use your own relay");
             page(t!("Connection"))
@@ -1357,7 +1492,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
             t!("Hand over the room"),
             Some(t!("Pick a new owner. You’ll need your recovery code.")),
             btn("", t!("Hand over"))
-                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None })),
+                .click(move |a, c| a.ask(c, Dlg::Hand { room: i6.clone(), who: None, words: None, bad: false })),
         )
     });
     page(t!("General"))
@@ -1385,7 +1520,7 @@ fn room_general(a: &App, id: &Id, r: &crate::model::Room, ok: bool, locked: Opti
                 t!("Leave this room"),
                 None,
                 btn("dt", t!("Leave")).click(move |a, c| {
-                    a.ask(c, if own { Dlg::LeaveOwn { room: i7.clone() } } else { Dlg::leave(&i7) });
+                    a.ask_leave(c, &i7);
                 }),
             ),
         ])
@@ -1434,7 +1569,7 @@ fn members(a: &App, id: &Id) -> El<App> {
                 .key(k.who.clone())
                 .css("min-height:54px;padding:8px 0")
                 .kid(face(a, &k.who, 30.0))
-                .kid(div("lt").kid(div("").kid(a.name(&k.who))).kid(div("ld").kid(large(&asks(a, k)))))
+                .kid(div("lt").kid(div("").kid(a.name_in(&k.who, id))).kid(div("ld").kid(large(&asks(a, k, id)))))
                 .kid(btn("s g", t!("Don’t let in")).click(move |a, _| a.keep_out(&r1, &u1)))
                 .kid(btn("s", t!("Let in")).click(move |a, _| a.let_in(&r2, &u2)))
         });
@@ -1452,7 +1587,7 @@ fn members(a: &App, id: &Id) -> El<App> {
             Some(_) if !a.up(u) => Some(t!("Turned off")),
             Some(b) if b.keeps => Some(t!("Keeps this room going")),
             Some(b) => Some(b.about.clone()),
-            None if !a.up(u) => Some(t!("Last seen {when}", when = p.seen)),
+            None if !a.up(u) => Some(a.last_seen(u)),
             None => (!note.is_empty()).then_some(note),
         };
         let (u1, r1) = (u.clone(), id.clone());
@@ -1468,17 +1603,20 @@ fn members(a: &App, id: &Id) -> El<App> {
                             .css("gap:6px")
                             .kid(a.name_in(u, id))
                             .kid(me.then(|| span("t3 b4").kid(t!("(you)"))))
-                            .kid(p.verified.then(|| span("okt").tip(t!("Verified")).kid(ic("shield-check", 14.0))))
+                            .kid(p.verified.then(|| {
+                                span("okt").tip(t!("Verified")).label(t!("Verified")).kid(ic("shield-check", 14.0))
+                            }))
                             .kid(small.map(|s| span("t3 sm b4").css("margin-left:2px").kid(s))),
                     )
-                    .kid(about.map(|s| div("ld").kid(s))),
+                    .kid(about.map(|s| div("ld").kid(s)))
+                    .kid((a.up(u) && p.bot.is_none()).then(|| hidden(t!("Online")))),
             )
             .kid(match role {
                 Role::Owner => Some(span("t3 sm").kid(t!("Owner"))),
                 Role::Admin => Some(span("t3 sm").kid(t!("Admin"))),
                 Role::Member => None,
             })
-            .kid(ib("ellipsis", t!("More about {name}", name = a.name(u))).click(move |a, c| {
+            .kid(ib("ellipsis", t!("More about {name}", name = a.name_in(u, id))).click(move |a, c| {
                 open_person(a, c, &u1, Some(&r1), Open { right: true, ..Open::default() });
             }))
     });

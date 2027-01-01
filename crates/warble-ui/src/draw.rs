@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::color::Color;
 use crate::css::Tok;
-use crate::el::Body;
+use crate::el::{Body, Hole};
 use crate::geom::{Point, Rect};
 use crate::layout::{Para, shift};
 use crate::paint::{Clip, Frame, Painter, Scene};
@@ -38,10 +38,10 @@ fn radii(s: &Style, r: &Rect) -> [f32; 4] {
 }
 
 impl<S> Ui<S> {
-    /// Draws the whole screen.
-    pub fn draw(&self, scene: &mut Scene, now: f64) {
+    /// Draws the whole screen, and tells where it left holes.
+    pub fn draw(&self, scene: &mut Scene, now: f64) -> Vec<Hole> {
         if self.tree.nodes.is_empty() {
-            return;
+            return vec![];
         }
         self.next.set(f64::INFINITY);
         let whole = Rect::new(0.0, 0.0, self.size.0, self.size.1);
@@ -55,11 +55,13 @@ impl<S> Ui<S> {
             rect: whole,
             color: Color::BLACK,
             now,
+            holes: vec![],
         };
         self.node(0, &mut p, &picks);
         if let (Some(what), Some(at)) = (&self.carried, self.pointer) {
             self.carry(what, at, &mut p);
         }
+        p.holes
     }
 
     /// A small label that follows the pointer while something is dragged.
@@ -119,6 +121,14 @@ impl<S> Ui<S> {
         let r = n.rect;
         let round = radii(s, &r);
         if !passes && n.seen && s.visible {
+            let paints = !s.background.is_clear()
+                || !s.gradients.is_empty()
+                || !s.shadows.is_empty()
+                || s.border.iter().zip(&s.border_color).any(|(w, c)| *w > 0.0 && !c.is_clear())
+                || !matches!(n.body, Body::None);
+            if paints && !p.holes.is_empty() {
+                p.over_holes(r);
+            }
             for sh in s.shadows.iter().rev().filter(|s| !s.inset) {
                 p.shadow(r, round, sh);
             }
@@ -142,6 +152,9 @@ impl<S> Ui<S> {
         }
         if s.visible {
             for (k, para) in n.paras.iter().enumerate() {
+                if !p.holes.is_empty() {
+                    p.over_holes(para.rect);
+                }
                 let mut mine = picks.iter().filter(|(a, b, _)| *a == i && *b == k).map(|(_, _, r)| r.clone());
                 self.para(para, mine.next_back(), s, p);
             }
@@ -185,6 +198,10 @@ impl<S> Ui<S> {
                 p.picture(r, round, of, *cover);
             }
             Body::Video { of, cover } => p.video(r, round, of, *cover),
+            Body::Hole(name) => {
+                let seen = r.cross(&p.frame.clip.rect);
+                p.holes.push(Hole { name: name.clone(), rect: r, seen, under: vec![] });
+            }
             Body::Draw(f, _) => {
                 p.rect = r;
                 p.color = s.color;
@@ -192,12 +209,18 @@ impl<S> Ui<S> {
             }
             Body::Slider { min, max, value, .. } => {
                 let k = ((value - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
-                let track = Rect::new(r.x, (r.center().y - 2.0).round(), r.w, 4.0);
+                // A thin one gets its knob when the pointer is over it.
+                let thin = s.vars.get("--thin").is_some();
+                let high = if thin { 3.0 } else { 4.0 };
+                let track = Rect::new(r.x, (r.center().y - high / 2.0).round(), r.w, high);
                 p.fill(track, [2.0; 4], named(s, "--fill2").unwrap_or(s.color.fade(0.15)));
                 let on = named(s, "--sc").or_else(|| named(s, "--t1")).unwrap_or(s.color);
                 p.fill(Rect { w: r.w * k, ..track }, [2.0; 4], on);
-                let knob = Rect::new(r.x + (r.w - 14.0) * k, track.y - 5.0, 14.0, 14.0);
                 let focused = n.has(crate::tree::flag::RING);
+                if thin && !focused && !n.has(crate::tree::flag::HOVER) {
+                    return;
+                }
+                let knob = Rect::new(r.x + (r.w - 14.0) * k, track.y - 5.0, 14.0, 14.0);
                 let black = |a| Color::BLACK.fade(a);
                 let ring = |spread, color| Shadow { inset: false, x: 0.0, y: 0.0, blur: 0.0, spread, color };
                 if focused {
@@ -292,12 +315,13 @@ impl<S> Ui<S> {
                         continue;
                     }
                     if k.class == "wrong" {
-                        // A dotted line under a word that may be misspelled.
+                        // A wavy line under a word that may be misspelled.
                         let c = named(s, "--bad").unwrap_or(s.color);
-                        let mut x = o.x + a;
-                        while x < o.x + z - 1.0 {
-                            p.fill_soft(Rect::new(x, o.y + line.baseline + 3.0, 1.6, 1.6), 0.8, c);
-                            x += 3.2;
+                        let mut x = a;
+                        while x < z - 1.0 {
+                            let y = line.baseline + 3.4 + (x * std::f32::consts::TAU / 5.0).sin() * 1.1;
+                            p.fill_soft(Rect::new(o.x + x, o.y + y, 1.2, 1.2), 0.6, c);
+                            x += 0.6;
                         }
                     } else {
                         p.fill(Rect::new(o.x + a, o.y + line.baseline - s.size * 0.28, z - a, 1.0), [0.0; 4], s.color);
@@ -312,8 +336,7 @@ impl<S> Ui<S> {
                     p.fill(Rect::new(o.x + a, o.y + lines.lines[l].baseline + 2.0, z - a, 1.0), [0.0; 4], s.color);
                 }
             }
-            let on = ((p.now - e.touched) / 0.53) as i64 % 2 == 0;
-            if on && e.range().is_empty() {
+            if self.awake && e.blinks(p.now).0 && e.range().is_empty() {
                 let at = wide(e.caret) + e.pending.len();
                 let (l, x) = lines.caret(at);
                 let (top, h) = lines.lines.get(l).map_or((0.0, s.line_px()), |l| (l.top, l.height));

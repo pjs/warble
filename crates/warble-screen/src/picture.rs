@@ -3,6 +3,7 @@
 
 //! Pictures on their way from the screen to the encoder: four bytes a pixel, then brightness and colour apart.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,29 @@ impl Picture {
         if (self.width, self.height) != (width, height) {
             *self = Self::new(width, height);
         }
+    }
+
+    /// Leaves out what is right of and below this size. Some graphics cards make AV1 a little larger than it should be.
+    /// Says `false` if the picture is smaller than that.
+    pub fn cut(&mut self, width: u32, height: u32) -> bool {
+        let (width, height) = (width & !1, height & !1);
+        if width < 2 || height < 2 || width > self.width || height > self.height {
+            return false;
+        }
+        if (width, height) == (self.width, self.height) {
+            return true;
+        }
+        for (i, p) in self.planes.iter_mut().enumerate() {
+            let half = |n: u32| if i == 0 { n as usize } else { n as usize / 2 };
+            let (stride, w) = (self.strides[i] as usize, half(width));
+            for y in 1..half(height) {
+                p.copy_within(y * stride..y * stride + w, y * w);
+            }
+            p.truncate(w * half(height));
+            self.strides[i] = w as u32;
+        }
+        (self.width, self.height) = (width, height);
+        true
     }
 
     /// Reads a picture of the screen.
@@ -138,7 +162,13 @@ impl Shot {
 pub struct Slot {
     now: Mutex<Held>,
     new: Condvar,
+    small: Mutex<Option<Small>>,
+    /// It turned out to be a window, where the desktop lets someone pick and only then says what it is.
+    window: AtomicBool,
 }
+
+/// Says whether the window that is captured is minimized. The system gives no pictures of it then.
+type Small = Box<dyn Fn() -> bool + Send>;
 
 #[derive(Default)]
 struct Held {
@@ -146,6 +176,26 @@ struct Held {
     /// Goes back to the capture, so that it doesn't make a new buffer for every picture.
     spare: Option<Shot>,
     end: Option<String>,
+    /// How many pictures came since when, for working out how many come in a second.
+    count: (u32, Option<Instant>),
+    /// For how many seconds in a row there were few.
+    few: u32,
+    is_fast: bool,
+}
+
+impl Held {
+    /// Counts a picture that came in. A game that runs at 120 a second dips now and then, and still counts as fast.
+    fn came(&mut self, now: Instant) {
+        self.count.0 += 1;
+        let t = now - *self.count.1.get_or_insert(now);
+        if t < Duration::from_secs(1) {
+            return;
+        }
+        let each = f64::from(self.count.0) / t.as_secs_f64();
+        self.few = if each < 70.0 { self.few + 1 } else { 0 };
+        self.is_fast = each > 95.0 || self.is_fast && self.few < 5 && t < Duration::from_secs(5);
+        self.count = (0, Some(now));
+    }
 }
 
 pub(crate) enum Took {
@@ -166,6 +216,7 @@ impl Slot {
         fill(&mut s);
         let mut h = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         h.shot = Some(s);
+        h.came(Instant::now());
         drop(h);
         self.new.notify_all();
     }
@@ -173,6 +224,30 @@ impl Slot {
     pub fn end(&self, why: impl Into<String>) {
         self.now.lock().unwrap_or_else(PoisonError::into_inner).end.get_or_insert(why.into());
         self.new.notify_all();
+    }
+
+    #[cfg(any(feature = "capture", test))]
+    #[cfg_attr(target_os = "macos", expect(dead_code, reason = "ScreenCaptureKit goes on with a minimized window"))]
+    pub(crate) fn tell_small(&self, by: impl Fn() -> bool + Send + 'static) {
+        *self.small.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(by));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "capture"))]
+    pub(crate) fn tell_window(&self) {
+        self.window.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_window(&self) -> bool {
+        self.window.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_small(&self) -> bool {
+        self.small.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|f| f())
+    }
+
+    /// Whether many more than 60 pictures come in a second.
+    pub(crate) fn is_fast(&self) -> bool {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner).is_fast
     }
 
     pub(crate) fn take(&self, wait: Duration) -> Took {
@@ -212,6 +287,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn it_cuts_what_is_too_much() {
+        let mut p = Picture::default();
+        p.read(&crate::code::drawn(320, 192, 3)).unwrap();
+        let whole = p.clone();
+        assert!(p.cut(320, 192) && p.planes == whole.planes);
+        assert!(p.cut(318, 180));
+        assert_eq!((p.width, p.height, p.strides), (318, 180, [318, 159, 159]));
+        assert_eq!(p.planes[0].len(), 318 * 180);
+        assert_eq!(p.planes[2].len(), 159 * 90);
+        for y in [0, 1, 179] {
+            assert_eq!(p.planes[0][y * 318..(y + 1) * 318], whole.planes[0][y * 320..y * 320 + 318]);
+        }
+        assert_eq!(p.planes[1][89 * 159..], whole.planes[1][89 * 160..89 * 160 + 159]);
+        assert!(!p.cut(320, 180) && !p.cut(0, 0));
+    }
+
+    #[test]
     fn it_fits() {
         assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
         assert_eq!(fit((800, 601), (1920, 1080)), (800, 600));
@@ -235,6 +327,25 @@ mod tests {
         assert_eq!(half.planes[2][5], p.planes[2][40]);
         let still = s.small(16, 16).unwrap();
         assert_eq!((still.width, still.height, &still.data[..4]), (16, 8, &[255, 0, 0, 255][..]));
+    }
+
+    #[test]
+    fn it_knows_a_fast_game() {
+        let (mut h, mut now) = (Held::default(), Instant::now());
+        let mut run = |each: u32, secs: u32| {
+            for _ in 0..each * secs {
+                now += Duration::from_secs(1) / each;
+                h.came(now);
+            }
+            h.is_fast
+        };
+        assert!(!run(60, 3));
+        assert!(run(120, 3));
+        assert!(run(80, 5), "it dips now and then");
+        assert!(run(50, 3), "and sometimes for a moment");
+        assert!(!run(50, 4));
+        assert!(run(144, 2));
+        assert!(!run(1, 7), "it stands still");
     }
 
     #[test]

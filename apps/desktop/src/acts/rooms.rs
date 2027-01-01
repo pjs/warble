@@ -78,7 +78,7 @@ impl App {
                 self.shut();
                 self.send(Cmd::Knock(link.to_owned()));
             }
-            None => self.link_wrong = Some(t!("That isn’t a Warble invite.")),
+            None => self.bad_invite(t!("That isn’t a Warble invite.")),
         }
     }
 
@@ -101,7 +101,8 @@ impl App {
             self.shut();
             return self.go(&id);
         }
-        let name = self.name(ME);
+        // After signing in with nothing but the recovery code, nobody knows yet what you are called.
+        let name = self.own_name().unwrap_or_default();
         self.ask(c, Dlg::JoinAs { door, name, face: self.my_face.clone(), step: 0 });
     }
 
@@ -118,7 +119,7 @@ impl App {
     /// Shows who has to let you into the room you wait for.
     pub fn ask_waiting(&mut self, c: &mut Cx) {
         let Some(w) = self.waiting.clone() else { return };
-        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin, long: w.long });
+        self.ask(c, Dlg::Waiting { room: w.room, names: w.names, admin: w.admin });
     }
 
     // ---- invites ----
@@ -227,19 +228,24 @@ impl App {
 
     pub fn test_relay(&mut self) {
         let Some(url) = self.room(&self.room_set).map(|r| r.relay.clone()) else { return };
-        self.send(Cmd::TestRelay(url));
+        if !warble_net::is_address(&url) {
+            self.toast(t!("That isn’t an address")).icon = Some("circle-alert");
+            return;
+        }
+        self.testing = self.send(Cmd::TestRelay(url));
     }
 
     pub fn set_notify(&mut self, room: &Id, what: Notify) {
         if let Some(r) = self.room_mut(room) {
-            r.notify = what;
+            (r.notify, r.muted) = (what, what == Notify::Nothing);
         }
         self.send(Cmd::Notify { room: room.clone(), what });
     }
 
     pub fn ask_nick(&mut self, c: &mut Cx, room: &Id) {
         let name = self.name_in(ME, room);
-        self.ask(c, Dlg::Nick { room: room.clone(), name, face: self.my_face.clone() });
+        let face = self.room(room).and_then(|r| r.face.clone()).unwrap_or_else(|| self.my_face.clone());
+        self.ask(c, Dlg::Nick { room: room.clone(), name, face });
     }
 
     /// Keeps the name for one room, or goes back to the usual one.
@@ -252,8 +258,10 @@ impl App {
         if usual || name == self.name(ME) {
             name.clear();
         }
+        let usual = usual || face.is(&self.my_face);
         if let Some(r) = self.room_mut(&room) {
             r.nick.clone_from(&name);
+            r.face = (!usual).then(|| face.clone());
         }
         self.shut();
         self.send(Cmd::Nick { room, name, face: (!usual).then(|| face.picked()) });
@@ -268,7 +276,7 @@ impl App {
             *r = role;
         }
         self.send(Cmd::SetRole { room: room.clone(), who: who.clone(), role });
-        let name = self.name(who);
+        let name = self.name_in(who, room);
         self.toast(if on {
             t!("{name} is now an admin", name = name)
         } else {
@@ -341,10 +349,21 @@ impl App {
     }
 
     pub fn hand_over(&mut self) {
-        let Some(Dlg::Hand { room, who: Some(who), words: Some(words) }) = self.dlg.clone() else { return };
-        self.shut();
-        self.send(Cmd::HandOver { room, who: who.clone(), words: words.join(" ") });
-        self.toast(t!("{name} has to accept first", name = self.name(&who)));
+        let Some(Dlg::Hand { room, who: Some(who), words: Some(words), .. }) = self.dlg.clone() else { return };
+        if !self.send(Cmd::HandOver { room, who, words: words.join(" ") }) {
+            self.offered(true);
+        }
+    }
+
+    /// Whether the words were right.
+    pub fn offered(&mut self, yes: bool) {
+        let Some(Dlg::Hand { who: Some(who), bad, .. }) = &mut self.dlg else { return };
+        *bad = !yes;
+        if yes {
+            let who = who.clone();
+            self.shut();
+            self.toast(t!("{name} has to accept first", name = self.name(&who)));
+        }
     }
 
     /// Someone hands you a room. You decide, and everyone sees who the owner is now.
@@ -369,6 +388,19 @@ impl App {
 
     // ---- leaving ----
 
+    /// Whether nobody stays behind when you leave a room. Your own bots go with you.
+    pub fn is_last_in(&self, room: &Id) -> bool {
+        let stays = |u: &Id| &**u != ME && self.person(u).bot.as_ref().is_none_or(|b| &*b.owner != ME);
+        !self.room(room).is_some_and(|r| r.members.iter().any(|(u, _)| stays(u)))
+    }
+
+    /// An owner picks a new one first, if there is someone to pick.
+    pub fn ask_leave(&mut self, c: &mut Cx, room: &Id) {
+        let own = self.room(room).and_then(|r| r.role(ME)) == Some(Role::Owner);
+        let ask = if own && !self.is_last_in(room) { Dlg::LeaveOwn { room: room.clone() } } else { Dlg::leave(room) };
+        self.ask(c, ask);
+    }
+
     fn forget(&mut self, room: &Id) {
         self.rooms.retain(|(r, _)| r != room);
         self.chats.remove(room);
@@ -391,8 +423,10 @@ impl App {
 
     pub fn delete_room(&mut self, room: &Id) {
         self.shut();
+        let name = self.room(room).map(|r| r.name.clone()).unwrap_or_default();
         self.send(Cmd::DeleteRoom(room.clone()));
         self.forget(room);
+        self.toast(t!("{name} deleted", name = name));
     }
 
     // ---- voice in a room ----
@@ -447,13 +481,15 @@ impl App {
     pub fn add_emoji(&mut self, room: &Id) {
         let Some(Dlg::NewEmoji { name, face, .. }) = &self.dlg else { return };
         let Portrait::Own(picture, path) = face else { return };
-        let e = Emoji { name: name.clone(), picture: picture.clone(), by: ME.into() };
+        let e = Emoji { name: name.clone(), picture: picture.clone() };
         let cmd = Cmd::AddEmoji { room: room.clone(), name: name.clone(), picture: path.clone() };
         self.shut();
         self.send(cmd);
+        let done = t!(":{name}: is ready to use", name = e.name);
         if let Some(r) = self.room_mut(room) {
             r.emoji.push(e);
         }
+        self.toast(done).icon = Some("check");
     }
 
     pub fn delete_emoji(&mut self, room: &Id, name: &str) {
@@ -526,28 +562,69 @@ impl App {
 
     /// The headset went away in the middle of a call. Warble carries on with what is left, and says so until it is
     /// dismissed.
-    pub fn unplugged(&mut self, what: &str, mic: bool) {
-        self.speakers.retain(|s| s != what);
-        let speakers = self.speakers.first().cloned().unwrap_or_default();
-        let text = if mic {
-            let mic = self.device_name(true);
-            t!("Using {speakers} and {mic}", speakers = speakers, mic = mic)
-        } else {
-            t!("Using {speakers}", speakers = speakers)
+    pub fn unplugged(&mut self, was: &str, now: &str, mic: bool) {
+        if !mic {
+            self.speakers.retain(|s| s != was);
+        }
+        now.clone_into(&mut self.instead[usize::from(mic)]);
+        // A headset takes both along, one right after the other.
+        let (title, text) = match self.instead.each_ref().map(|s| &**s) {
+            ["", mic] => (t!("Microphone unplugged"), t!("Using {speakers}", speakers = mic)),
+            [speakers, ""] => (t!("Speakers unplugged"), t!("Using {speakers}", speakers = speakers)),
+            [speakers, mic] => {
+                (t!("Headset unplugged"), t!("Using {speakers} and {mic}", speakers = speakers, mic = mic))
+            }
         };
-        let t = self.toast(t!("Headset unplugged"));
+        self.toasts.retain(|t| t.icon != Some("headphone-off"));
+        let t = self.toast(title);
         t.more = text;
         t.icon = Some("headphone-off");
         t.until = None;
         t.button = Some((t!("Change"), act(|a, _| a.settings("voice"))));
     }
 
+    /// There is nothing left to speak into, or to hear with.
+    pub fn no_device(&mut self, mic: bool) {
+        self.silence(if mic {
+            (t!("No microphone"), t!("Nobody can hear you until you plug one in."))
+        } else {
+            (t!("No speakers"), t!("You can’t hear anyone until you plug some in."))
+        });
+    }
+
+    /// The device is there, but it doesn't open.
+    pub fn device_fails(&mut self, mic: bool) {
+        self.silence(if mic {
+            (t!("Your microphone isn’t working"), t!("Nobody can hear you. Another app may be using it."))
+        } else {
+            (t!("Your speakers aren’t working"), t!("You can’t hear anyone. Another app may be using them."))
+        });
+    }
+
+    fn silence(&mut self, (title, more): (String, String)) {
+        let t = self.toast(title);
+        t.more = more;
+        t.icon = Some("headphone-off");
+        t.until = None;
+    }
+
+    fn struggle(&self) -> String {
+        t!("Voices may cut out with {n} people.", n = self.mates().iter().filter(|u| !self.is_bot(u)).count())
+    }
+
+    /// Someone may have come or gone while that shows. Returns whether it says something else now.
+    pub fn still_struggling(&mut self) -> bool {
+        let more = self.struggle();
+        let old = self.toasts.iter_mut().find(|t| t.icon == Some("signal") && t.more != more);
+        old.map(|t| t.more = more).is_some()
+    }
+
     /// Your internet can't keep up with this many people.
     pub fn struggling(&mut self) {
         self.slow = true;
-        let n = self.mates().len();
+        let more = self.struggle();
         let t = self.toast(t!("Your internet is struggling"));
-        t.more = t!("Voices may cut out with {n} people.", n = n);
+        t.more = more;
         t.icon = Some("signal");
         t.until = None;
         t.button = Some((t!("Leave voice"), act(|a, _| a.leave())));

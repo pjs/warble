@@ -71,8 +71,6 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
       - run: .github/setup.sh
-      - run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-        if: runner.os == 'macOS'
       - name: Get vpk, and see that it runs
         run: |
           dotnet tool install --global vpk --version 1.2.161

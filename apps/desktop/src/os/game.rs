@@ -9,8 +9,34 @@ pub fn is_game_in_front() -> bool {
         QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
     // SAFETY: it only asks.
-    let s = unsafe { SHQueryUserNotificationState() };
-    s.is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s))
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => true,
+        // Any window over the whole screen is enough for that, even one that nobody can see.
+        Ok(QUNS_BUSY) => fills_the_screen().unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Whether the window in front has the whole screen to itself, without a title bar.
+#[cfg(target_os = "windows")]
+fn fills_the_screen() -> Option<bool> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, WS_CAPTION,
+    };
+    let mut r = RECT::default();
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..MONITORINFO::default() };
+    // SAFETY: a window that is gone makes these fail, and both structures are ours.
+    let style = unsafe {
+        let w = GetForegroundWindow();
+        GetWindowRect(w, &mut r).ok()?;
+        GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut m).ok().ok()?;
+        GetWindowLongW(w, GWL_STYLE) as u32
+    };
+    let s = m.rcMonitor;
+    let all = r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom;
+    Some(all && style & WS_CAPTION.0 != WS_CAPTION.0)
 }
 
 /// The app in front says itself whether it is a game.
@@ -55,7 +81,7 @@ fn game_mode() -> bool {
 fn full_screen() -> Option<bool> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty()) {
+    if super::is_wayland() {
         return None;
     }
     let (c, screen) = x11rb::connect(None).ok()?;

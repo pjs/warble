@@ -3,11 +3,27 @@
 
 //! The part that is the same on every system.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(any(windows, test))]
+use std::time::Instant;
 
 use crate::combo::{Combo, Watch, is_modifier, window_tells};
+
+/// How things are with the helper for games that run as administrator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Help {
+    /// It isn't set up.
+    #[default]
+    No,
+    There,
+    /// It is there, but still knows other shortcuts than these, so it isn't used.
+    Old,
+    /// Windows is asking whether it may be set up, changed or removed.
+    Asking,
+}
 
 /// What there is to tell.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,10 +34,13 @@ pub enum Heard {
     Pressed(String),
     /// This desktop gives apps no shortcuts.
     Nothing,
-    /// A game that runs as administrator hides the keys.
-    Hidden(Option<String>),
-    /// The helper for such games is there, or gone.
-    Helper(bool),
+    /// The desktop gives out the shortcuts itself. These are the ones that it was asked for by number, with what it
+    /// calls their key, or nothing if they have none. `opens` says whether it can show them to be changed.
+    Given { keys: Vec<(usize, String)>, opens: bool },
+    /// A game that runs as administrator hides the keys. This is what its window says, and which program it is.
+    Hidden(Option<String>, String),
+    /// Something has changed about the helper for such games.
+    Helper(Help),
 }
 
 pub(crate) struct Shared {
@@ -29,16 +48,37 @@ pub(crate) struct Shared {
     recording: AtomicBool,
     /// A lone modifier counts when it goes up with nothing else pressed meanwhile.
     alone: Mutex<Option<String>>,
+    /// The shortcuts that are down, of those that the system or the helper follows itself.
+    given: Mutex<BTreeSet<usize>>,
+    /// When each of them was last heard here, and not by the helper.
+    #[cfg(any(windows, test))]
+    heard: Mutex<std::collections::HashMap<usize, Instant>>,
     tell: Box<dyn Fn(Heard) + Send + Sync>,
 }
 
 impl Shared {
+    fn new(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
+        Self {
+            watch: Mutex::default(),
+            recording: AtomicBool::new(false),
+            alone: Mutex::default(),
+            given: Mutex::default(),
+            #[cfg(any(windows, test))]
+            heard: Mutex::default(),
+            tell: Box::new(tell),
+        }
+    }
+
     pub fn tell(&self, h: Heard) {
         (self.tell)(h);
     }
 
     fn all(&self, l: Vec<(usize, bool)>) {
         for (i, down) in l {
+            #[cfg(any(windows, test))]
+            if down {
+                self.heard.lock().unwrap_or_else(PoisonError::into_inner).insert(i, Instant::now());
+            }
             self.tell(Heard::Key(i, down));
         }
     }
@@ -55,7 +95,38 @@ impl Shared {
 
     /// The system knows the shortcuts and says which one it was.
     pub fn shortcut(&self, i: usize, down: bool) {
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        if down {
+            given.insert(i)
+        } else {
+            given.remove(&i)
+        };
+        drop(given);
         self.tell(Heard::Key(i, down));
+    }
+
+    /// Whether no shortcut is down.
+    #[cfg(any(windows, test))]
+    pub fn is_idle(&self) -> bool {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            && self.watch.lock().unwrap_or_else(PoisonError::into_inner).is_idle()
+    }
+
+    /// Whether a shortcut that the helper reports was heard here as well.
+    #[cfg(any(windows, test))]
+    pub fn is_heard(&self, i: usize) -> bool {
+        let recent = |t: &Instant| t.elapsed() < Duration::from_secs(1);
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).is_down(i)
+            || self.heard.lock().unwrap_or_else(PoisonError::into_inner).get(&i).is_some_and(recent)
+    }
+
+    /// The helper watches all of them, also those that do nothing right now.
+    #[cfg(any(windows, test))]
+    pub fn helped(&self, i: usize, down: bool) {
+        // Letting go always counts, or someone could be heard without knowing it.
+        if !down || self.watch.lock().unwrap_or_else(PoisonError::into_inner).wants(i) {
+            self.shortcut(i, down);
+        }
     }
 
     fn record(&self, name: &str, down: bool) {
@@ -74,9 +145,19 @@ impl Shared {
         }
     }
 
+    /// Nobody will say any more when what is down now goes up, so it does at once.
     pub fn let_go(&self) {
-        let l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).let_go();
+        let mut l = self.watch.lock().unwrap_or_else(PoisonError::into_inner).let_go();
+        let given = std::mem::take(&mut *self.given.lock().unwrap_or_else(PoisonError::into_inner));
+        l.extend(given.into_iter().map(|i| (i, false)));
         self.all(l);
+    }
+
+    /// The keys that finish the shortcuts which are down.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn down(&self) -> Vec<Combo> {
+        let given = self.given.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner).down(&given)
     }
 }
 
@@ -84,6 +165,10 @@ impl Shared {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
     pub want: Vec<Combo>,
+    /// The same with those that nobody waits for right now, which is what the helper is set up with. Otherwise it would
+    /// need an administrator again as soon as one of them counts.
+    #[cfg(windows)]
+    pub all: Vec<Combo>,
     /// Someone is in voice, so shortcuts count.
     pub on: bool,
     /// A shortcut is being recorded.
@@ -125,19 +210,21 @@ pub struct Keys {
 impl Keys {
     /// Has to be called on the thread of the windows.
     pub fn start(tell: impl Fn(Heard) + Send + Sync + 'static) -> Self {
-        let shared = Arc::new(Shared {
-            watch: Mutex::default(),
-            recording: AtomicBool::new(false),
-            alone: Mutex::default(),
-            tell: Box::new(tell),
-        });
+        let shared = Arc::new(Shared::new(tell));
         Self { sys: Sys::start(&shared), shared, plan: Plan::default(), controller: None }
     }
 
-    /// The shortcuts to watch. They count while someone is in voice.
-    pub fn set(&mut self, want: &[String], may_ask: bool) {
-        let want = want.iter().map(|w| Combo::read(w)).collect();
-        self.change(Plan { want, may_ask, ..self.plan.clone() });
+    /// The shortcuts to watch, each with whether it does something right now. They count while someone is in voice.
+    pub fn set(&mut self, all: &[(String, bool)], may_ask: bool) {
+        let read = |always: bool| all.iter().map(|(k, on)| Combo::read(if *on || always { k } else { "" })).collect();
+        let want = read(false);
+        self.change(Plan {
+            want,
+            #[cfg(windows)]
+            all: read(true),
+            may_ask,
+            ..self.plan.clone()
+        });
     }
 
     /// Whether someone is in voice.
@@ -154,9 +241,9 @@ impl Keys {
         if p == self.plan {
             return;
         }
-        if p.want != self.plan.want || p.on != self.plan.on {
-            let l = self.shared.watch.lock().unwrap_or_else(PoisonError::into_inner).set(p.want.clone());
-            self.shared.all(l);
+        if p.want != self.plan.want || p.on != self.plan.on || p.record != self.plan.record {
+            self.shared.let_go();
+            self.shared.watch.lock().unwrap_or_else(PoisonError::into_inner).set(p.want.clone());
         }
         self.shared.recording.store(p.record, Ordering::Relaxed);
         self.sys.plan(&self.shared, &p);
@@ -171,6 +258,18 @@ impl Keys {
         self.plan = p;
     }
 
+    /// Asks the desktop for the shortcuts once more, although it has said no to the same ones.
+    pub fn ask_again(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.sys.ask_again(&self.plan);
+    }
+
+    /// Lets the desktop show its own list of the shortcuts, to change them there.
+    pub fn open_desktop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.sys.open_desktop();
+    }
+
     /// Puts the helper for games that run as administrator in place, with the shortcuts as they are now.
     pub fn install_helper(&mut self) {
         #[cfg(windows)]
@@ -180,6 +279,12 @@ impl Keys {
     pub fn remove_helper(&mut self) {
         #[cfg(windows)]
         self.sys.remove_helper(&self.shared);
+    }
+
+    /// Has to be called after hearing that something has changed about the helper, to use it or to do without it.
+    pub fn helper_changed(&mut self) {
+        #[cfg(windows)]
+        self.sys.plan(&self.shared, &self.plan);
     }
 }
 
@@ -262,7 +367,7 @@ mod linux {
     impl Sys {
         pub fn start(shared: &Arc<Shared>) -> Self {
             // Under Wayland, X11 would only tell about the keys of old programs.
-            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|w| !w.is_empty()) {
+            if crate::by_desktop() {
                 return Self::Portal(Portal::start(shared.clone()));
             }
             match X11::start(shared.clone()) {
@@ -281,24 +386,48 @@ mod linux {
                 Self::Nothing => {}
             }
         }
+
+        pub fn ask_again(&mut self, p: &Plan) {
+            if let Self::Portal(x) = self {
+                x.ask_again(p);
+            }
+        }
+
+        pub fn open_desktop(&self) {
+            if let Self::Portal(x) = self {
+                x.open();
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 mod win {
-    use super::{Arc, Heard, Mutex, Plan, PoisonError, Shared};
-    use crate::helper::{self, Line};
+    use super::{Arc, AtomicBool, Combo, Heard, Help, Mutex, Ordering, Plan, PoisonError, Shared};
+    use crate::helper::{self, Line, Said};
     use crate::raw::{Listener, Peek};
 
     #[derive(Default)]
     pub struct Sys {
         listener: Option<Listener>,
-        /// Listens in place of a helper that doesn't answer.
+        /// Listens until the helper answers, and in place of one that doesn't.
         instead: Arc<Mutex<Option<Listener>>>,
         peek: Option<Peek>,
         line: Option<Line>,
-        /// The shortcuts have been set before, so a change comes from a click.
-        set: bool,
+        /// The shortcuts that Windows has asked about last, or the first ones. Others come from a click, so then it may
+        /// ask. If someone has said no, it doesn't ask about the same ones again.
+        asked: Vec<Combo>,
+        /// Windows is asking right now.
+        asking: Arc<AtomicBool>,
+        said: Option<Help>,
+    }
+
+    fn state(all: &[Combo]) -> Help {
+        match (helper::is_there(), helper::watches(all)) {
+            (false, _) => Help::No,
+            (true, true) => Help::There,
+            (true, false) => Help::Old,
+        }
     }
 
     fn listen(shared: &Arc<Shared>, what: (bool, bool)) -> Option<Listener> {
@@ -309,20 +438,27 @@ mod win {
     }
 
     impl Sys {
-        pub fn start(shared: &Arc<Shared>) -> Self {
-            shared.tell(Heard::Helper(helper::is_there()));
+        pub fn start(_: &Arc<Shared>) -> Self {
             Self::default()
         }
 
         pub fn plan(&mut self, shared: &Arc<Shared>, p: &Plan) {
-            let there = helper::is_there();
-            let mut fits = there && helper::watches(&p.want);
-            if there && !fits && self.set && !p.want.is_empty() && !p.record {
+            let mut help = if self.asking.load(Ordering::Acquire) { Help::Asking } else { state(&p.all) };
+            let any = p.all.iter().any(Combo::is_set);
+            if self.asked.is_empty() && any {
+                self.asked.clone_from(&p.all);
+            }
+            if help == Help::Old && any && !p.record && self.asked != p.all {
                 // The helper keeps its own list, which only an administrator can change.
                 self.install_helper(shared, p);
-                fits = true;
+                help = Help::Asking;
             }
-            self.set |= !p.want.is_empty();
+            if any && help != Help::Asking && self.said != Some(help) {
+                self.said = Some(help);
+                shared.tell(Heard::Helper(help));
+            }
+            let there = matches!(help, Help::There | Help::Old);
+            let fits = help == Help::There;
             // Only one of them listens, so that nothing is heard twice.
             let by_helper = fits && p.on && !p.record;
             let need = if by_helper { (false, false) } else { (p.keyboard(), p.mouse()) };
@@ -336,46 +472,84 @@ mod win {
                 self.line = None;
                 *self.instead.lock().unwrap_or_else(PoisonError::into_inner) = None;
             } else if self.line.is_none() {
-                let (to, again, instead) = (shared.clone(), shared.clone(), self.instead.clone());
                 let need = (p.keyboard(), p.mouse());
+                *self.instead.lock().unwrap_or_else(PoisonError::into_inner) = listen(shared, need);
+                let (to, again) = (shared.clone(), shared.clone());
+                let (instead, back) = (self.instead.clone(), self.instead.clone());
                 self.line = Line::start(
-                    move |i, down| to.shortcut(i, down),
+                    move |what| {
+                        let mut own = instead.lock().unwrap_or_else(PoisonError::into_inner);
+                        match what {
+                            Said::Key(i, down) if own.is_none() => to.helped(i, down),
+                            Said::Key(i, true) => {
+                                // Usually this one is heard here, too. Over a program that runs as administrator only
+                                // the helper hears it, so from here on it is the one that counts.
+                                if !(0..4).any(|_| {
+                                    let heard = to.is_heard(i);
+                                    if !heard {
+                                        std::thread::sleep(std::time::Duration::from_millis(5));
+                                    }
+                                    heard
+                                }) {
+                                    *own = None;
+                                    to.helped(i, true);
+                                }
+                            }
+                            Said::Key(_, false) => {}
+                            // A key that is held is let go where it was pressed.
+                            Said::StillHere if to.is_idle() => *own = None,
+                            Said::StillHere => {}
+                        }
+                    },
                     move || {
                         // Better the keys of every other game than none at all.
                         log::warn!("the talk key helper doesn't answer");
-                        *instead.lock().unwrap_or_else(PoisonError::into_inner) = listen(&again, need);
+                        let mut own = back.lock().unwrap_or_else(PoisonError::into_inner);
+                        if own.is_none() {
+                            *own = listen(&again, need);
+                        }
                     },
                 );
             }
-            if !p.on || there {
+            if !p.on || there || !p.may_ask {
                 self.peek = None;
             } else if self.peek.is_none() {
                 // Without the helper, a game may hide the keys. Then Warble offers it.
                 let to = shared.clone();
-                self.peek = Some(Peek::start(move |game| to.tell(Heard::Hidden(game))));
+                self.peek = Some(Peek::start(move |game, program| to.tell(Heard::Hidden(game, program))));
             }
         }
 
         pub fn install_helper(&mut self, shared: &Arc<Shared>, p: &Plan) {
-            self.line = None;
-            let (to, want) = (shared.clone(), p.want.clone());
-            let _ = std::thread::Builder::new().name("helper".into()).spawn(move || {
-                if let Err(e) = helper::ask_to_install(&want) {
-                    log::warn!("the talk key helper isn't set up: {e}");
-                }
-                to.tell(Heard::Helper(helper::is_there()));
-            });
+            self.asked.clone_from(&p.all);
+            let all = p.all.clone();
+            self.ask(shared, move || helper::ask_to_install(&all));
         }
 
         pub fn remove_helper(&mut self, shared: &Arc<Shared>) {
+            self.ask(shared, helper::ask_to_remove);
+        }
+
+        /// Windows asks in a window of its own, which can take as long as someone likes.
+        fn ask(&mut self, shared: &Arc<Shared>, what: impl FnOnce() -> Result<(), helper::Error> + Send + 'static) {
+            if self.asking.swap(true, Ordering::AcqRel) {
+                return;
+            }
             self.line = None;
-            let to = shared.clone();
-            let _ = std::thread::Builder::new().name("helper".into()).spawn(move || {
-                if let Err(e) = helper::ask_to_remove() {
-                    log::warn!("the talk key helper is still there: {e}");
+            self.said = None;
+            shared.tell(Heard::Helper(Help::Asking));
+            let (to, asking, all) = (shared.clone(), self.asking.clone(), self.asked.clone());
+            let run = move || {
+                if let Err(e) = what() {
+                    log::warn!("the talk key helper stays as it is: {e}");
                 }
-                to.tell(Heard::Helper(helper::is_there()));
-            });
+                asking.store(false, Ordering::Release);
+                to.tell(Heard::Helper(state(&all)));
+            };
+            if let Err(e) = std::thread::Builder::new().name("helper".into()).spawn(run) {
+                log::warn!("nobody asks about the talk key helper: {e}");
+                self.asking.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -388,12 +562,8 @@ mod tests {
     fn records_what_a_window_misses() {
         let heard = Arc::new(Mutex::new(vec![]));
         let to = heard.clone();
-        let s = Shared {
-            watch: Mutex::default(),
-            recording: AtomicBool::new(true),
-            alone: Mutex::default(),
-            tell: Box::new(move |h| to.lock().unwrap().push(h)),
-        };
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
+        s.recording.store(true, Ordering::Relaxed);
         for (k, d) in [("Left Ctrl", true), ("M", true), ("M", false), ("Left Ctrl", false)] {
             s.key(k, d);
         }
@@ -403,5 +573,43 @@ mod tests {
         s.key("Mouse 4", true);
         let l = heard.lock().unwrap();
         assert_eq!(*l, [Heard::Pressed("Right Alt".into()), Heard::Pressed("Mouse 4".into())]);
+    }
+
+    #[test]
+    fn the_helper_may_know_more_than_counts() {
+        let heard = Arc::new(Mutex::new(vec![]));
+        let to = heard.clone();
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
+        s.watch.lock().unwrap().set(vec![Combo::read(""), Combo::read("Ctrl+M")]);
+        for i in 0..3 {
+            s.helped(i, true);
+        }
+        assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), [Heard::Key(1, true)]);
+        assert!(!s.is_heard(1), "only the helper heard it");
+        // It stops counting while it is held, and still goes up.
+        s.watch.lock().unwrap().set(vec![Combo::read(""), Combo::read("")]);
+        s.helped(1, false);
+        assert_eq!(*heard.lock().unwrap(), [Heard::Key(1, false)]);
+        s.watch.lock().unwrap().set(vec![Combo::read("F8")]);
+        s.key("F8", true);
+        assert!(s.is_heard(0));
+        s.key("F8", false);
+        assert!(s.is_heard(0), "the helper's word for it may come a little later");
+    }
+
+    #[test]
+    fn nothing_stays_down() {
+        let heard = Arc::new(Mutex::new(vec![]));
+        let to = heard.clone();
+        let s = Shared::new(move |h| to.lock().unwrap().push(h));
+        s.watch.lock().unwrap().set(vec![Combo::read("Mouse 4"), Combo::read("Ctrl+M")]);
+        s.key("Mouse 4", true);
+        s.shortcut(1, true);
+        assert_eq!(s.down(), [Combo::read("Mouse 4"), Combo::read("Ctrl+M")]);
+        assert!(!s.is_idle());
+        heard.lock().unwrap().clear();
+        s.let_go();
+        assert_eq!(*heard.lock().unwrap(), [Heard::Key(0, false), Heard::Key(1, false)]);
+        assert!(s.down().is_empty() && s.is_idle());
     }
 }

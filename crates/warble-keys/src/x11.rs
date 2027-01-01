@@ -146,6 +146,7 @@ impl X11 {
                     _ => {}
                 }
             }
+            shared.let_go();
         })?;
         Ok(Self { c, root, now: (false, false) })
     }

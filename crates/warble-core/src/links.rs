@@ -6,8 +6,9 @@
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Single;
-use warble_crypto::{Hash, derive, pack, unpack};
-use warble_net::Here;
+use warble_crypto::{Hash, derive, pack, unpack_open};
+use warble_net::{Here, Lead};
+use warble_sync::members::invite_id;
 
 pub const PAGE: &str = "https://pjs.github.io/warble/";
 
@@ -40,13 +41,24 @@ pub fn answer_print(public: &[u8]) -> [u8; 32] {
 }
 
 impl RoomLink {
-    /// The name the room knows this invite by. It doesn't give the secret away.
-    pub fn id(secret: &[u8; 32]) -> [u8; 16] {
-        derive(secret, b"", "warble invite id")
+    /// What the room knows this invite by. It doesn't give the secret away.
+    pub fn id(secret: &[u8; 32]) -> Hash {
+        invite_id(Self::key(secret).public())
     }
 
     pub fn key(secret: &[u8; 32]) -> Single {
         Single::from_seed(&derive(secret, b"", "warble invite key"))
+    }
+
+    /// The word at the doors of an invite. Everyone who may answer there knows it, also without the link.
+    pub fn word(id: &Hash, answer: &[u8; 32]) -> [u8; 32] {
+        derive(&[&id.0[..], answer].concat(), b"", "warble word at an invite")
+    }
+
+    /// What leads to its doors, the inviter's first.
+    pub fn leads(&self) -> Vec<Lead> {
+        let word = Self::word(&Self::id(&self.secret), &self.answer);
+        self.doors.iter().map(|d| Lead { door: *d, word }).collect()
     }
 
     pub fn write(&self) -> String {
@@ -59,6 +71,15 @@ impl RoomLink {
 }
 
 impl DmLink {
+    /// The word at the door of a person's link.
+    pub fn word(who: &Hash) -> [u8; 32] {
+        derive(&who.0, b"", "warble word at a person")
+    }
+
+    pub fn lead(&self) -> Lead {
+        Lead { door: self.door, word: Self::word(&self.who) }
+    }
+
     pub fn write(&self) -> String {
         write("dm", self)
     }
@@ -84,7 +105,7 @@ fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
         return None;
     }
     let (v, b) = b.split_first()?;
-    if *v == 1 { unpack(b).ok() } else { None }
+    if *v == 1 { unpack_open(b).ok() } else { None }
 }
 
 #[cfg(test)]
@@ -97,8 +118,11 @@ mod tests {
         let t = l.write();
         assert!(t.starts_with("https://pjs.github.io/warble/#dm/"));
         assert_eq!(DmLink::read(&t), Some(l.clone()));
-        assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l));
+        assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l.clone()));
         assert_eq!(RoomLink::read(&t), None);
+        // A newer version can have put more behind it.
+        let more = [&[1u8][..], &pack(&l), b"something new"].concat();
+        assert_eq!(DmLink::read(&format!("warble://dm/{}", BASE64URL_NOPAD.encode(&more))), Some(l));
         assert_eq!(DmLink::read("https://pjs.github.io/warble/#dm/AAAA"), None);
     }
 }

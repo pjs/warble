@@ -13,8 +13,8 @@ use warble_crypto::release::ReleaseKey;
 use crate::signed::{Channel, List, News, Notice, Signed};
 use crate::{LONGEST, Res};
 
-/// The public keys. The root key and the update keys are made and kept by the maintainer, and their public halves go
-/// here before the first release. Without them this copy trusts no update at all.
+/// The public halves of the root key and the update keys, which the maintainer keeps. Without them a copy trusts no update
+/// at all.
 const ROOT: &str = include_str!("../keys/root.pem");
 const STABLE: &str = include_str!("../keys/stable.pem");
 const DEV: &str = include_str!("../keys/dev.pem");

@@ -4,13 +4,14 @@
 //! Between the calls of the core and the sound card and the screens.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use warble_core::media::{Frame, Hub, Kind as Sort, Sink};
 use warble_crypto::Hash;
 use warble_media::Speaker;
-use warble_screen::{Look, Packet, Player, Shown};
+use warble_screen::code::{PLAYS, Plays};
+use warble_screen::{Asked, Look, Packet, Player, Shown};
 use warble_ui::el::{self, Video};
 use warble_ui::window::Waker;
 use warble_voice::{Feed, From, Kind, Level, Line, Voice};
@@ -72,6 +73,11 @@ impl Phone {
         let look = p.look();
         l.insert(*who, p);
         Some(Arc::new(Screen(look)))
+    }
+
+    /// The formats this computer can play apart from H.264. It learns while it plays which ones are too much for it.
+    pub fn plays(&self, who: &Hash) -> Plays {
+        lock(&self.players).get(who).map_or(PLAYS, Player::plays)
     }
 
     pub fn unwatch(&self, who: &Hash) {
@@ -148,16 +154,25 @@ impl Sink for Phone {
 }
 
 /// What someone shares goes out this way.
-pub struct Out(pub Arc<Hub>);
+pub struct Out {
+    pub hub: Arc<Hub>,
+    /// It waits until the stream before it has ended.
+    pub on: Arc<AtomicBool>,
+}
 
 impl warble_screen::Line for Out {
-    fn watched(&self) -> [(bool, bool); 3] {
-        self.0.watched()
+    fn watched(&self) -> [Asked; 3] {
+        if !self.on.load(Relaxed) {
+            return Default::default();
+        }
+        self.hub.watched().map(|w| Asked { on: w.on, key: w.key, plays: w.plays, less: w.less })
     }
 
     fn send(&self, p: Packet) {
         let Packet { level, seq, key, codec, size, at, data } = p;
-        self.0.send_video(&Frame { level, seq, key, codec, size, at, data });
+        if self.on.load(Relaxed) {
+            self.hub.send_video(&Frame { level, seq, key, codec, size, at, data });
+        }
     }
 }
 

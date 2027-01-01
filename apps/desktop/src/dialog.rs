@@ -83,7 +83,6 @@ pub enum Dlg {
         room: String,
         names: Vec<String>,
         admin: bool,
-        long: bool,
     },
     Invite {
         room: Id,
@@ -125,6 +124,8 @@ pub enum Dlg {
         room: Id,
         who: Option<Id>,
         words: Option<Vec<String>>,
+        /// The words were the wrong ones.
+        bad: bool,
     },
     Remove {
         who: Id,
@@ -159,9 +160,9 @@ pub enum Dlg {
     MicBlocked,
     /// This desktop has no way for an app to get shortcuts.
     TalkCommands,
-    /// The game that hides the talk key.
+    /// The game that hides the talk key: what its window says, and which program it is.
     TalkHelper {
-        game: Option<String>,
+        game: Option<(Option<String>, String)>,
     },
     NewDm {
         text: String,
@@ -244,6 +245,7 @@ pub enum Dlg {
         id: Id,
     },
     RunAs,
+    StopBeingBot,
 }
 
 impl Dlg {
@@ -283,10 +285,6 @@ impl Dlg {
         Self::LinkDevice { step: 0, words: false, digits: String::new() }
     }
 
-    pub fn export() -> Self {
-        Self::Export { history: true, pass: None, see: false }
-    }
-
     /// The names of the ways a stream can look.
     pub fn qualities() -> [(String, String); 4] {
         [
@@ -295,6 +293,19 @@ impl Dlg {
             (t!("Sharp"), t!("Best for text and code")),
             (t!("Source"), t!("Everything your screen shows")),
         ]
+    }
+
+    /// Whether it shows something that would let others in as you: a recovery code, a link code, or a passphrase.
+    pub fn is_secret(&self) -> bool {
+        matches!(
+            self,
+            Self::Recovery { .. }
+                | Self::Import { locked: false, .. }
+                | Self::LinkDevice { step: 0 | 1, .. }
+                | Self::Hand { words: Some(_), .. }
+                | Self::Reset { .. }
+                | Self::Export { see: true, .. }
+        )
     }
 
     /// Whether it opens with the keyboard in a field.
@@ -368,6 +379,7 @@ impl Dlg {
             Self::BotLog { .. } => "bot-log",
             Self::BotGone { .. } => "bot-gone",
             Self::RunAs => "run-as",
+            Self::StopBeingBot => "stop-bot",
         }
     }
 }
@@ -403,6 +415,11 @@ impl App {
     }
 
     pub fn shut(&mut self) {
+        // They knew the words, so the code is saved, also without the lock that comes last.
+        if matches!(self.dlg, Some(Dlg::Recovery { step: 2, .. })) {
+            self.send(crate::cmd::Cmd::SeedSaved(None));
+            return self.done_recovery();
+        }
         self.dlg = None;
     }
 }

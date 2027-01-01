@@ -6,6 +6,7 @@
 !apps
 !bots
 !crates
+!vendor
 !docker/warble.sh
 !LICENSE
 !APP-STORE-EXCEPTION.md

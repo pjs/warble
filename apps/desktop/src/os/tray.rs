@@ -42,7 +42,7 @@ impl Now {
     /// The lines of the menu. An empty one is a line between them.
     fn lines(&self) -> Vec<(&'static str, String)> {
         let mut l = vec![
-            ("open", t!("Open Warble")),
+            ("open", t!("Open {app}", app = super::NAME)),
             ("", String::new()),
             ("mute", if self.mute { t!("Unmute") } else { t!("Mute") }),
             ("deafen", if self.deaf { t!("Undeafen") } else { t!("Deafen") }),
@@ -53,7 +53,7 @@ impl Now {
         if self.voice {
             l.push(("leave", t!("Leave voice")));
         }
-        l.extend([("", String::new()), ("settings", t!("Settings")), ("quit", t!("Quit Warble"))]);
+        l.extend([("", String::new()), ("settings", t!("Settings")), ("quit", t!("Quit {app}", app = super::NAME))]);
         l
     }
 }
@@ -71,12 +71,8 @@ fn news(id: &str) -> Option<News> {
     })
 }
 
-/// The icon, 32 pixels wide. A Mac has one of its own for its menu bar.
-const TRAY: &[u8] = if super::DEV {
-    include_bytes!("../../assets/app/dev/tray-32.png")
-} else {
-    include_bytes!("../../assets/app/tray-32.png")
-};
+/// A Mac has an icon of its own for its menu bar.
+const TRAY: &[u8] = super::SMALL_ICON;
 
 fn pixels(png: &[u8]) -> Option<image::RgbaImage> {
     Some(image::load_from_memory(png).ok()?.to_rgba8())
@@ -118,7 +114,8 @@ mod sys {
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: self.now.tip(), ..ksni::ToolTip::default() }
         }
-        fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
+        fn activate(&mut self, _: i32, _: i32, token: Option<String>) {
+            token.into_iter().for_each(|t| tell(&self.wake, News::Token(t)));
             tell(&self.wake, News::Open);
         }
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -126,8 +123,9 @@ mod sys {
                 if id.is_empty() {
                     return MenuItem::Separator;
                 }
-                let activate = Box::new(move |t: &mut Self, _: Option<String>| {
+                let activate = Box::new(move |t: &mut Self, token: Option<String>| {
                     if let Some(n) = news(id) {
+                        token.into_iter().for_each(|k| tell(&t.wake, News::Token(k)));
                         tell(&t.wake, n);
                     }
                 });
@@ -153,7 +151,8 @@ mod sys {
 
     impl Tray {
         pub fn start(wake: Waker<Wake>) -> Option<Self> {
-            let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Only a desktop without a tray says so. One that has a tray stays silent.
+            let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let icon = Icon { wake, now: Now::default(), there: there.clone() };
             // A desktop without a tray, such as plain GNOME, may get one later.
             let h = icon.assume_sni_available(true).spawn();
@@ -213,7 +212,10 @@ mod sys {
             let (w, h) = i.dimensions();
             let to = wake.clone();
             MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-                if let Some(n) = news(&e.id.0) {
+                let n = news(&e.id.0);
+                #[cfg(target_os = "macos")]
+                let n = n.or_else(|| crate::os::menu::line(&e.id.0).map(News::Menu));
+                if let Some(n) = n {
                     tell(&to, n);
                 }
             })));

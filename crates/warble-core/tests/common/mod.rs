@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -21,7 +21,7 @@ pub struct Pc {
     pub name: String,
     pub core: Core,
     events: UnboundedReceiver<Event>,
-    dir: PathBuf,
+    pub dir: PathBuf,
     pub fresh: bool,
     pub stopped: bool,
     pub me: Option<MeView>,
@@ -37,6 +37,19 @@ pub fn folder(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("warble-{}-{name}-{:x}", std::process::id(), rand()))
 }
 
+/// Copies a folder with everything in it.
+pub fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(f.file_name());
+        if f.file_type().unwrap().is_dir() {
+            copy(&f.path(), &to);
+        } else {
+            std::fs::copy(f.path(), to).unwrap();
+        }
+    }
+}
+
 pub fn config(dir: PathBuf, name: &str) -> Config {
     Config {
         bots: dir.join("bots-here"),
@@ -44,6 +57,7 @@ pub fn config(dir: PathBuf, name: &str) -> Config {
         key: [7; 32],
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
+        crowd: warble_core::CROWD,
         port: 0,
         beside: false,
         program: None,
@@ -82,9 +96,20 @@ impl Pc {
         Self::new(name).set_up()
     }
 
+    /// Someone for whom three people are already a crowd.
+    pub fn person_in_crowd(name: &str) -> Self {
+        Self::with(name, Config { crowd: 2, ..config(folder(name), name) }).set_up()
+    }
+
     /// Someone whom other programs can find too.
     pub fn person_outside(name: &str) -> Self {
         Self::with(name, Config { outside: true, ..config(folder(name), name) }).set_up()
+    }
+
+    /// The same, back at another port, where nobody has seen them yet.
+    pub fn moved(name: &str, dir: PathBuf) -> Self {
+        let port = std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        Self::with(name, Config { outside: true, port, ..config(dir, name) })
     }
 
     fn set_up(mut self) -> Self {
@@ -200,6 +225,10 @@ impl Pc {
         for (id, r) in &self.rooms {
             let ready = if r.ready { "" } else { ", no keys" };
             eprintln!("room {id:?} {:?}{ready}: {} members, out {:?}", r.settings.name, r.members.len(), r.out);
+            for (side, all) in &r.voice {
+                let who: Vec<_> = all.iter().map(|t| (t.who, t.quiet, t.watching)).collect();
+                eprintln!("    in voice {side:?}: {who:?}");
+            }
         }
         for p in self.people.values() {
             eprintln!("person {:?} {:?} online {} {:?} asked {}", p.id, p.name, p.online, p.reach, p.asked);
@@ -229,7 +258,7 @@ impl Pc {
     }
 
     pub fn join(&mut self, link: &str) -> Hash {
-        self.send(Cmd::Join { link: link.into() });
+        self.send(Cmd::Join { link: link.into(), name: None });
         let id = self.hear("they are in", |e| match e {
             Event::Joining(Joining::In(id)) => Some(*id),
             _ => None,
@@ -270,9 +299,11 @@ pub fn secret(s: &str) -> Zeroizing<String> {
     Zeroizing::new(s.to_owned())
 }
 
-/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`.
+/// Shows what the cores write to their logs, if asked for with `WARBLE_LOG`. On GitHub it is always there for a test that
+/// failed, since some only do so once in a long while.
 pub fn log() {
-    if let Ok(f) = std::env::var("WARBLE_LOG") {
+    let usual = || std::env::var("CI").map(|_| "warble_core=debug,warble_net=debug".into());
+    if let Ok(f) = std::env::var("WARBLE_LOG").or_else(|_| usual()) {
         let _ = tracing_subscriber::fmt().with_env_filter(f).with_test_writer().try_init();
     }
 }

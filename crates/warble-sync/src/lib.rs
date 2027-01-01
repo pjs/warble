@@ -10,5 +10,7 @@ pub mod call;
 pub mod cards;
 pub mod log;
 pub mod members;
+mod pieces;
+pub mod plain;
 pub mod room;
 pub mod store;

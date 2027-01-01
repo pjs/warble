@@ -19,6 +19,7 @@ pub mod tags;
 use warble_ui::{El, On};
 
 use crate::app::{App, Net, View};
+use crate::dialog::Dlg;
 use crate::t;
 use tags::{div, span};
 
@@ -26,7 +27,9 @@ use tags::{div, span};
 pub fn frame(a: &App) -> El<App> {
     let p = &a.prefs;
     let open = a.view != View::Setup;
+    let by = a.menu.as_ref().map(|m| m.by.to_string()).unwrap_or_default();
     div("wb")
+        .attr("data-opener", by)
         .cls(a.os.class())
         .cls_if(a.dark(), "dark")
         .cls_if(a.net == Net::Off, "netoff")
@@ -38,21 +41,28 @@ pub fn frame(a: &App) -> El<App> {
 
 /// The main window.
 pub fn main(a: &App) -> El<App> {
+    let joins = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. }));
     frame(a)
         .on(On::Key, |a, c| a.pressed(c))
-        .kid(shell::shell(a))
+        .kid(shell::shell(a).inert(joins))
         .kid(streams::full(a).map(|e| e.key("full")))
+        .kid(a.tube.as_ref().filter(|t| t.full).map(|_| {
+            div("fullv")
+                .key("tube")
+                .kid(div("").css("position:absolute;inset:0").body(warble_ui::Body::Hole("tube".into())))
+        }))
         .kid(dialogs::show(a).map(|e| e.key("dialog")))
         .kid(dialogs::ring(a).map(|e| e.key("ring")))
         .kid(toasts(a))
-        .kid(a.menu.as_ref().map(|m| {
-            // A click anywhere else closes it.
-            div("")
-                .key("menus")
-                .css("position:absolute;inset:0;z-index:52")
-                .kid(div("").css("position:absolute;inset:0").attr("data-under", "").on(On::Down, |a, _| a.menu = None))
-                .kid(parts::menu(a, m))
-        }))
+        .kid(menus(a, "main"))
+}
+
+/// The menu that is open in a window, if one is.
+pub fn menus(a: &App, win: &str) -> Option<El<App>> {
+    let m = a.menu.as_ref().filter(|m| &*m.win == win)?;
+    // A click anywhere else closes it.
+    let under = div("").css("position:absolute;inset:0").attr("data-under", "").on(On::Down, |a, _| a.menu = None);
+    Some(div("").key("menus").css("position:absolute;inset:0;z-index:52").kid(under).kid(parts::menu(a, m)))
 }
 
 fn toasts(a: &App) -> El<App> {

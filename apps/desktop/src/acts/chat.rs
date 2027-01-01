@@ -5,10 +5,10 @@
 
 use warble_ui::{Ask, Cx, Key};
 
-use crate::app::{App, Choose, EmojiFor, Form, Net, dm};
+use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
-use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Wait};
+use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
 use crate::view::bots::{self, fill, said};
 use crate::view::chat::{Offer, offer, opens};
 use crate::{emoji, t, when};
@@ -168,13 +168,22 @@ impl App {
                 None => {}
             }
         }
-        let form = Form { chat, bot: bot.clone(), command: x.clone(), values: values.clone(), focus: None, hi: 0 };
+        let typed =
+            x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
+        let form = Form {
+            chat,
+            bot: bot.clone(),
+            command: x.clone(),
+            values: values.clone(),
+            focus: typed,
+            hi: 0,
+            done: false,
+        };
         if x.params.is_empty() {
             self.run_command(&form);
         } else {
-            let typed =
-                x.params.iter().position(|p| !matches!(p.kind, crate::model::Kind::Pick | crate::model::Kind::Switch));
-            c.focus(typed.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
+            let first = typed.or_else(|| values.iter().position(String::is_empty));
+            c.focus(first.map_or_else(|| "form-send".to_owned(), |i| format!("form {i}")));
             // Typing replaces what the bot suggests.
             if let Some(i) = typed.filter(|i| values[*i] == x.params[*i].start && !values[*i].is_empty()) {
                 c.ask(Ask::Select(format!("form {i}"), 0..values[i].len()));
@@ -192,7 +201,7 @@ impl App {
         let same = |p: &Param, v: &str| v.trim().is_empty() || (p.optional && p.start == v);
         let all = f.command.params.iter().zip(&f.values).filter(|(p, v)| !same(p, v));
         let values: Vec<(String, Filled)> = all.map(|(p, v)| (p.name.clone(), fill(p, v))).collect();
-        let text = self.command_text(&f.command.name, &values);
+        let text = self.command_text(&f.chat, &f.command.name, &values);
         let cmd = Cmd::Command { chat: f.chat.clone(), bot: f.bot.clone(), name: f.command.name.clone(), values };
         if !self.send(cmd) {
             self.pretend(&f.chat, Msg { text, ..self.mine() });
@@ -200,9 +209,9 @@ impl App {
     }
 
     /// How a command reads in the chat.
-    pub fn command_text(&self, name: &str, values: &[(String, Filled)]) -> String {
+    pub fn command_text(&self, chat: &str, name: &str, values: &[(String, Filled)]) -> String {
         let one = |(name, v): &(String, Filled)| {
-            let s = said(self, v);
+            let s = said(self, chat, v);
             if s.parse::<i64>().is_ok() { format!("{} {s}", name.to_lowercase()) } else { s }
         };
         let words = values.iter().map(one).collect::<Vec<_>>().join(", ");
@@ -212,7 +221,7 @@ impl App {
     // ---- sending ----
 
     /// A message from you that is written now.
-    fn mine(&self) -> Msg {
+    pub(crate) fn mine(&self) -> Msg {
         Msg { who: ME.into(), at: self.clock, ..Msg::default() }
     }
 
@@ -229,7 +238,7 @@ impl App {
 
     /// What a message to a chat has to wait for. In a room it waits only when nobody else is online to take it. A bot on
     /// another computer counts.
-    fn waits(&self, chat: &Id) -> Option<Wait> {
+    pub fn waits(&self, chat: &Id) -> Option<Wait> {
         if let Some(u) = self.with(chat) {
             return (!self.up(&u) || self.person(&u).asked).then_some(Wait::Person(u));
         }
@@ -261,8 +270,10 @@ impl App {
                 return self.pick_command(c, bot, x, Some(first).filter(|f| !f.is_empty()));
             }
         }
+        let text = emoji::fill(&text, &self.own_emoji(&id));
         let files = conv.files.iter().map(|f| f.path.clone()).collect();
-        if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files }) {
+        let was = Unsent { draft: conv.draft.clone(), files: conv.files.clone(), reply: conv.reply.clone() };
+        if !self.send(Cmd::Post { chat: id.clone(), text: text.clone(), re: conv.reply.clone(), files, was }) {
             let files = conv
                 .files
                 .iter()
@@ -285,7 +296,9 @@ impl App {
         conv.reply = None;
         self.draft(String::new());
         self.caret = 0;
+        self.sel = false;
         self.far = 0;
+        self.newest(&id);
         c.focus("composer");
         c.ask(Ask::ScrollEnd("messages".into()));
     }
@@ -305,36 +318,62 @@ impl App {
     // ---- a message that is there ----
 
     pub fn reply(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
-        self.chat_mut(chat).reply = Some(msg.clone());
-        self.edit = None;
+        let conv = self.chat_mut(chat);
+        (conv.reply, conv.edit) = (Some(msg.clone()), None);
         c.focus("composer");
     }
 
     pub fn edit_message(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
         let Some(text) = self.chat(chat).and_then(|x| x.msg(msg)).map(|m| m.text.clone()) else { return };
         let end = text.len();
-        self.edit = Some((msg.clone(), text));
+        self.chat_mut(chat).edit = Some((msg.clone(), text));
         c.focus("edit");
         c.ask(Ask::Select("edit".into(), end..end));
     }
 
+    /// What a room calls its own emoji.
+    fn own_emoji(&self, chat: &str) -> Vec<String> {
+        self.room(chat).map(|r| r.emoji.iter().map(|e| e.name.clone()).collect()).unwrap_or_default()
+    }
+
     pub fn save_edit(&mut self, c: &mut Cx) {
-        let Some((msg, text)) = self.edit.take() else { return };
-        let (chat, text) = (self.cur.clone(), text.trim().to_owned());
+        let chat = self.cur.clone();
+        let Some((msg, text)) = self.chat_mut(&chat).edit.take() else { return };
+        let text = emoji::fill(text.trim(), &self.own_emoji(&chat));
         c.focus("composer");
         if text.is_empty() {
             return self.ask(c, Dlg::DeleteMessage { chat, msg });
         }
         let Some(m) = self.chat_mut(&chat).msg_mut(&msg) else { return };
         if m.text != text {
+            let new_link = crate::format::first_link(&m.text) != crate::format::first_link(&text);
             m.text.clone_from(&text);
             m.edited = true;
-            self.send(Cmd::Edit { chat, msg, text });
+            self.send(Cmd::Edit { chat, msg, text, new_link });
+        }
+    }
+
+    /// Messages were deleted. An answer to one becomes a message like any other, and what someone was making of one of
+    /// their own isn't lost.
+    pub fn on_gone(&mut self, gone: &[String]) {
+        let is_gone = |id: &Id| gone.iter().any(|g| **g == **id);
+        let mut kept = false;
+        for (id, c) in &mut self.chats {
+            c.reply.take_if(|r| is_gone(r));
+            let Some((msg, text)) = c.edit.take_if(|(m, _)| is_gone(m)) else { continue };
+            if !text.trim().is_empty() && c.msg(&msg).is_none_or(|m| m.text != text) {
+                c.take_back(Unsent { draft: text, ..Unsent::default() });
+                kept |= *id == self.cur;
+            }
+        }
+        if kept {
+            self.toast(t!("This message was deleted. What you wrote is in the message box now."));
         }
     }
 
     pub fn stop_edit(&mut self, c: &mut Cx) {
-        self.edit = None;
+        let chat = self.cur.clone();
+        self.chat_mut(&chat).edit = None;
         c.focus("composer");
     }
 
@@ -404,7 +443,7 @@ impl App {
     /// Whether a text names you.
     pub fn names_me(&self, chat: &Id, text: &str) -> bool {
         let nick = self.room(chat).map(|r| r.nick.clone()).filter(|n| !n.is_empty());
-        let names: Vec<String> = [self.name(ME)].into_iter().chain(nick).filter(|n| !n.is_empty()).collect();
+        let names: Vec<String> = self.own_name().into_iter().chain(nick).collect();
         crate::format::pieces(text, &names).iter().any(|(_, p)| *p == crate::format::Piece::Name)
     }
 
@@ -420,22 +459,63 @@ impl App {
         }
         let known = self.chat(chat).and_then(|x| x.msgs.iter().rev().position(|m| m.id == *msg));
         match known {
-            Some(back) => self.shown = self.shown.max(back + 40),
+            Some(back) => {
+                (self.seek, self.shown) = (None, self.shown.max(back + 40));
+                self.hit = Some((msg.clone(), self.now + 2.2));
+                c.ask(Ask::ScrollTo(format!("m-{msg}")));
+            }
             None => {
+                self.seek = Some((chat.clone(), Some(msg.clone())));
                 self.send(Cmd::Around { chat: chat.clone(), msg: msg.clone() });
             }
         }
-        self.hit = Some((msg.clone(), self.now + 2.2));
-        c.ask(Ask::ScrollTo(format!("m-{msg}")));
     }
 
     /// The start of what is loaded came into view.
     pub fn older(&mut self, chat: &Id) {
-        let n = self.chat(chat).map_or(0, |c| c.msgs.len());
-        if self.shown < n {
-            self.shown += 120;
-        } else {
+        let shown = self.shown;
+        let Some(c) = self.chats.get_mut(chat) else { return };
+        if shown < c.msgs.len() {
+            self.shown += SHOWN;
+        } else if c.more && !std::mem::replace(&mut c.asked, true) {
             self.send(Cmd::Older(chat.clone()));
+        }
+    }
+
+    /// The end of what is loaded came into view.
+    pub fn newer(&mut self, chat: &Id) {
+        if let Some(c) = self.chats.get_mut(chat)
+            && c.later
+            && !std::mem::replace(&mut c.asked, true)
+        {
+            self.send(Cmd::Newer(chat.clone()));
+        }
+    }
+
+    /// Brings the newest messages back after a jump to earlier ones, and lets go of the many that were read before them.
+    pub fn newest(&mut self, chat: &Id) {
+        let Some(c) = self.chat(chat) else { return };
+        if c.later {
+            self.seek = Some((chat.clone(), None));
+        } else if c.msgs.len() <= SHOWN {
+            return;
+        }
+        self.shown = SHOWN;
+        self.send(Cmd::Newest(chat.clone()));
+    }
+
+    /// What was loaded has come, so the chat can go to where it was meant to.
+    pub fn arrive(&mut self, chat: &Id) {
+        let Some((at, msg)) = self.seek.take_if(|(c, _)| c == chat) else { return };
+        let Some(c) = self.chat(chat) else { return };
+        match &msg {
+            None if !c.later => self.asks.push(Ask::ScrollEnd("messages".into())),
+            Some(m) if let Some(back) = c.msgs.iter().rev().position(|x| x.id == *m) => {
+                self.shown = self.shown.max(back + 40);
+                self.hit = Some((m.clone(), self.now + 2.2));
+                self.asks.push(Ask::ScrollTo(format!("m-{m}")));
+            }
+            _ => self.seek = Some((at, msg)),
         }
     }
 
@@ -465,6 +545,10 @@ impl App {
         self.send(Cmd::GetFile { chat: chat.clone(), msg: msg.clone(), at });
     }
 
+    pub fn stop_file(&mut self, chat: &Id, msg: &Id, at: usize) {
+        self.send(Cmd::StopFile { chat: chat.clone(), msg: msg.clone(), at });
+    }
+
     /// Opens a file with the app it belongs to. A program is never started from here: it only shows where it is.
     pub fn open_file(&mut self, chat: &Id, msg: &Id, at: usize) {
         let Some(name) = self.file_of(chat, msg, at).map(|f| f.name.clone()) else { return };
@@ -476,15 +560,26 @@ impl App {
         self.send(Cmd::ShowFile { chat: chat.clone(), msg: msg.clone(), at });
     }
 
-    /// Starts or stops a clip in the chat.
+    /// Starts a clip or a sound in the chat, or lets it wait where it is. A site's own player closes instead.
     pub fn play(&mut self, chat: &Id, msg: &Id, at: usize, on: bool) {
         let key = (msg.clone(), at);
         if on {
-            self.playing.entry(key).or_default();
-        } else {
+            let p = self.playing.entry(key).or_default();
+            (p.chat, p.paused) = (chat.clone(), false);
+        } else if self.tube.take_if(|t| t.key == key).is_some() {
             self.playing.remove(&key);
+        } else if let Some(p) = self.playing.get_mut(&key) {
+            p.paused = true;
         }
         self.send(Cmd::Play { chat: chat.clone(), msg: msg.clone(), at, on });
+    }
+
+    /// Goes on somewhere else in what is playing.
+    pub fn seek(&mut self, msg: &Id, at: usize, to: f64) {
+        let now = self.now;
+        if let Some(p) = self.playing.get_mut(&(msg.clone(), at)) {
+            (p.at, p.jump) = (to, Some((to, now)));
+        }
     }
 
     // ---- requests from people who have your link ----

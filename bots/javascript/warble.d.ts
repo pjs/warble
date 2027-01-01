@@ -39,7 +39,10 @@ export interface RoomActions extends RoomBase {
   /** Reacts to a message, or takes it back. */
   react(message: string | { id: string }, emoji: string, on?: boolean): Promise<void>;
 
-  /** Posts a question that people answer with buttons or fields. Gives its id. */
+  /**
+   * Posts a question that people answer with buttons or fields. With both, each answer holds the button and the
+   * fields as they are by then. Gives its id.
+   */
   ask(title: string, more?: {
     text?: string;
     to?: (string | Person)[];
@@ -253,7 +256,7 @@ export interface CommandEvent extends Answerable {
   values: Record<string, any>;
 }
 
-/** Someone answered a question of the bot, or changed their answer. */
+/** Someone answered a question of the bot, changed their answer, or took it back. */
 export interface AnswerEvent {
   /** Where. */
   room: Room;
@@ -261,10 +264,12 @@ export interface AnswerEvent {
   question: string;
   /** Who. */
   by: Person;
-  /** The button they pressed, counted from 0, or nothing if they took it back. */
+  /** The button they pressed, counted from 0, or nothing if they pressed none. */
   button?: number;
   /** What they filled in. */
   values: Record<string, any>;
+  /** They took their answer back if this is false. */
+  on: boolean;
 }
 
 /** Someone fills in a field that suggests something. Answer with `suggest`. */
@@ -335,7 +340,7 @@ export interface StreamEndedEvent {
   person: Person;
 }
 
-/** Someone calls the bot. Pick up by joining voice in their chat, or `decline`. */
+/** Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`. */
 export interface CallEvent {
   /** The chat with them. */
   room: Room;
@@ -445,7 +450,7 @@ export declare class Actions {
   /** Starts or stops the `video` events of someone's stream. */
   watch(person: string | Person, on?: boolean): Promise<void>;
 
-  /** Sets the note below the bot's name. */
+  /** Sets the note on the bot's card. */
   status(text: string): Promise<void>;
 
   /** Writes a line to the bot's log, which its owner can read. */

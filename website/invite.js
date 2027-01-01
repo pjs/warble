@@ -2,7 +2,7 @@
 // Copyright (C) The Warble Contributors
 
 // Shows an invite or a direct message link and hands it to Warble. All of it happens on this computer: the part of the
-// address after the # never reaches a server, this page loads nothing from anywhere else, and it stores nothing.
+// address after the # never reaches a server, and this page loads nothing from anywhere else. Only this tab keeps the link.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -37,30 +37,60 @@ function read(kind, code) {
   return kind === "room" ? { room: name(), by: name() } : { by: name() };
 }
 
-/** The download that fits this computer comes first. */
+/** What fits this computer: its download comes first, and an invite shows only that one. */
 function sort() {
   const says = navigator.userAgentData?.platform || navigator.platform || "";
-  const mine = /win/i.test(says) ? "windows" : /mac/i.test(says) ? "macos" : /linux/i.test(says) ? "linux" : "";
-  for (const list of document.querySelectorAll(".downloads")) {
-    const b = list.querySelector(`[data-for="${mine}"]`);
-    if (b && !/android/i.test(navigator.userAgent)) list.prepend(b);
+  const phone = /android|iphone|ipad/i.test(navigator.userAgent);
+  const system = /win/i.test(says) ? "windows" : /mac/i.test(says) ? "macos" : /linux/i.test(says) ? "linux" : "";
+  const mine = document.querySelectorAll(`[data-for="${phone ? "" : system}"]`);
+  for (const e of mine) {
+    if (e.matches("[data-only]")) e.hidden = false;
+    if (e.matches(".downloads *")) e.parentElement.prepend(e);
+    if (e.matches("details")) e.open = true;
+    if (e.matches("a[data-only]")) e.addEventListener("click", () => got(e));
   }
+  $("phone").hidden = !phone;
+  $("open").hidden = $("new").parentElement.hidden = phone;
 }
 
-/** On a Windows PC with an ARM chip, the button is for that version. Not every browser says which chip it has. */
+/** Once the download has started, the page says what comes next. */
+function got(button) {
+  $("new").textContent = "Installed it?";
+  $("then").textContent = "Come back to this page and press Open in Warble.";
+  button.lastChild.textContent = "Download again";
+}
+
+/**
+ * On a Windows PC with an ARM chip, the button is for that version. For Linux there is none, so the page says that.
+ * Not every browser says which chip it has.
+ */
 async function arm() {
   const about = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
-  if (about?.platform !== "Windows" || about.architecture !== "arm") return;
-  for (const b of document.querySelectorAll('[data-for="windows"]')) b.href = $("arm").href;
+  if (about?.architecture !== "arm" && !/arm|aarch64/i.test(navigator.platform)) return;
+  const system = about?.platform || navigator.platform;
+  if (/^win/i.test(system)) {
+    for (const b of document.querySelectorAll('a[data-for="windows"]')) b.href = $("arm").href;
+  }
+  $("chip").hidden = !/^linux/i.test(system);
 }
 
+/** The invite that this tab has open, as it was in the address. */
+let mine = "";
+
 function show() {
-  const m = /^#(room|dm)\/([\w-]{8,8000})\/?$/.exec(location.hash);
+  const invite = /^#(room|dm)\/([\w-]{8,8000})\/?$/;
+  // Once it is out of the address, the tab still knows it, so that the page can be loaded again. That goes for every place
+  // on the page that a link leads to as well.
+  const here = invite.test(location.hash);
+  const hash = here ? location.hash : history.state?.invite || mine;
+  const m = invite.exec(hash);
   if (!m) return;
   const [, kind, code] = m;
-  const link = location.href;
-  // Whoever looks at the screen or the history later doesn't get in with it.
-  history.replaceState(null, "", location.pathname);
+  const link = location.href.split("#")[0] + hash;
+  // Whoever looks at the screen later doesn't get in with it. The browser may still have it in its list of visited pages.
+  history.replaceState({ invite: hash }, "", here ? location.pathname : location.href);
+  if (hash === mine) return;
+  mine = hash;
   let says = {};
   try {
     says = read(kind, code);
@@ -78,14 +108,15 @@ function show() {
   document.title = `${$("what").textContent} · Warble`;
   const open = `warble://${kind}/${code}`;
   $("open").href = open;
-  $("copy").addEventListener("click", async () => {
+  $("copy").textContent = "Copy it";
+  $("copy").onclick = async () => {
     try {
       await navigator.clipboard.writeText(link);
       $("copy").textContent = "Copied";
     } catch {
       $("copy").textContent = "Copying didn’t work";
     }
-  });
+  };
   $("invite").hidden = false;
   $("home").hidden = true;
 }
@@ -93,5 +124,6 @@ function show() {
 sort();
 arm();
 show();
-// Another link was opened in the same tab.
+// Another link was opened in the same tab, or someone went back to the one before.
 addEventListener("hashchange", show);
+addEventListener("popstate", show);

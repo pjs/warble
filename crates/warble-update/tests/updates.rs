@@ -244,3 +244,13 @@ fn it_trusts_what_openssl_signs() {
     assert_eq!(notice.news.as_deref(), Some("https://b/news"));
     assert!(Notice::open(&read("notice.txt"), &key).is_err());
 }
+
+#[test]
+fn the_keys_that_ship_are_whole() {
+    let all = [include_str!("../keys/root.pem"), include_str!("../keys/stable.pem"), include_str!("../keys/dev.pem")];
+    for (i, text) in all.iter().enumerate() {
+        ReleaseKey::from_pem(text).unwrap();
+        // A key in two places would let one of them do what only the other may.
+        assert!(!all[..i].contains(text));
+    }
+}

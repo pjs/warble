@@ -13,7 +13,7 @@ use crate::edit::Edit;
 use crate::el::{Body, El, Handler, Kid, On};
 use crate::geom::Rect;
 use crate::layout::Para;
-use crate::style::{Animation, Display, Ease, MOVING, Prop, Style, Timing};
+use crate::style::{Animation, Display, Ease, MOVING, Move, Prop, Style, Timing};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -49,6 +49,7 @@ pub struct Node<S> {
     pub on: Vec<(On, Handler<S>)>,
     pub flags: u16,
     pub stick: bool,
+    pub open: bool,
     pub text: Option<Arc<str>>,
     pub style: Rc<Style>,
     pub uid: u64,
@@ -102,11 +103,18 @@ pub struct Keep {
     runs: Vec<Running>,
     animation: Option<(Rc<Animation>, f64)>,
     pub scroll: (f32, f32),
+    /// How far it was scrolled when the boxes were put in their places.
+    pub placed: f32,
     pub goal: Option<f32>,
+    /// What it was scrolled to the middle for. That stays in its place while things around it change their size, until
+    /// someone scrolls on.
+    pub mark: Option<u64>,
     pub at_end: bool,
     pub inner: (f32, f32),
     /// The size its handler was last told.
     pub size: (f32, f32),
+    /// Whether its handler knows it as close to its end.
+    pub near: Option<bool>,
     pub edit: Option<Edit>,
     /// Where a window that opened in the middle has its top edge.
     pub held: Option<(f32, f32)>,
@@ -124,8 +132,12 @@ pub struct Tree<S> {
     pass: u32,
     /// Something is moving, so another frame is due.
     pub moving: bool,
-    /// Something is moving that changes where things go.
-    pub shifting: bool,
+    /// Something small moves on and on, like a wheel that turns while something loads.
+    pub turning: bool,
+    /// Something is moving that changes where things go, or how something else looks.
+    shifting: bool,
+    /// What goes on moving forever, with the style of what it is in.
+    turners: Vec<(usize, u64, Rc<Style>)>,
 }
 
 impl<S> Tree<S> {
@@ -139,7 +151,9 @@ impl<S> Tree<S> {
             next: 1,
             pass: 0,
             moving: false,
+            turning: false,
             shifting: false,
+            turners: Vec::new(),
         }
     }
 
@@ -168,7 +182,11 @@ impl<S> Tree<S> {
             Some(k) => k.hash(&mut h),
             None => index.hash(&mut h),
         }
-        let id = h.finish() | 1;
+        let mut id = h.finish() | 1;
+        // Two with the same key would be one and the same to a screen reader, which can't take that.
+        while self.keep.get(&id).is_some_and(|k| k.seen == self.pass) {
+            id = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29) | 1;
+        }
         let at = self.nodes.len() as u32;
         let keep = self.keep.entry(id).or_insert_with(|| Keep { at_end: true, ..Keep::default() });
         keep.seen = self.pass;
@@ -214,6 +232,7 @@ impl<S> Tree<S> {
             on: el.on,
             flags,
             stick: el.stick,
+            open: el.open,
             text: None,
             style: Rc::default(),
             uid: 0,
@@ -272,6 +291,7 @@ impl<S> Tree<S> {
             on: Vec::new(),
             flags,
             stick: false,
+            open: false,
             text,
             style: Rc::default(),
             uid: 0,
@@ -468,8 +488,12 @@ impl<S> Tree<S> {
             s.width = crate::style::Len::Px(w);
             s.height = crate::style::Len::Px(h);
         }
-        if tag == "i" {
-            s.italic = true;
+        s.italic |= matches!(tag, "i" | "em");
+        s.strike = tag == "s";
+        // A line through or under words also goes through whatever is among them.
+        if s.display == Display::Inline {
+            s.strike |= up.1.strike;
+            s.underline |= up.1.underline;
         }
         let own: Vec<_> =
             decls().filter(|d| d.name.starts_with("--")).map(|d| (d.name.to_string(), d.value.clone())).collect();
@@ -507,8 +531,9 @@ impl<S> Tree<S> {
     /// Gives every element its style. Returns nothing, but notes whether something is moving.
     pub fn style(&mut self, now: f64, view: (f32, f32)) {
         self.nodes.truncate(self.real);
-        self.moving = false;
+        (self.moving, self.turning) = (false, false);
         self.shifting = false;
+        self.turners.clear();
         let base: Rc<Style> = Rc::default();
         let mut rules = Vec::new();
         for i in 0..self.real {
@@ -536,6 +561,9 @@ impl<S> Tree<S> {
                 start = Some(s).filter(|s| !Rc::ptr_eq(s, &target));
             }
             let shown = self.moved(id, &target, start, now, (up.0, &up.1));
+            if shown.is_some() {
+                self.turners.push((i, up.0, up.1.clone()));
+            }
             self.nodes[i].uid = match &shown {
                 Some(s) if s.color != target.color || s.visible != target.visible => {
                     self.next += 1;
@@ -562,6 +590,9 @@ impl<S> Tree<S> {
                 self.keep.entry(pid).or_default().seen = pass;
                 let shown = self.moved(pid, &target, None, now, (me.0, &me.1));
                 let at = self.nodes.len() as u32;
+                if shown.is_some() {
+                    self.turners.push((at as usize, me.0, me.1.clone()));
+                }
                 let mut n = Self::plain(pid, i as u32, None, 0);
                 n.uid = uid;
                 n.style = shown.unwrap_or(target);
@@ -581,6 +612,22 @@ impl<S> Tree<S> {
             }
             self.nodes[i].flow = flow;
         }
+    }
+
+    /// Moves on what moves forever, if nothing else has to change for it. Otherwise, everything needs its style anew.
+    pub fn turn(&mut self, now: f64) -> bool {
+        if self.moving || self.shifting {
+            return false;
+        }
+        let all = std::mem::take(&mut self.turners);
+        for (i, uid, up) in &all {
+            let id = self.nodes[*i].id;
+            let Some(target) = self.keep.get(&id).and_then(|k| k.target.clone()) else { return false };
+            let shown = self.moved(id, &target, None, now, (*uid, up));
+            self.nodes[*i].style = shown.unwrap_or(target);
+        }
+        self.turners = all;
+        !self.moving && !self.shifting
     }
 
     /// Carries out transitions and animations. Returns the style of the moment if it differs from the target.
@@ -631,8 +678,6 @@ impl<S> Tree<S> {
             let t = ((ms(r.start) - r.time.delay) / r.time.ms).clamp(0.0, 1.0);
             s.between(&r.from, &r.to, r.prop, r.time.ease.at(t));
             self.moving = true;
-            self.shifting |=
-                !matches!(r.prop, Prop::Background | Prop::Color | Prop::Opacity | Prop::Shadow | Prop::Visibility);
         }
         if let Some((a, began)) = keep.animation.clone()
             && let Some(frames) = self.sheet.frames.get(&*a.name).cloned()
@@ -642,7 +687,11 @@ impl<S> Tree<S> {
             let over = !a.forever && turn >= 1.0;
             let waiting = gone < 0.0;
             if !over && !(waiting && !a.fill) {
-                self.moving = true;
+                if a.forever {
+                    self.turning = true;
+                } else {
+                    self.moving = true;
+                }
                 let mut t = if a.forever { turn.fract() } else { turn.min(1.0) };
                 if a.alternate && turn as u32 % 2 == 1 {
                     t = 1.0 - t;
@@ -664,7 +713,13 @@ impl<S> Tree<S> {
                 for p in MOVING {
                     if !from.same(&to, p) || !from.same(target, p) {
                         s.between(&from, &to, p, k);
-                        self.shifting |= matches!(p, Prop::Width | Prop::Height | Prop::Margin | Prop::Transform);
+                        // Whatever is turned or made larger still takes up the same room.
+                        let own = |s: &Style| !s.transform.iter().any(|m| matches!(m, Move::Translate(..)));
+                        self.shifting |= match p {
+                            Prop::Background | Prop::Opacity | Prop::Shadow => false,
+                            Prop::Transform => !own(&from) || !own(&to),
+                            _ => true,
+                        };
                     }
                 }
             }

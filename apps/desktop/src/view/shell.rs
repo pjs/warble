@@ -6,14 +6,14 @@
 use warble_ui::{Ask, El, On};
 
 use super::art::{Look, face_with, faces, ic, ic_w, room_face, wave};
-use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, pressed, who, window_buttons, with_key};
-use super::people::{bot_tag, note, open_person, room_items};
+use super::parts::{btn, btn_i, cap, hidden, ib, ib_s, kbd, left_buttons, pressed, who, window_buttons, with_key};
+use super::people::{bot_tag, note, open_person, reached, room_items};
 use super::tags::{Element, button, div, header, i as italic, main, nav, span};
 use super::{chat, settings, setup, streams};
 use crate::app::{App, Item, Net, Open, Os, Popup, Theme, VERSION, View, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
-use crate::model::{Id, ME, Notify};
+use crate::model::{Id, ME};
 use crate::t;
 
 /// Watching a stream is one small icon at the end of the person's line. It turns green while you watch, and shows a
@@ -22,7 +22,7 @@ use crate::t;
 fn watch_button(a: &App, u: &Id) -> Option<El<App>> {
     let s = a.stream(u)?;
     let on = a.watch.contains(u);
-    let name = a.name(u);
+    let name = a.name_here(u);
     let label = if on {
         t!("Stop watching {name}", name = name)
     } else {
@@ -66,18 +66,19 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
     let stream = if p.blocked || me { None } else { p.stream.as_ref() };
     // One icon says why you can't hear someone, and it always sits right after their name.
     let off = if p.blocked {
-        Some("ban")
+        Some(("ban", t!("Blocked")))
     } else if p.lost {
-        Some("wifi-off")
+        Some(("wifi-off", t!("Reconnecting")))
     } else if p.hush {
-        Some("volume-x")
+        Some(("volume-x", t!("Muted for you")))
     } else if deaf {
-        Some("headphone-off")
+        Some(("headphone-off", t!("Deafened")))
     } else if mute {
-        Some("mic-off")
+        Some(("mic-off", t!("Muted")))
     } else {
         None
     };
+    let shares = if me { a.streams() } else { stream.is_some() };
     let talk = a.talking(u);
     let (u1, r1) = (u.clone(), room.clone());
     let (u2, r2) = (u.clone(), room.clone());
@@ -89,18 +90,32 @@ fn voice_person(a: &App, u: &Id, room: &Id, side: &Id) -> El<App> {
         .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
         .kid(face_with(a, u, Look { size: 20.0, room, talk, ..Look::default() }))
         .kid(span("el").css("flex:0 1 auto").kid(name.clone()))
-        .kid(off.map(|i| ic(i, 14.0)))
+        .kid(off.as_ref().map(|(i, _)| ic(i, 14.0)))
+        .kid(off.map(|(_, l)| hidden(l)))
         .kid(bot_tag(a, u, true))
         .kid(note(a, u, true))
         .kid(talk.then(|| speaking(a)))
-        .kid(
-            (me && a.share.is_some())
-                .then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))),
-        )
+        .kid(shares.then(|| hidden(t!("sharing"))))
+        .kid((me && a.streams()).then(|| span("").css("margin-right:2px;display:grid").kid(ic("monitor-up", 14.0))))
         .kid(stream.map(|_| span("").css("width:18px;flex:none")));
     let row =
         div("rw keep").key(u.clone()).css("position:relative").kid(row).kid(stream.and_then(|_| watch_button(a, u)));
     if a.admin(room) || me { row.attr("data-drag", format!("{room}:{u}|{name}")) } else { row }
+}
+
+/// Someone who isn't in voice and watches a stream. That gives them the keys of the call, so they are listed as well.
+fn watcher(a: &App, u: &Id, room: &Id) -> El<App> {
+    let (u1, r1) = (u.clone(), room.clone());
+    let (u2, r2) = (u.clone(), room.clone());
+    let row = button("vp")
+        .cls_if(&**u == ME, "me")
+        .click(move |a, c| open_person(a, c, &u1, Some(&r1), Open { side: true, ..Open::default() }))
+        .menu(move |a, c| open_person(a, c, &u2, Some(&r2), Open::default()))
+        .kid(face_with(a, u, Look { size: 20.0, room, ..Look::default() }))
+        .kid(span("el").css("flex:0 1 auto").kid(a.name_in(u, room)))
+        .kid(ic("eye", 14.0))
+        .kid(span("xs t3").css("flex:none").kid(t!("watching")));
+    div("rw keep").key(format!("watches {u}")).css("position:relative").kid(row)
 }
 
 /// Joining works the same for a room and its side rooms: a click only looks, and Join joins.
@@ -147,10 +162,10 @@ pub fn room(a: &App, id: &Id) -> El<App> {
     let can = !talkers.is_empty();
     let open = a.unfolded(id);
     let (unread, at) = a.unread(id);
-    let quiet = r.notify == Notify::Nothing;
+    let quiet = r.muted;
     let un = (unread > 0 || at > 0 || !r.knocks.is_empty()) && !quiet;
     let none: Id = "".into();
-    let joins = a.net != Net::Off && r.out.is_none() && !a.here(id, "");
+    let joins = a.net != Net::Off && !a.is_closed(id) && !a.here(id, "");
     let over = a.drop.as_ref().filter(|(x, _)| x == id).map(|(_, s)| s.clone());
 
     let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
@@ -160,6 +175,8 @@ pub fn room(a: &App, id: &Id) -> El<App> {
         .cls_if((quiet || r.out.is_some()) && !sel, "mut")
         .cls_if(over.as_deref() == Some(""), "drop")
         .attr("data-room", id.to_string())
+        .attr("id", format!("chat {id}"))
+        .attr_if(sel, "aria-current", "true")
         .click(move |a, c| a.look(&i1, c.now))
         .menu(move |a, c| {
             let items = room_items(a, &i2);
@@ -167,12 +184,16 @@ pub fn room(a: &App, id: &Id) -> El<App> {
         })
         .kid(room_face(a, id, 20.0))
         .kid(span("nm").kid(r.name.clone()))
+        .kid(un.then(|| hidden(t!("New messages"))))
         .kid(
             span("rt row")
                 .css("gap:6px")
                 .kid(quiet.then(|| ic("bell-off", 14.0)))
                 .kid((can && !open).then(|| faces(a, &talkers)))
-                .kid((at > 0).then(|| span("badge").label(t!("{n} mentions", n = at)).kid(cap(at, 99)))),
+                .kid((at > 0).then(|| {
+                    let label = if at == 1 { t!("1 mention") } else { t!("{n} mentions", n = at) };
+                    span("badge").label(label).kid(cap(at, 99))
+                })),
         );
     let arrow = can.then(|| {
         let label = if open { t!("Fold {name}", name = r.name) } else { t!("See who is in {name}", name = r.name) };
@@ -193,10 +214,13 @@ pub fn room(a: &App, id: &Id) -> El<App> {
         .kid(arrow)
         .kid(joins.then(|| join(a, id, &none)));
     let mut kids: Vec<El<App>> = r.channel("").iter().map(|u| voice_person(a, u, id, &none)).collect();
+    if can {
+        kids.extend(r.watchers.iter().map(|u| watcher(a, u, id)));
+    }
     for side in r.sides() {
         let (i4, i5, s5, i6, s6) = (id.clone(), id.clone(), side.clone(), id.clone(), side.clone());
         let more = if a.here(id, side) {
-            ib("ellipsis", t!("Side room menu")).click(move |a, c| {
+            ib("ellipsis", t!("Side room menu")).attr("aria-haspopup", "menu").click(move |a, c| {
                 let items = side_items(a, &i6, &s6);
                 a.items(c, items, Open::default());
             })
@@ -275,14 +299,18 @@ fn dm_row(a: &App, u: &Id) -> El<App> {
     let on_call = a.call.as_ref().is_some_and(|c| c.with == *u);
     let talk = on_call && a.call.as_ref().is_some_and(|c| c.since.is_some()) && a.talking(u);
     let calls = p.on && p.bot.is_none() && !p.asked && a.net != Net::Off && !on_call;
-    let (i1, u2, u3) = (id, u.clone(), u.clone());
+    let (i1, u2, u3) = (id.clone(), u.clone(), u.clone());
     let row = button("nr")
         .cls_if(sel, "sel")
         .cls_if(unread > 0 || at > 0, "un")
+        .attr("id", format!("chat {id}"))
+        .attr_if(sel, "aria-current", "true")
         .click(move |a, _| a.go(&i1))
         .menu(move |a, c| open_person(a, c, &u2, None, Open::default()))
         .kid(face_with(a, u, Look { size: 20.0, presence: !talk && !p.asked, talk, ..Look::default() }))
         .kid(span("nm").css("flex:0 1 auto").kid(p.name.clone()))
+        .kid((!p.asked).then(|| hidden(if p.on { t!("Online") } else { t!("Offline") })))
+        .kid((unread > 0 || at > 0).then(|| hidden(t!("New messages"))))
         .kid(bot_tag(a, u, true))
         .kid(call_off(a, u).map(|(i, l)| span("t2").tip(l).css("display:grid").kid(ic(i, 14.0))))
         .kid(talk.then(|| speaking(a)))
@@ -303,7 +331,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
         let answered = c.since.is_some();
         let p = a.person(&c.with);
         let id = dm(&c.with);
-        let sub = if answered { format!("{}, {} ms", p.how, p.ms) } else { t!("Calling") };
+        let sub = if answered { reached(p) } else { t!("Calling") };
         return Some(
             div("vcard")
                 .kid(
@@ -324,11 +352,14 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
     let v = a.voice.as_ref()?;
     let room = a.room(&v.room)?;
     let rec = a.net != Net::Ok;
-    let lost = room.channel(&v.side).iter().find(|u| a.person(u).lost);
+    let mut lost: Vec<&Id> = room.channel(&v.side).iter().filter(|u| a.person(u).lost).collect();
+    lost.extend(a.missing.iter().filter(|m| !lost.contains(m)).collect::<Vec<_>>());
     let bad = if rec {
         None
-    } else if let Some(u) = lost {
+    } else if let [u] = lost[..] {
         Some(t!("Can’t reach {name}", name = a.name(u)))
+    } else if !lost.is_empty() {
+        Some(t!("Can’t reach {n} people", n = lost.len()))
     } else {
         a.slow.then(|| t!("Slow connection"))
     };
@@ -370,7 +401,7 @@ pub fn voice_card(a: &App) -> Option<El<App>> {
                     .kid(conn),
             )
             .kid(share_button(a))
-            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), "Ctrl+Shift+L"))
+            .kid(with_key(a, hang_up(t!("Leave voice"), t!("Leave")), a.key("Leave voice")))
             .kid(mic_row(a)),
     )
 }
@@ -379,8 +410,11 @@ fn hang_up(label: String, tip: String) -> El<App> {
     button("leave").label(label).tip(tip).kid(ic("phone-off", 16.0)).click(|a, _| a.leave())
 }
 
-/// A blocked mic says so, with the way to fix it right there.
+/// A blocked mic says so, with the way to fix it right there. A missing one only says so.
 fn mic_row(a: &App) -> Option<El<App>> {
+    if a.mics.is_empty() && !a.mic_blocked {
+        return Some(div("shr bad").role("status").kid(span("f1 el").kid(t!("No microphone found"))));
+    }
     a.mic_blocked.then(|| {
         let text = if a.call.is_some() { t!("They can’t hear you") } else { t!("Nobody can hear you") };
         div("shr bad")
@@ -393,13 +427,14 @@ fn mic_row(a: &App) -> Option<El<App>> {
 /// While you share, this button is the whole sign of it: it fills in, its tip names what is shared, and its menu stops it.
 pub fn share_button(a: &App) -> El<App> {
     match &a.share {
-        Some(s) => {
-            pressed(ib("monitor-up", t!("Sharing {title}", title = s.stream.title)), true).cls("live").click(|a, c| {
+        Some(s) => pressed(ib("monitor-up", t!("Sharing {title}", title = s.stream.title)), true)
+            .cls("live")
+            .attr("aria-haspopup", "menu")
+            .click(|a, c| {
                 let items = share_items(a);
                 a.items(c, items, Open { up: true, ..Open::default() });
-            })
-        }
-        None => with_key(a, ib("monitor-up", t!("Share screen")), "Ctrl+Shift+S").click(|a, c| a.open_share(c)),
+            }),
+        None => with_key(a, ib("monitor-up", t!("Share screen")), a.key("Share screen")).click(|a, c| a.open_share(c)),
     }
 }
 
@@ -480,12 +515,17 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
     let muted = a.mute || a.deaf;
     let label = if bad {
         t!("Your mic is blocked")
+    } else if a.mics.is_empty() {
+        t!("No microphone found")
     } else if muted {
         t!("Unmute")
     } else {
         t!("Mute")
     };
-    let mic = ib(if muted || bad { "mic-off" } else { "mic" }, label)
+    // That it is pressed says the rest to a screen reader.
+    let said = if bad || a.mics.is_empty() { label.clone() } else { t!("Mute") };
+    let mic = ib(if muted || bad { "mic-off" } else { "mic" }, said)
+        .tip(label)
         .cls_if(muted || bad, "off")
         .cls_if((muted || bad) && a.talking_muted, "heard")
         .attr("aria-pressed", muted.to_string())
@@ -494,17 +534,17 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             let items = device_items(a, true);
             a.items(c, items, Open::default());
         });
-    let mic = if bad { mic } else { with_key(a, mic, "Ctrl+Shift+M") };
-    let ear =
-        ib(if a.deaf { "headphone-off" } else { "headphones" }, if a.deaf { t!("Undeafen") } else { t!("Deafen") })
-            .cls_if(a.deaf, "off")
-            .attr("aria-pressed", a.deaf.to_string())
-            .click(|a, _| a.toggle_deaf())
-            .menu(|a, c| {
-                let items = device_items(a, false);
-                a.items(c, items, Open::default());
-            });
-    let ear = with_key(a, ear, "Ctrl+Shift+D");
+    let mic = if bad { mic } else { with_key(a, mic, a.key("Mute")) };
+    let ear = ib(if a.deaf { "headphone-off" } else { "headphones" }, t!("Deafen"))
+        .tip(if a.deaf { t!("Undeafen") } else { t!("Deafen") })
+        .cls_if(a.deaf, "off")
+        .attr("aria-pressed", a.deaf.to_string())
+        .click(|a, _| a.toggle_deaf())
+        .menu(|a, c| {
+            let items = device_items(a, false);
+            a.items(c, items, Open::default());
+        });
+    let ear = with_key(a, ear, a.key("Deafen"));
     let gear = with_key(a, ib("settings", t!("Settings")), "Ctrl+,")
         .cls_if(a.view == View::Settings, "on")
         .click(|a, _| if a.view == View::Settings { a.view = View::App } else { a.settings("profile") });
@@ -517,6 +557,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
             .label(t!("{name}, account", name = name))
             .tip(tip)
             .kid(face_with(a, ME, look))
+            .attr("aria-haspopup", "menu")
             .click(|a, c| account(a, c));
         return vec![mic, ear, gear, me];
     }
@@ -526,7 +567,14 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
         .kid((!a.me.note.is_empty()).then(|| span("el xs t3").css("display:block").kid(a.me.note.clone())));
     vec![
         div("mebar")
-            .kid(button("who").attr("id", "account").kid(face_with(a, ME, look)).kid(words).click(|a, c| account(a, c)))
+            .kid(
+                button("who")
+                    .attr("id", "account")
+                    .kid(face_with(a, ME, look))
+                    .kid(words)
+                    .attr("aria-haspopup", "menu")
+                    .click(|a, c| account(a, c)),
+            )
             .kid(mic)
             .kid(ear)
             .kid(gear),
@@ -535,7 +583,7 @@ fn me_bar(a: &App, rail: bool) -> Vec<El<App>> {
 
 fn reminder(a: &App) -> Option<El<App>> {
     let used = !a.rooms.is_empty() || !a.dms.is_empty();
-    (used && !a.code_saved && !a.code_later && a.voice.is_none() && a.call.is_none()).then(|| {
+    (used && a.code_here && !a.code_later && a.voice.is_none() && a.call.is_none()).then(|| {
         div("note")
             .kid(div("b6").kid(t!("Save your recovery code")))
             .kid(
@@ -598,10 +646,13 @@ struct Tile {
 fn tile(a: &App, x: Tile) -> El<App> {
     let sel = a.cur == x.id && a.view == View::App;
     let id = x.id.clone();
+    let new = (x.unread || x.at > 0).then(|| t!("New messages"));
     button("ri")
+        .attr("id", format!("chat {}", x.id))
         .key(x.id)
         .cls_if(sel, "sel")
-        .label(x.name.clone())
+        .attr_if(sel, "aria-current", "true")
+        .label([x.name.clone()].into_iter().chain(new).collect::<Vec<_>>().join(", "))
         .tip(x.name)
         .kid(x.unread.then(|| span("ud")))
         .kid(x.face)
@@ -652,7 +703,7 @@ fn rail(a: &App) -> Vec<El<App>> {
             id: id.clone(),
             face: room_face(a, id, 26.0),
             name: r.name.clone(),
-            unread: (unread > 0 || at > 0) && r.notify != Notify::Nothing,
+            unread: (unread > 0 || at > 0) && !r.muted,
             at,
             voice: !mine && r.talkers().next().is_some(),
         };
@@ -741,7 +792,7 @@ fn rooms(a: &App) -> Vec<El<App>> {
                     .click(|a, c| a.open_search(c, None)),
             );
             let heading = |l: String, plus: String, f: fn(&mut App, &mut warble_ui::Cx)| {
-                div("sb-h").kid(span("f1").kid(l)).kid(ib("plus", plus).click(f))
+                div("sb-h").kid(span("f1").attr("role", "heading").kid(l)).kid(ib("plus", plus).click(f))
             };
             let hint = |l: String| div("t3 sm").css("padding:2px 8px").kid(l);
             let mut list = div("sb-list sc")
@@ -791,6 +842,7 @@ fn live(a: &App, n: usize) -> El<App> {
     };
     let rest = label.trim_start_matches(&n.to_string()).to_owned();
     button("btn s g")
+        .key("live")
         .css_if(a.panel, "background:var(--fill2)")
         .attr("aria-pressed", a.panel.to_string())
         .label(label)
@@ -807,26 +859,32 @@ fn join_top(a: &App, id: &Id, sides: &[Id]) -> El<App> {
     let words = span("jt").kid(first.to_owned()).kid(span("hl").kid(format!(" {rest}")));
     let i = id.clone();
     let b = button("btn s p")
+        .key("join")
         .label(label.clone())
         .tip(label.clone())
         .kid(ic("volume-2", 16.0))
         .kid(words)
         .click(move |a, c| a.ask_join(c, &i, &"".into()));
     if sides.is_empty() {
-        return span("").css("margin-left:4px").kid(b);
+        // Without its words, the button would otherwise stand on the line of a text that isn't there.
+        return span("").key("voice").css("display:flex;margin-left:4px").kid(b);
     }
     let (i, sides) = (id.clone(), sides.to_vec());
-    span("split").css("margin-left:4px").kid(b).kid(
-        button("btn s p").label(t!("Pick a side room")).kid(ic("chevron-down", 14.0)).click(move |a, c| {
-            let name = a.room(&i).map(|r| r.name.clone()).unwrap_or_default();
-            let r = i.clone();
-            let mut items = vec![Item::new(name).face(&i).on(move |a, c| a.ask_join(c, &r, &"".into()))];
-            items.extend(sides.iter().map(|s| {
-                let (r, s) = (i.clone(), s.clone());
-                Item::new(s.to_string()).icon("corner-down-right").on(move |a, c| a.ask_join(c, &r, &s))
-            }));
-            a.items(c, items, Open { right: true, ..Open::default() });
-        }),
+    span("split").key("voice").css("margin-left:4px").kid(b).kid(
+        button("btn s p")
+            .label(t!("Pick a side room"))
+            .attr("aria-haspopup", "menu")
+            .kid(ic("chevron-down", 14.0))
+            .click(move |a, c| {
+                let name = a.room(&i).map(|r| r.name.clone()).unwrap_or_default();
+                let r = i.clone();
+                let mut items = vec![Item::new(name).face(&i).on(move |a, c| a.ask_join(c, &r, &"".into()))];
+                items.extend(sides.iter().map(|s| {
+                    let (r, s) = (i.clone(), s.clone());
+                    Item::new(s.to_string()).icon("corner-down-right").on(move |a, c| a.ask_join(c, &r, &s))
+                }));
+                a.items(c, items, Open { right: true, ..Open::default() });
+            }),
     )
 }
 
@@ -834,6 +892,7 @@ fn title(a: &App, id: &Id) -> El<App> {
     let i = id.clone();
     button("title")
         .attr("id", "title")
+        .attr("aria-haspopup", "menu")
         .kid(room_face(a, id, 20.0))
         .kid(span("el b6").kid(a.room(id).map(|r| r.name.clone()).unwrap_or_default()))
         .kid(ic("chevron-down", 14.0))
@@ -843,6 +902,8 @@ fn title(a: &App, id: &Id) -> El<App> {
         })
 }
 
+/// What comes and goes in here has a name of its own. Without one, a click on a button that moved along at that moment
+/// would get lost.
 fn head(a: &App) -> Vec<El<App>> {
     let plain = |l: String| span("b6").css("padding-left:6px").kid(l);
     match a.view {
@@ -874,11 +935,11 @@ fn head(a: &App) -> Vec<El<App>> {
     }
     let id = a.cur.clone();
     let Some(r) = a.room(&id) else { return Vec::new() };
-    if r.out.is_some() {
+    if a.is_closed(&id) {
         return vec![title(a, &id), span("f1")];
     }
     let mine = a.voice.as_ref().is_some_and(|v| v.room == id);
-    let shown = a.live(&id).len() + usize::from(a.share.is_some() && mine);
+    let shown = a.live(&id).len() + usize::from(a.streams() && mine);
     let n = r.members.len();
     let sides: Vec<Id> = r.sides().cloned().collect();
     let (i1, i2) = (id.clone(), id.clone());
@@ -900,6 +961,7 @@ fn head(a: &App) -> Vec<El<App>> {
     }
     out.push(
         button("btn s g")
+            .key("invite")
             .label(t!("Invite"))
             .tip(t!("Invite"))
             .kid(ic("user-plus", 16.0))
@@ -921,7 +983,7 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             .attr("id", "title")
             .kid(face_with(a, u, Look { size: 20.0, presence: !p.asked, behind: Some("var(--bg)"), ..Look::default() }))
             .kid(span("el b6").kid(p.name.clone()))
-            .kid(p.verified.then(|| span("okt").kid(ic("shield-check", 14.0))))
+            .kid(p.verified.then(|| span("okt").label(t!("Verified")).kid(ic("shield-check", 14.0))))
             .kid(bot_tag(a, u, false))
             .kid(ic("chevron-down", 14.0))
             .click(move |a, c| open_person(a, c, &who, None, Open::default())),
@@ -931,19 +993,19 @@ fn head_dm(a: &App, u: &Id) -> Vec<El<App>> {
             Some(at) => span("num").kid(lasted(a.now - at)),
             None => span("").kid(t!("Calling")),
         }),
-        None if !p.on => Some(span("").kid(t!("Last seen {when}", when = p.seen))),
+        None if !p.on => Some(span("").kid(a.last_seen(u))),
         None => Some(a.note_of(u)).filter(|n| !n.is_empty()).map(|n| span("").kid(n)),
     };
-    out.extend(say.map(|s| span("t3 sm el").css("padding-left:3px").kid(s)));
-    out.push(span("f1"));
+    out.extend(say.map(|s| span("t3 sm el").key("say").css("padding-left:3px").kid(s)));
+    out.push(span("f1").key("rest"));
     if p.on && p.bot.is_none() && !p.asked && a.net != Net::Off {
         if call.is_some() {
-            if a.share.is_some() || p.stream.is_some() {
-                out.push(live(a, usize::from(a.share.is_some()) + usize::from(p.stream.is_some())));
+            if a.streams() || p.stream.is_some() {
+                out.push(live(a, usize::from(a.streams()) + usize::from(p.stream.is_some())));
             }
         } else {
             let who = u.clone();
-            out.push(btn_i("s g", "phone", t!("Call")).click(move |a, c| a.ask_call(c, &who)));
+            out.push(btn_i("s g", "phone", t!("Call")).key("call").click(move |a, c| a.ask_call(c, &who)));
         }
     }
     out
@@ -957,9 +1019,9 @@ pub fn app_items() -> Vec<Item> {
         Item::sep(),
         Item::new(t!("Settings")).icon("settings").key("Ctrl+,").on(|a, _| a.settings("profile")),
         Item::new(t!("Keyboard shortcuts")).icon("keyboard").on(|a, _| a.settings("keys")),
-        Item::new(t!("About Warble")).icon("info").on(|a, _| a.settings("about")),
+        Item::new(t!("About {app}", app = crate::os::NAME)).icon("info").on(|a, _| a.settings("about")),
         Item::sep(),
-        Item::new(t!("Quit Warble")).icon("power").on(|a, c| a.ask(c, Dlg::Quit)),
+        Item::new(t!("Quit {app}", app = crate::os::NAME)).icon("power").on(|a, c| a.ask(c, Dlg::Quit)),
     ]
 }
 
@@ -968,9 +1030,13 @@ fn app_menu(a: &mut App, c: &warble_ui::Cx) {
 }
 
 /// Dragging an empty stretch of the top bar moves the window. A double click makes it larger or smaller.
-fn grip(e: El<App>) -> El<App> {
+pub fn grip(e: El<App>) -> El<App> {
     e.on(On::Down, |_, c| {
-        c.ask(if c.clicks == 2 { Ask::Maximize } else { Ask::MoveWindow });
+        c.ask(match c.clicks {
+            _ if c.right => Ask::WindowMenu,
+            2 => Ask::Maximize,
+            _ => Ask::MoveWindow,
+        });
     })
 }
 
@@ -989,20 +1055,23 @@ pub fn shell(a: &App) -> El<App> {
     let word = if mac || rail {
         None
     } else if setup {
-        Some(span("word").kid("Warble"))
+        Some(span("word").kid(crate::os::NAME))
     } else {
         Some(
             button("word")
                 .attr("id", "app-menu")
                 .label(t!("Warble menu"))
+                .attr("aria-haspopup", "menu")
                 .tip(t!("Menu"))
-                .kid("Warble")
+                .kid(crate::os::NAME)
                 .click(|a, c| app_menu(a, c)),
         )
     };
     // macOS draws its three buttons there.
-    let lights = mac.then(|| div("lights").css("width:81px"));
-    let lead = grip(div("lead")).cls_if(setup, "bare").kid(lights).kid(toggle).kid(word);
+    let lights = mac.then(|| div("lights").attr("id", "window-buttons").css("width:81px"));
+    let left = left_buttons(a, a.maximized);
+    let lead = grip(div("lead")).cls_if(setup, "bare").cls_if(left.is_some(), "wide");
+    let lead = lead.kid(lights).kid(left.map(|e| e.key("left"))).kid(toggle).kid(word);
     let bare = setup || (a.view == View::App && &*a.cur == "home");
     let fill = setup || a.view != View::App || matches!(&*a.cur, "home" | "req");
     let top = grip(div("head"))
@@ -1018,8 +1087,9 @@ pub fn shell(a: &App) -> El<App> {
         let over = a.narrow && !a.rail;
         body = body.kid(side(a)).kid(over.then(|| div("cover").key("cover").on(On::Down, |a, _| a.rail = true)));
         body = match a.view {
-            View::Settings => body.kid(settings::settings(a).key("settings")),
-            View::Room => body.kid(settings::room_settings(a).key("room settings")),
+            // Each page scrolls by itself, so none opens where another one was left.
+            View::Settings => body.kid(settings::settings(a).key(format!("settings {}", a.tab))),
+            View::Room => body.kid(settings::room_settings(a).key(format!("room {} {}", a.room_set, a.room_tab))),
             _ => {
                 let streams = a.panel && (a.one || (a.wide && !a.watch.is_empty()));
                 let inside = match &*a.cur {
@@ -1039,7 +1109,7 @@ pub fn shell(a: &App) -> El<App> {
             }
         };
     }
-    div("win").role("application").label("Warble").kid(header("chrome").kid(lead).kid(top)).kid(body)
+    div("win").role("application").label(crate::os::NAME).kid(header("chrome").kid(lead).kid(top)).kid(body)
 }
 
 /// A waiting update sits in one spot at the bottom of the sidebar, on every page.

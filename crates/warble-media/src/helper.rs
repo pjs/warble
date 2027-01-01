@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use image::codecs::{gif::GifDecoder, jpeg::JpegEncoder, png::PngDecoder, webp::WebPDecoder};
 use image::metadata::Orientation;
@@ -30,7 +31,17 @@ const HUGE: u8 = 1;
 const BROKEN: u8 = 2;
 
 /// Pixels that all frames of a moving picture have together, at the size they are shown at.
-const MOVING: u64 = 120_000_000;
+const MOVING: u64 = if cfg!(fuzzing) { SLOW } else { 120_000_000 };
+
+/// Pixels that all frames have together at their own size. Shown small, a tiny file could otherwise go on for minutes.
+const WORK: u64 = if cfg!(fuzzing) { SLOW } else { 600_000_000 };
+
+/// After this long, a moving picture has to do with the frames that are there. A helper that takes much longer is ended,
+/// and then a slow computer would show nothing at all.
+const LONG: Duration = Duration::from_secs(8);
+
+/// Looking for mistakes with junk data makes everything a hundred times slower.
+const SLOW: u64 = 10_000_000;
 
 /// The way to the app.
 struct Pipe {
@@ -134,6 +145,7 @@ fn work(host: &Host) {
         let r = match job {
             Job::Look { size, fit, most } => look(host, size, fit, most),
             Job::Shrink { size, side } => shrink(host, size, side),
+            Job::Still { size, side, most } => still(host, size, side, most),
             Job::Ask { size } => ask(host, size),
             Job::Play { size, from } => play(host, size, from),
             Job::Bytes(_) => Err(BROKEN),
@@ -168,10 +180,14 @@ pub(crate) fn junk(file: &[u8]) {
             Ok(())
         }
     }
+    if size_of(file).is_ok_and(|(_, w, h, _)| u64::from(w) * u64::from(h) > SLOW / 4) {
+        return;
+    }
     let size = file.len() as u64;
     for job in [
-        Job::Look { size, fit: (400, 300), most: 1 << 22 },
+        Job::Look { size, fit: (400, 300), most: 1 << 20 },
         Job::Shrink { size, side: 64 },
+        Job::Still { size, side: 64, most: 4000 },
         Job::Ask { size },
         Job::Play { size, from: 0 },
         Job::Play { size, from: 1500 },
@@ -210,6 +226,9 @@ fn size_of(b: &[u8]) -> Res<(ImageFormat, u32, u32, Orientation)> {
     let f = format_of(b).ok_or(BROKEN)?;
     let mut d = ImageReader::with_format(Cursor::new(b), f).into_decoder().map_err(broken)?;
     let (w, h) = d.dimensions();
+    if w == 0 || h == 0 {
+        return Err(BROKEN);
+    }
     let way = d.orientation().unwrap_or(Orientation::NoTransforms);
     let turned = matches!(
         way,
@@ -249,7 +268,14 @@ fn frames(b: &[u8], f: ImageFormat, pixels: u64) -> Option<image::Frames<'_>> {
     }
     let c = Cursor::new(b);
     match f {
-        ImageFormat::Gif => Some(GifDecoder::new(c).ok()?.into_frames()),
+        ImageFormat::Gif => {
+            let mut d = GifDecoder::new(c).ok()?;
+            // Each frame says how large it is, too. It takes room beside the picture so far and the one it becomes.
+            let mut limits = image::Limits::no_limits();
+            limits.max_alloc = Some(pixels * 4 * 3 + (256 << 10));
+            d.set_limits(limits).ok()?;
+            Some(d.into_frames())
+        }
         ImageFormat::WebP => {
             let d = WebPDecoder::new(c).ok()?;
             d.has_animation().then(|| d.into_frames())
@@ -274,7 +300,8 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
         let n = u64::from(i.width()) * u64::from(i.height());
         host.say(&Say::Image { width: i.width(), height: i.height(), ms, rgba: i.into_raw() }).map(|()| n)
     };
-    let (mut sent, mut count) = (0, 0);
+    let (mut sent, mut count, mut work) = (0, 0, 0);
+    let began = Instant::now();
     let mut held = None;
     for f in frames(&b, f, pixels).into_iter().flatten().map_while(Result::ok) {
         let (n, by) = f.delay().numer_denom_ms();
@@ -285,7 +312,8 @@ fn look(host: &Host, size: u64, fit: (u32, u32), most: u64) -> Res<()> {
             sent += send(i, ms)?;
             count += 1;
         }
-        if sent > MOVING {
+        work += pixels;
+        if sent > MOVING || work > WORK || began.elapsed() > LONG {
             break;
         }
     }
@@ -309,7 +337,45 @@ fn shrink(host: &Host, size: u64, side: u32) -> Res<()> {
     let i = smaller(i, (side, side));
     let mut png = Cursor::new(vec![]);
     i.write_to(&mut png, ImageFormat::Png).map_err(broken)?;
-    host.say(&Say::Png(png.into_inner()))
+    host.say(&Say::Small(png.into_inner()))
+}
+
+fn still(host: &Host, size: u64, side: u32, most: u32) -> Res<()> {
+    let b = bytes(host, size)?;
+    let (f, w, h, way) = size_of(&b)?;
+    if u64::from(w) * u64::from(h) > crate::MOST_PIXELS * 2 {
+        return Err(HUGE);
+    }
+    let i = first(&b, f, way, crate::MOST_PIXELS * 2)?.into_rgba8();
+    host.say(&Say::Small(light(i, side, most as usize)?))
+}
+
+/// A JPEG that has no more bytes than it may. What doesn't fit gets coarser first, and then smaller.
+fn light(i: RgbaImage, side: u32, most: usize) -> Res<Vec<u8>> {
+    let mut i = smaller(i, (side, side));
+    // A JPEG has no see-through parts, so they become white, like the page the picture is from.
+    for p in i.pixels_mut() {
+        let a = u32::from(p.0[3]);
+        for c in &mut p.0[..3] {
+            *c = ((u32::from(*c) * a + 255 * (255 - a)) / 255) as u8;
+        }
+    }
+    let mut side = side.min(i.width().max(i.height()));
+    loop {
+        let rgb = DynamicImage::ImageRgba8(i.clone()).into_rgb8();
+        for quality in [75, 60, 45] {
+            let mut out = vec![];
+            JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb).map_err(broken)?;
+            if out.len() <= most {
+                return Ok(out);
+            }
+        }
+        side = side * 3 / 4;
+        if side < 16 {
+            return Err(HUGE);
+        }
+        i = smaller(i, (side, side));
+    }
 }
 
 // ---- sound and clips ----
@@ -396,6 +462,11 @@ struct Eyes {
     long: usize,
     /// When the pictures that are still inside the decoder are due.
     times: BTreeMap<u32, ()>,
+    /// By how many seconds decoding has fallen behind the clip.
+    late: f64,
+    last: u32,
+    /// It waits for a picture that needs no earlier one.
+    lost: bool,
 }
 
 const START: [u8; 4] = [0, 0, 0, 1];
@@ -420,7 +491,16 @@ impl Eyes {
                 at += 2 + len;
             }
         }
-        Some(Self { id: t.id, dec: Decoder::new().ok()?, head, long, times: BTreeMap::new() })
+        Some(Self {
+            id: t.id,
+            dec: Decoder::new().ok()?,
+            head,
+            long,
+            times: BTreeMap::new(),
+            late: 0.0,
+            last: 0,
+            lost: false,
+        })
     }
 
     /// The parts of a packet.
@@ -437,6 +517,29 @@ impl Eyes {
     /// Whether decoding may begin with this packet.
     fn is_key(&self, b: &[u8]) -> bool {
         self.parts(b).any(|p| p.first().is_some_and(|t| t & 31 == 5))
+    }
+
+    /// Whether no other picture needs this one.
+    fn is_spare(&self, b: &[u8]) -> bool {
+        self.parts(b).all(|p| p.first().is_some_and(|t| t & 0x60 == 0))
+    }
+
+    /// Like `see`, but leaves out pictures while this computer is too slow for all of them, first the ones that no
+    /// other needs. The sound comes from the same thread, and it must never run dry.
+    fn keep_up(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
+        self.lost = (self.lost || self.late > 0.6) && !self.is_key(b);
+        if self.lost || self.late > 0.1 && self.is_spare(b) {
+            return None;
+        }
+        let began = Instant::now();
+        let p = self.see(b, at);
+        // Handing the picture over takes some time, too.
+        self.late = (self.late + began.elapsed().as_secs_f64() * 1.25).min(1.0);
+        if let Some((at, _)) = &p {
+            let gap = at.saturating_sub(std::mem::replace(&mut self.last, *at));
+            self.late = (self.late - f64::from(gap) / 1000.0).max(0.0);
+        }
+        p
     }
 
     fn see(&mut self, b: &[u8], at: u32) -> Option<(u32, warble_screen::Picture)> {
@@ -525,7 +628,7 @@ impl Film {
             let base = self.from.tracks().iter().find(|t| t.id == p.track_id)?.time_base;
             let at = base.and_then(|b| b.calc_time(p.pts)).map_or(0, millis);
             if let Some(e) = self.eyes.as_mut().filter(|e| e.id == p.track_id) {
-                if let Some((at, p)) = e.see(&p.data, at) {
+                if let Some((at, p)) = e.keep_up(&p.data, at) {
                     return Some(Bit::Seen(at, p));
                 }
             } else if let Some(e) = self.ears.as_mut().filter(|e| e.id == p.track_id) {
@@ -570,12 +673,33 @@ fn ask(host: &Host, size: u64) -> Res<()> {
     let p = best.ok_or(BROKEN)?;
     let (width, height) = if f.size.0 > 0 && f.size.1 > 0 { f.size } else { (p.width, p.height) };
     let i = RgbaImage::from_raw(p.width, p.height, p.rgba().map_err(broken)?).ok_or(BROKEN)?;
-    let i = smaller(i, (640, 640));
-    let mut still = vec![];
-    JpegEncoder::new_with_quality(&mut still, 70)
-        .encode_image(&DynamicImage::ImageRgba8(i).into_rgb8())
-        .map_err(broken)?;
+    let still = light(i, 640, crate::STILL)?;
     host.say(&Say::What { kind: 3, width, height, more: f.ms, still })
+}
+
+/// A picture of a clip, about as large as it shows in the chat, at two pixels for each point.
+fn for_chat(p: &warble_screen::Picture) -> (u32, u32, Vec<u8>) {
+    let by = (p.width / 864).max(p.height / 648).max(1);
+    let (w, h) = ((p.width / by) & !1, (p.height / by) & !1);
+    if by == 1 || w == 0 || h == 0 {
+        return (p.width, p.height, p.planes.concat());
+    }
+    let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+    let (by, area) = (by as usize, by * by);
+    let mut sums = vec![0u32; w as usize];
+    for (plane, (stride, k)) in p.planes.iter().zip(p.strides.iter().zip([1, 2, 2])) {
+        let sums = &mut sums[..(w / k) as usize];
+        for lines in plane.chunks(*stride as usize * by).take((h / k) as usize) {
+            sums.fill(0);
+            for line in lines.chunks(*stride as usize) {
+                for (sum, some) in sums.iter_mut().zip(line.chunks_exact(by)) {
+                    *sum += some.iter().map(|b| u32::from(*b)).sum::<u32>();
+                }
+            }
+            out.extend(sums.iter().map(|s| (s / area) as u8));
+        }
+    }
+    (w, h, out)
 }
 
 fn play(host: &Host, size: u64, from: u32) -> Res<()> {
@@ -589,8 +713,8 @@ fn play(host: &Host, size: u64, from: u32) -> Res<()> {
             // After a jump the decoder has to start at an earlier picture, which nobody needs to see.
             Bit::Seen(at, _) if at + 200 < from => {}
             Bit::Seen(at, p) => {
-                let planes = p.planes.concat();
-                host.say(&Say::Video { at, width: p.width, height: p.height, planes })?;
+                let (width, height, planes) = for_chat(&p);
+                host.say(&Say::Video { at, width, height, planes })?;
             }
             Bit::Heard(at, mut s) => {
                 if !begun {

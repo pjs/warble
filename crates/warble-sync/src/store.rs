@@ -3,9 +3,11 @@
 
 //! The database. Everything Warble remembers is in one file, encrypted with SQLCipher under a key that the system keeps.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,9 @@ use warble_crypto::mls::State;
 use warble_crypto::{Hash, pack, unpack};
 
 use crate::log::{Item, Link, Moment, What, read_body};
-use crate::members::SignedChange;
+use crate::members::{Last, SignedChange};
+use crate::pieces;
+use crate::plain::plain;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -22,6 +26,8 @@ pub enum StoreError {
     Db(#[from] rusqlite::Error),
     #[error("the database holds something this version can't read")]
     Damaged,
+    #[error("the database is from an older test version, and this one can't read it")]
+    Old,
     #[error("the key does not open the database")]
     WrongKey,
 }
@@ -57,7 +63,7 @@ CREATE TABLE file (id BLOB PRIMARY KEY, data BLOB NOT NULL, by BLOB NOT NULL, ro
     size INTEGER NOT NULL, here INTEGER NOT NULL, used INTEGER NOT NULL);
 CREATE TABLE dead (room INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY (room, hash)) WITHOUT ROWID;
 CREATE TABLE draft (room BLOB PRIMARY KEY, text TEXT NOT NULL, re BLOB);
-PRAGMA user_version = 1;
+PRAGMA user_version = 3;
 ";
 
 /// What an operation is, for finding it again quickly.
@@ -87,7 +93,7 @@ impl OpKind {
             | What::React { .. }
             | What::Answer { .. } => Self::About,
             What::Profile(_) => Self::Profile,
-            What::Call { .. } => Self::Call,
+            What::Call { .. } | What::HungUp => Self::Call,
             What::Keep { .. } => Self::Keep,
             What::Sealed { .. } => Self::Sealed,
             _ => Self::Other,
@@ -109,7 +115,7 @@ fn target(w: &What) -> Option<Hash> {
 fn words(w: &What) -> Option<String> {
     let What::Say { text, files, .. } = w else { return None };
     let names = files.iter().map(|f| f.name.as_str());
-    Some(std::iter::once(text.as_str()).chain(names).collect::<Vec<_>>().join("\n").to_lowercase())
+    Some(plain(&std::iter::once(text.as_str()).chain(names).collect::<Vec<_>>().join("\n")))
 }
 
 /// A chain as far as it is here.
@@ -158,7 +164,7 @@ impl Chain {
             if *a == 0 {
                 return None;
             }
-            hi = a - 1;
+            hi = hi.min(a - 1);
         }
         (hi >= self.floor).then_some((self.floor, hi))
     }
@@ -198,6 +204,8 @@ pub struct Stored {
 
 pub struct Store {
     db: Connection,
+    /// When the keys of a room changed last, while the old ones can still be on the disk.
+    keys: Cell<Option<Instant>>,
 }
 
 fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
@@ -210,20 +218,34 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
     Ok((hash(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
 }
 
+/// From when to when the clock was set back.
+const SET_BACK: &str = "set back";
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
+
+/// SQLCipher gets itself ready with the first database. Another one that is opened meanwhile would find it half ready
+/// and fail, so the first one is opened alone.
+fn wake() {
+    static AWAKE: Once = Once::new();
+    AWAKE.call_once(|| drop(Connection::open_in_memory()));
+}
 
 impl Store {
     /// Opens the database, or makes a new one.
     pub fn open(path: &Path, key: &[u8; 32]) -> Result<Self> {
-        Self::ready(Connection::open(path)?, key)
+        wake();
+        // If the program ended in the middle of something, a part is still in another file.
+        let wal = path.with_file_name(format!("{}-wal", path.file_name().unwrap_or_default().display()));
+        let open = std::fs::metadata(wal).is_ok_and(|m| m.len() > 0);
+        Self::ready(Connection::open(path)?, key, open)
     }
 
     /// One that lives in memory only, for tests.
     pub fn in_memory() -> Result<Self> {
-        Self::ready(Connection::open_in_memory()?, &[0; 32])
+        wake();
+        Self::ready(Connection::open_in_memory()?, &[0; 32], false)
     }
 
-    fn ready(db: Connection, key: &[u8; 32]) -> Result<Self> {
+    fn ready(db: Connection, key: &[u8; 32], open: bool) -> Result<Self> {
         let hex = zeroize::Zeroizing::new(format!("x'{}'", warble_crypto::hex(key)));
         // A wrong key is reported to the caller, so SQLCipher needn't print anything.
         let _ = db.pragma_update(None, "cipher_log_level", "NONE");
@@ -236,6 +258,12 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         };
+        // The first test versions signed most things in another form. Nothing is written to what they left here.
+        if version == 1 {
+            // Not even when it is closed, which would otherwise put that part where it belongs.
+            db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, open)?;
+            return Err(StoreError::Old);
+        }
         db.pragma_update(None, "journal_mode", "WAL")?;
         // Each message is on disk before it is sent, so a crash never loses a place in the chain.
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -243,10 +271,38 @@ impl Store {
         db.set_prepared_statement_cache_capacity(100);
         match version {
             0 => db.execute_batch(&format!("BEGIN; {SCHEMA} COMMIT;"))?,
-            1 => {}
+            // Before this one, the keys of each message were kept in another form. An older version can't read them as they
+            // are now, and would lose them, so it isn't to open this any more.
+            2 => db.pragma_update(None, "user_version", 3)?,
+            3 => {}
             _ => return Err(StoreError::Damaged),
         }
-        Ok(Self { db })
+        // It is asked all the time when the next message may show, and with years of them that has to be quick.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS op_shows ON op (shows)")?;
+        let s = Self { db, keys: Cell::new(None) };
+        s.make_plain()?;
+        Ok(s)
+    }
+
+    /// Messages from before the search left out accents are written down anew for it, once.
+    fn make_plain(&self) -> Result<()> {
+        if self.get("plain words")? == Some(true) {
+            return Ok(());
+        }
+        let all = self.db.unchecked_transaction()?;
+        {
+            let mut q = all.prepare("SELECT n, words FROM op WHERE words IS NOT NULL")?;
+            let mut to = all.prepare("UPDATE op SET words = ? WHERE n = ?")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                let was = r.get_ref(1)?.as_str().unwrap_or_default();
+                if !was.is_ascii() {
+                    to.execute(params![plain(was), r.get::<_, i64>(0)?])?;
+                }
+            }
+        }
+        all.commit()?;
+        self.set("plain words", &true)
     }
 
     /// Copies everything into another, empty database.
@@ -255,7 +311,7 @@ impl Store {
             let mut q = self.db.prepare(&format!("SELECT * FROM {t}"))?;
             let n = q.column_count();
             let marks = vec!["?"; n].join(", ");
-            let mut add = other.db.prepare(&format!("INSERT INTO {t} VALUES ({marks})"))?;
+            let mut add = other.db.prepare(&format!("REPLACE INTO {t} VALUES ({marks})"))?;
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
                 let row = (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
@@ -320,6 +376,37 @@ impl Store {
         Ok(here.is_none())
     }
 
+    /// Gives back the room on the disk that isn't needed any more.
+    pub fn shrink(&self) -> Result<()> {
+        Ok(self.db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?)
+    }
+
+    /// Clears away the keys that were used, once no new ones came for this long. The database writes changes into a
+    /// second file first, where what is gone stays until much more was written.
+    pub fn forget(&self, quiet: Duration) -> Result<()> {
+        if self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
+            // If this fails, it is tried again after the same time.
+            self.keys.set(Some(Instant::now()));
+            let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy == 0 {
+                self.keys.set(None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Loses an operation without a trace. Tests use this.
+    pub fn lose(&self, room: i64, h: &Hash) -> Result<()> {
+        self.db.execute("DELETE FROM op WHERE room = ? AND hash = ?", params![room, &h.0[..]])?;
+        Ok(())
+    }
+
+    /// Keeps the database from growing, which is what a full disk does to it. Tests use this.
+    pub fn set_full(&self, full: bool) -> Result<()> {
+        let most: i64 = if full { 1 } else { 0xffff_fffe };
+        Ok(self.db.query_row(&format!("PRAGMA max_page_count = {most}"), [], |_| Ok(()))?)
+    }
+
     /// Notes that no file is here, for a database that came without them.
     pub fn set_files_away(&self) -> Result<()> {
         self.db.execute("UPDATE file SET here = 0", [])?;
@@ -335,9 +422,11 @@ impl Store {
             return f();
         }
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(StoreError::from)?;
-        let r = f();
-        let end = if r.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        self.db.execute_batch(end).map_err(StoreError::from)?;
+        let r = f().and_then(|t| Ok(self.db.execute_batch("COMMIT").map(|()| t).map_err(StoreError::from)?));
+        // The database takes everything back by itself after some failures, but not after all of them.
+        if r.is_err() && !self.db.is_autocommit() {
+            self.db.execute_batch("ROLLBACK").map_err(StoreError::from)?;
+        }
         r
     }
 
@@ -374,7 +463,7 @@ impl Store {
         let mut out = vec![];
         for r in rows {
             let (n, v) = r?;
-            out.push((n[prefix.len()..].to_owned(), unpack(&v)?));
+            out.push((n, unpack(&v)?));
         }
         Ok(out)
     }
@@ -415,37 +504,45 @@ impl Store {
     // ---- who is in a room, and its keys ----
 
     pub fn save_change(&self, room: i64, c: &SignedChange) -> Result<()> {
-        let mut q = self.db.prepare_cached("INSERT OR IGNORE INTO change VALUES (?, ?, ?)")?;
+        // One that couldn't be read here may come again from the others.
+        let mut q = self.db.prepare_cached("REPLACE INTO change VALUES (?, ?, ?)")?;
         q.execute(params![room, &c.id().0[..], pack(c)])?;
         Ok(())
     }
 
-    pub fn changes(&self, room: i64) -> Result<Vec<SignedChange>> {
+    /// The changes of a room, and how many more there are that this version can't read. One of those doesn't take the room
+    /// away: the others still have it, and it stays here for a version that can.
+    pub fn changes(&self, room: i64) -> Result<(Vec<SignedChange>, usize)> {
         let mut q = self.db.prepare_cached("SELECT data FROM change WHERE room = ? ORDER BY rowid")?;
         let rows = q.query_map([room], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|r| Ok(unpack(&r?)?)).collect()
+        let (mut all, mut other) = (vec![], 0);
+        for r in rows {
+            match unpack(&r?) {
+                Ok(c) => all.push(c),
+                Err(_) => other += 1,
+            }
+        }
+        Ok((all, other))
     }
 
     pub fn save_group(&self, room: i64, changes: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
-        for (k, v) in changes {
-            match v {
-                Some(v) => self.db.prepare_cached("REPLACE INTO mls VALUES (?, ?, ?)")?.execute(params![room, k, v])?,
-                None => {
-                    self.db.prepare_cached("DELETE FROM mls WHERE room = ? AND name = ?")?.execute(params![room, k])?
-                }
-            };
-        }
-        Ok(())
+        self.keys.set(Some(Instant::now()));
+        self.together(|| {
+            for (name, value) in changes {
+                pieces::save(&self.db, room, name, value.as_deref())?;
+            }
+            Ok(())
+        })
     }
 
     pub fn clear_group(&self, room: i64) -> Result<()> {
+        self.keys.set(Some(Instant::now()));
         self.db.execute("DELETE FROM mls WHERE room = ?", [room])?;
         Ok(())
     }
 
     pub fn group(&self, room: i64) -> Result<State> {
-        let mut q = self.db.prepare_cached("SELECT name, value FROM mls WHERE room = ?")?;
-        Ok(q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        Ok(pieces::load(&self.db, room)?)
     }
 
     pub fn save_epoch(&self, room: i64, e: &Epoch) -> Result<()> {
@@ -496,9 +593,43 @@ impl Store {
         Ok(())
     }
 
-    /// Commits are kept for a year. The names stay.
-    pub fn drop_commits(&self, before: i64) -> Result<()> {
-        self.db.execute("UPDATE epoch SET bytes = NULL WHERE at < ? AND bytes IS NOT NULL", [before])?;
+    /// Keeps only the epochs on this line, which has the newest first, and the commits of the last ones that together are
+    /// no larger than `most`. Whoever is further behind is welcomed anew.
+    pub fn trim_epochs(&self, room: i64, line: &[Hash], most: usize) -> Result<()> {
+        let mut q = self.db.prepare_cached("SELECT n, name, coalesce(length(bytes), 0) FROM epoch WHERE room = ?")?;
+        let rows = q.query_map([room], |r| Ok((r.get::<_, i64>(0)?, hash(r, 1)?, r.get::<_, usize>(2)?)))?;
+        let mut all: HashMap<Hash, (i64, usize)> = HashMap::new();
+        for r in rows {
+            let (n, name, size) = r?;
+            all.insert(name, (n, size));
+        }
+        self.together(|| {
+            let mut total = 0;
+            for name in line {
+                let Some((n, size)) = all.remove(name) else { continue };
+                total += size;
+                if total > most && size > 0 {
+                    self.db.execute("UPDATE epoch SET bytes = NULL WHERE n = ?", [n])?;
+                }
+            }
+            all.values().try_for_each(|(n, _)| self.db.execute("DELETE FROM epoch WHERE n = ?", [n]).map(|_| ()))?;
+            Ok(())
+        })
+    }
+
+    /// Gives the disk back what this doesn't need any more, if that is most of a large file.
+    pub fn give_back(&self) -> Result<()> {
+        // Some of these come as a text.
+        let number = |v: rusqlite::types::Value| match v {
+            rusqlite::types::Value::Integer(n) => n.try_into().ok(),
+            rusqlite::types::Value::Text(t) => t.parse::<u64>().ok(),
+            _ => None,
+        };
+        let ask = |what: &str| self.db.pragma_query_value(None, what, |r| Ok(number(r.get(0)?).unwrap_or(0)));
+        let (all, free, page) = (ask("page_count")?, ask("freelist_count")?, ask("page_size")?);
+        if free > all / 2 && free * page > 32 << 20 {
+            self.shrink()?;
+        }
         Ok(())
     }
 
@@ -526,6 +657,36 @@ impl Store {
         let mut q = self.db.prepare_cached("SELECT device, data FROM chain WHERE room = ?")?;
         let rows = q.query_map([room], |r| Ok((hash(r, 0)?, r.get::<_, Vec<u8>>(1)?)))?;
         rows.map(|r| r.map_err(StoreError::from).and_then(|(d, c)| Ok((d, unpack(&c)?)))).collect()
+    }
+
+    /// The chains as they really are here, if any claims more or less than that. A write that failed can have left one
+    /// that does, and then nobody would ever be asked for what is missing.
+    pub fn mended(&self, room: i64, chains: &HashMap<Hash, Chain>) -> Result<Vec<(Hash, Chain)>> {
+        let mut q =
+            self.db.prepare_cached("SELECT device, count(DISTINCT place) FROM op WHERE room = ? GROUP BY device")?;
+        let rows = q.query_map([room], |r| Ok((hash(r, 0)?, r.get::<_, i64>(1)?)))?;
+        let here: HashMap<Hash, i64> = rows.collect::<rusqlite::Result<_>>()?;
+        let mut out = vec![];
+        for (d, c) in chains {
+            let claimed: u64 = c.parts.iter().map(|(a, b)| b - a + 1).sum();
+            if here.get(d).copied().unwrap_or(0) as u64 == claimed {
+                continue;
+            }
+            let mut new = Chain { parts: vec![], ..c.clone() };
+            let mut q =
+                self.db.prepare_cached("SELECT DISTINCT place FROM op WHERE room = ? AND device = ? ORDER BY place")?;
+            for p in q.query_map(params![room, &d.0[..]], |r| r.get::<_, u64>(0))? {
+                let p = p?;
+                new.add(p, p);
+            }
+            if new.end() != c.end() {
+                let top = new.end().map(|e| self.at_place(room, d, e)).transpose()?.flatten();
+                (new.top, new.at) = top.map_or((None, Moment::default()), |(h, l)| (Some(h), l.at));
+                new.sig = None;
+            }
+            out.push((*d, new));
+        }
+        Ok(out)
     }
 
     /// Saves an operation. Gives back whether it is new here.
@@ -629,6 +790,47 @@ impl Store {
         Ok(q.query_row([now], |r| r.get(0))?)
     }
 
+    /// What was shown by a moment goes on showing, although the clock was set back since.
+    pub fn keep_shown(&self, was: i64, now: i64) -> Result<()> {
+        self.db.execute("UPDATE op SET shows = ?2 WHERE shows > ?2 AND shows <= ?1", params![was, now])?;
+        // If it was set back by mistake, this is for the moment when it is put right.
+        let old: Option<(i64, i64)> = self.get(SET_BACK)?;
+        self.set(SET_BACK, &old.map_or((was, now), |(a, b)| (was.max(a), now.min(b))))
+    }
+
+    /// The clock was set ahead by this much and is now at `now`. If that undoes how it was set back before, then what came
+    /// or was kept in between didn't show as early as it says.
+    pub fn undo_kept(&self, by: i64, now: i64) -> Result<bool> {
+        let Some((was, from)) = self.get::<(i64, i64)>(SET_BACK)? else { return Ok(false) };
+        if was > now {
+            // It was ahead before it was set back, or this computer was only asleep. Then this only holds for what was
+            // dated by a clock that agrees.
+            let mut q = self.db.prepare_cached(
+                "UPDATE op SET shows = ms WHERE shows >= ?1 AND ms > shows AND ms <= ?2
+                 AND (shows = ?1 OR ms - shows >= ?3 - 600000)",
+            )?;
+            return Ok(q.execute(params![from, now, by])? > 0);
+        }
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET shows = min(ms, shows + ?3) WHERE shows >= ?1 AND shows <= ?2 AND ms > shows",
+        )?;
+        q.execute(params![from, was.max(now - by), by])?;
+        self.unset(SET_BACK)?;
+        Ok(true)
+    }
+
+    /// Shows what waits only because this computer's clock was ahead when it came. What was sent faster than anyone types
+    /// goes on waiting, unless `all` of it may show, and so does what is dated later than `ahead`. That never holds for
+    /// what this device said itself.
+    pub fn show_now(&self, room: i64, me: &Hash, now: i64, ahead: i64, all: bool) -> Result<()> {
+        let mut q = self.db.prepare_cached(
+            "UPDATE op SET shows = ?2 WHERE shows > ?2 AND room = ?1
+             AND (device = ?3 OR ms <= ?4 AND (?5 OR shows <= ms + 60000))",
+        )?;
+        q.execute(params![room, now, &me.0[..], ahead, all])?;
+        Ok(())
+    }
+
     pub fn set_seen(&self, room: i64, hashes: &[Hash]) -> Result<()> {
         let mut q = self.db.prepare_cached("UPDATE op SET seen = 1 WHERE room = ? AND hash = ?")?;
         for h in hashes {
@@ -703,10 +905,25 @@ impl Store {
         r.optional()?.map(|(h, l)| Ok((h, unpack(&l)?))).transpose()
     }
 
-    /// The first place of a chain that is not older than a moment.
-    pub fn first_since(&self, room: i64, device: &Hash, ms: i64) -> Result<Option<u64>> {
-        let mut q = self.db.prepare_cached("SELECT min(place) FROM op WHERE room = ? AND device = ? AND ms >= ?")?;
-        Ok(q.query_row(params![room, &device.0[..], ms], |r| r.get(0))?)
+    /// The first place of a chain, from `lo` on, that is not older than a moment.
+    pub fn first_since(&self, room: i64, device: &Hash, lo: u64, ms: i64) -> Result<Option<u64>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT min(place) FROM op WHERE room = ? AND device = ? AND place >= ? AND ms >= ?")?;
+        Ok(q.query_row(params![room, &device.0[..], lo.min(i64::MAX as u64), ms], |r| r.get(0))?)
+    }
+
+    /// The last places of the chains that hold something from a moment on, up to that.
+    pub fn ends_after(&self, room: i64, ms: i64, most: usize) -> Result<Vec<Last>> {
+        // With each kind named, this only looks at what is that new.
+        let mut q = self.db.prepare_cached(
+            "SELECT device, max(place), hash FROM op WHERE room = ? AND kind IN (0, 1, 2, 3, 4, 5, 6, 7) AND ms >= ?
+             GROUP BY device LIMIT ?",
+        )?;
+        let rows = q.query_map(params![room, ms, most], |r| {
+            Ok(Last { device: hash(r, 0)?, place: r.get(1)?, hash: hash(r, 2)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The messages of some devices in a stretch of time.
@@ -731,7 +948,7 @@ impl Store {
 
     /// Finds messages that hold every one of the words, newest first.
     pub fn search(&self, text: &str, room: Option<i64>, now: i64, most: usize) -> Result<Vec<(i64, Op)>> {
-        let words: Vec<String> = text.to_lowercase().split_whitespace().map(ToOwned::to_owned).collect();
+        let words: Vec<String> = plain(text).split_whitespace().map(ToOwned::to_owned).collect();
         if words.is_empty() {
             return Ok(vec![]);
         }
@@ -755,10 +972,11 @@ impl Store {
     }
 
     /// The newest message of a room.
-    pub fn newest(&self, room: i64) -> Result<Moment> {
-        let mut q =
-            self.db.prepare_cached("SELECT ms, tick FROM op WHERE room = ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
-        let m = q.query_row([room], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
+    pub fn newest(&self, room: i64, most: i64) -> Result<Moment> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT ms, tick FROM op WHERE room = ? AND ms <= ? ORDER BY ms DESC, tick DESC LIMIT 1")?;
+        let m = q.query_row([room, most], |r| Ok(Moment { ms: r.get(0)?, tick: r.get(1)? })).optional()?;
         Ok(m.unwrap_or_default())
     }
 
@@ -841,6 +1059,7 @@ mod tests {
             prev: Hash::ZERO,
             epoch: Hash::ZERO,
             at: Moment { ms, tick: 0 },
+            ahead: 0,
             body: body_hash(&body),
         };
         Item { link, body: Some(Arc::new(body)) }
@@ -901,6 +1120,135 @@ mod tests {
         assert_eq!(s.unseen(r, 5).unwrap().len(), 2);
         s.drop_room(r).unwrap();
         assert!(s.rooms().unwrap().is_empty());
+    }
+
+    #[test]
+    fn accents_dont_matter_in_a_search() {
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        s.save_op(r, &item(0, 10, &What::text("Off to Köln")), 0, false, false).unwrap();
+        let finds = |s: &Store, w: &str| s.search(w, None, 20, 10).unwrap().len();
+        assert_eq!((finds(&s, "koln"), finds(&s, "KÖLN"), finds(&s, "bonn")), (1, 1, 0));
+
+        // One that was written down before accents were left out.
+        s.db.execute("UPDATE op SET words = 'off to köln'", []).unwrap();
+        assert_eq!(finds(&s, "Köln"), 0);
+        s.unset("plain words").unwrap();
+        s.make_plain().unwrap();
+        assert_eq!(finds(&s, "Köln"), 1);
+    }
+
+    #[test]
+    fn nothing_shown_is_hidden_again() {
+        const DAY: i64 = 86_400_000;
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        for (n, at) in [1, 6, 8].iter().enumerate() {
+            assert!(s.save_op(r, &item(n as u64, at * DAY, &What::text("hi")), at * DAY, false, false).unwrap());
+        }
+        let shown = |now: i64| s.unseen(r, now).unwrap().len();
+        assert_eq!((shown(7 * DAY), shown(4 * DAY)), (2, 1));
+        // On the seventh day the clock is set back by three. What is from the eighth still waits for it.
+        s.keep_shown(7 * DAY, 4 * DAY).unwrap();
+        assert_eq!((shown(4 * DAY), shown(7 * DAY), shown(8 * DAY)), (2, 2, 3));
+        // That was a mistake. Meanwhile something came, and then the clock is put right.
+        assert!(s.save_op(r, &item(3, 7 * DAY + 5, &What::text("hi")), 4 * DAY + 10, false, false).unwrap());
+        let shows = || s.unseen(r, i64::MAX).unwrap().iter().map(|o| o.shows).collect::<Vec<_>>();
+        assert_eq!(shows(), [DAY, 4 * DAY, 4 * DAY + 10, 8 * DAY]);
+        assert!(!s.undo_kept(DAY, 5 * DAY).unwrap());
+        assert!(s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
+        assert_eq!(shows(), [DAY, 6 * DAY, 7 * DAY + 5, 8 * DAY]);
+        assert!(!s.undo_kept(3 * DAY, 7 * DAY + 20).unwrap());
+    }
+
+    /// The clock is two days ahead, then two days behind, and then it is right.
+    #[test]
+    fn a_clock_that_was_wrong_twice_leaves_no_wrong_times() {
+        const DAY: i64 = 86_400_000;
+        let s = Store::in_memory().unwrap();
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let add = |n: u64, at: i64, shows: i64| {
+            assert!(s.save_op(r, &item(n, at, &What::text("hi")), shows, false, false).unwrap());
+        };
+        let shows = || s.unseen(r, i64::MAX).unwrap().iter().map(|o| o.shows).collect::<Vec<_>>();
+        add(0, 9 * DAY, 9 * DAY);
+        add(1, 10 * DAY, 10 * DAY);
+        // This one was written here, while the clock said it was the twelfth day.
+        add(2, 12 * DAY + 5, 12 * DAY + 5);
+        s.keep_shown(12 * DAY + 10, 8 * DAY).unwrap();
+        assert_eq!(shows(), [8 * DAY; 3]);
+        add(3, 10 * DAY + 20, 8 * DAY + 10);
+        assert!(s.undo_kept(2 * DAY, 10 * DAY + 30).unwrap());
+        assert_eq!(shows(), [9 * DAY, 10 * DAY, 10 * DAY + 20, 8 * DAY]);
+        // A computer that was only asleep looks the same. What came late keeps the time when it came.
+        add(4, 10 * DAY + 3_600_000, 10 * DAY + 40);
+        assert!(!s.undo_kept(DAY / 3, 10 * DAY + 50 + DAY / 3).unwrap());
+    }
+
+    #[test]
+    fn what_an_old_version_left_stays_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("warble-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        s.db.pragma_update(None, "user_version", 1).unwrap();
+        drop(s);
+        let was = std::fs::read(&path).unwrap();
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Old)));
+        assert!(matches!(Store::open(&path, &[8; 32]), Err(StoreError::WrongKey)));
+        assert!(std::fs::read(&path).unwrap() == was, "nothing was written");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // It ended in the middle of something, so a part is still in another file.
+        let s = Store::open(&dir.join("b.db"), &[7; 32]).unwrap();
+        s.db.pragma_update(None, "user_version", 1).unwrap();
+        let wal = dir.join("a.db-wal");
+        std::fs::copy(dir.join("b.db"), &path).unwrap();
+        std::fs::copy(dir.join("b.db-wal"), &wal).unwrap();
+        let was = [&path, &wal].map(|f| std::fs::read(f).unwrap());
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Old)));
+        assert!([&path, &wal].map(|f| std::fs::read(f).unwrap()) == was, "it isn't tidied up either");
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn older_versions_can_tell_that_this_is_newer() {
+        let path = std::env::temp_dir().join(format!("warble-newer-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let version = |s: &Store| s.db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap();
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!(version(&s), 3);
+        s.set("a", &5u8).unwrap();
+        s.db.pragma_update(None, "user_version", 2).unwrap();
+        drop(s);
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        assert_eq!((version(&s), s.get::<u8>("a").unwrap()), (3, Some(5)));
+        s.db.pragma_update(None, "user_version", 4).unwrap();
+        drop(s);
+        assert!(matches!(Store::open(&path, &[7; 32]), Err(StoreError::Damaged)));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_large_file_gets_small_again() {
+        let dir = std::env::temp_dir().join(format!("warble-large-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        let _ = std::fs::remove_file(&path);
+        let size = || std::fs::metadata(&path).unwrap().len();
+        let s = Store::open(&path, &[7; 32]).unwrap();
+        s.together(|| (0..40).try_for_each(|n| s.set(&format!("n {n}"), &vec![0u8; 1 << 20]))).unwrap();
+        s.give_back().unwrap();
+        let full = size();
+        assert!(full > 40 << 20, "nothing is taken out of a file that is full: {full}");
+        s.together(|| (1..40).try_for_each(|n| s.unset(&format!("n {n}")))).unwrap();
+        s.give_back().unwrap();
+        assert!(size() < 3 << 20, "{full} became {}", size());
+        assert_eq!(s.get::<Vec<u8>>("n 0").unwrap().unwrap().len(), 1 << 20);
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

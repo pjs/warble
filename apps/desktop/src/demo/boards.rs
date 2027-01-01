@@ -6,9 +6,11 @@
 use warble_ui::Cx;
 
 use super::{INVITE, NOW, OLD_INVITE, at, backup, friday, ids, knock, notice, rush, say, scene, stream};
-use crate::app::{App, Call, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
+use crate::app::{App, Call, ClockOff, Form, Grid, Net, Os, Pop, Share, Theme, View, Waiting, act};
 use crate::dialog::{Dlg, Door, Find, NewBot, Scan, Search};
-use crate::model::{Art, Att, Choice, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Wait};
+use crate::model::{
+    Art, Att, Buttons, Choice, Have, Id, ME, Msg, MyBot, Notice, Pending, Person, Role, Room, Source, Tube, Wait,
+};
 use crate::view::setup::Step;
 
 /// What to do once the first picture is there.
@@ -32,6 +34,7 @@ pub const ALL: &[&str] = &[
     "person",
     "pblocked",
     "people",
+    "crowd",
     "roommenu",
     "account",
     "status",
@@ -54,6 +57,8 @@ pub const ALL: &[&str] = &[
     "macrail",
     "linux",
     "linuxrail",
+    "linuxclose",
+    "linuxleft",
     "live",
     "watch",
     "two",
@@ -73,8 +78,10 @@ pub const ALL: &[&str] = &[
     "msgmenu",
     "files",
     "video",
+    "youtube",
     "format",
     "image",
+    "imgaway",
     "drop",
     "roomwait",
     "late",
@@ -91,6 +98,7 @@ pub const ALL: &[&str] = &[
     "del",
     "dm",
     "ring",
+    "ringgame",
     "incall",
     "noans",
     "missed",
@@ -108,6 +116,8 @@ pub const ALL: &[&str] = &[
     "fresh",
     "join",
     "joinas",
+    "joinlate",
+    "joinbig",
     "waitadm",
     "waitmem",
     "waitlong",
@@ -134,6 +144,7 @@ pub const ALL: &[&str] = &[
     "leaveroom",
     "offer",
     "out",
+    "toonew",
     "sprofile",
     "sdevices",
     "srecovery",
@@ -143,6 +154,7 @@ pub const ALL: &[&str] = &[
     "showdigits",
     "lock",
     "svoice",
+    "smicquiet",
     "sptt",
     "sshare",
     "skeys",
@@ -153,6 +165,7 @@ pub const ALL: &[&str] = &[
     "stale",
     "schats",
     "sconn",
+    "lanblocked",
     "sabout",
     "recovery",
     "recheck",
@@ -161,6 +174,7 @@ pub const ALL: &[&str] = &[
     "export",
     "import",
     "first",
+    "shut",
     "name",
     "mic",
     "stay",
@@ -170,8 +184,11 @@ pub const ALL: &[&str] = &[
     "backfile",
     "words",
     "linkwords",
+    "linkstay",
     "backhome",
     "quit",
+    "quitfile",
+    "watchers",
     "botask",
     "botyou",
     "botshut",
@@ -251,7 +268,8 @@ fn more(a: &mut App, chat: &str, l: Vec<Msg>) {
 }
 
 fn mine(a: &mut App) {
-    a.share = Some(Share { stream: stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]) });
+    let stream = stream("The Lantern Coast", "sea", "Auto", true, &["alice", "bob"]);
+    a.share = Some(Share { stream, asking: false });
 }
 
 fn members(a: &mut App, room: &str, who: &[&str]) {
@@ -351,6 +369,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "friendnote" => then = Some(Click("Dave")),
         "people" => then = Some(Click("[id=members]")),
+        "crowd" => {
+            for n in 1..=28 {
+                let id = format!("guest{n}");
+                (a.edit(&id).name, a.edit(&id).on) = (format!("Guest {n}"), true);
+                members(a, "owls", &[&id]);
+            }
+            then = Some(Click("[id=members]"));
+        }
         "conn" => then = Some(Click("[data-conn=1]")),
         "roommenu" => then = Some(Click("[id=title]")),
         "account" => then = Some(Click("[id=account]")),
@@ -391,7 +417,9 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "deaf" => a.deaf = true,
         "micbad" => a.mic_blocked = true,
         "unplug" => {
-            a.unplugged("Headset (Arctis Nova)", true);
+            a.instead[0] = a.speakers.iter().find(|s| *s != "Headset (Arctis Nova)").cloned().unwrap_or_default();
+            let mic = a.device_name(true);
+            a.unplugged("Headset (Arctis Nova)", &mic, true);
         }
         "recon" => a.net = Net::Reconnecting,
         "nopath" => {
@@ -403,7 +431,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             }
             a.edit("bob").stream = None;
             a.edit("erin").stream = None;
-            a.edit("frank").lost = true;
+            let frank = a.edit("frank");
+            (frank.lost, frank.how) = (true, String::new());
             then = Some(Click("[data-conn=1]"));
         }
         "slow" => {
@@ -438,6 +467,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.os = Os::Linux;
             a.rail = name == "linuxrail";
         }
+        "linuxclose" | "linuxleft" => {
+            a.os = Os::Linux;
+            a.buttons = Buttons::read(if name == "linuxclose" { "appmenu:close" } else { "close,minimize,maximize:" });
+        }
         "live" => a.panel = true,
         "watch" => {
             a.panel = true;
@@ -454,7 +487,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "popped" => {
             a.watch = ids(&["bob"]);
-            a.pops = vec![("bob".into(), Pop { opacity: 100, through: false })];
+            a.pops = vec![("bob".into(), Pop { opacity: 100, through: false, place: 0 })];
         }
         "grid" => grid(a, None),
         "focus" => grid(a, Some("bob")),
@@ -500,6 +533,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             open(a, "build");
             unread(a, &[("dice", 1, 2), ("@alice", 1, 1)]);
         }
+        "youtube" => {
+            open(a, "dice");
+            a.tube = Some(Tube { chat: "dice".into(), key: ("d2".into(), 0), ready: true, full: false });
+        }
         "video" => {
             open(a, "dice");
             unread(a, &[("build", 1, 0), ("@alice", 1, 1)]);
@@ -517,6 +554,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.sel = true;
         }
         "image" => show(a, Dlg::Image { chat: owls, msg: "o9".into(), at: 0 }),
+        "imgaway" => {
+            for m in &mut a.chat_mut(&owls).msgs {
+                if let Some(Att::Picture(f)) = m.files.first_mut() {
+                    (f.picture, f.have) = (None, Have::There);
+                }
+            }
+        }
         "drop" => a.files_over = true,
         "roomwait" => {
             open(a, "build");
@@ -565,11 +609,15 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 Notice::Reset { who: who("grace") },
                 Notice::Removed { who: ids(&["victor"]), by: ME.into(), cleared: true, link: false },
                 Notice::Owner { who: ME.into() },
+                Notice::Overruled { who: ids(&["heidi", "victor"]), by: who("dave"), role: false },
+                Notice::TwoWays { who: who("walter") },
             ];
             l.extend(all.into_iter().enumerate().map(|(i, n)| notice(&format!("s{i}"), at(0, 18, 1 + i as i64), n)));
             l.extend(end);
         }
-        "clock" => a.clock_off = Some("12 minutes".into()),
+        "clock" => {
+            a.clock_off = Some(ClockOff { by: crate::when::whole_days(2 * 86_400_000), ahead: true, sure: true })
+        }
         "old" => a.chat_mut("owls").old = Some("dave".into()),
         "search" => show(a, Dlg::Search(Search::default())),
         "find" => show(a, Dlg::Search(Search { text: "the".into(), ..Search::default() })),
@@ -585,7 +633,8 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             unread(a, &[("build", 1, 0), ("dice", 1, 2)]);
         }
         "dmwait" => open(a, "@grace"),
-        "ring" => {
+        "ring" | "ringgame" => {
+            a.over_game = name == "ringgame";
             gone(a, &["alice"]);
             a.ringing = Some("alice".into());
         }
@@ -612,6 +661,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "newdm" => show(a, Dlg::new_dm()),
         "mylink" => show(a, Dlg::MyLink { ask: false }),
         "request" => open(a, "req"),
+        "requestname" => {
+            open(a, "req");
+            a.people.get_mut("eve").expect("she asks").name = "B0b".into();
+        }
         "requests" | "requestone" => {
             open(a, "req");
             a.requests = ids(&["wendy", "eve", "mallory"]);
@@ -647,9 +700,20 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.link_wrong = Some("This invite ran out on December 4. Ask Bob for a new one.".into());
             show(a, d);
         }
-        "joinas" | "turnedoff" => {
+        "joinas" | "joinlate" | "joinbig" | "turnedoff" => {
             let door = Door { link: INVITE.into(), room: "Thursday squad".into(), by: "Bob".into(), ..Door::default() };
-            let step = if name == "turnedoff" { 2 } else { 0 };
+            let looks = ["joinlate", "joinbig"].contains(&name);
+            let step = if name == "turnedoff" { 2 } else { u8::from(looks) };
+            a.waiting = looks.then(|| Waiting {
+                room: "Thursday squad".into(),
+                art: Art::Letter,
+                names: Vec::new(),
+                admin: false,
+                since: None,
+                strange: false,
+                late: if name == "joinbig" { f64::INFINITY } else { 0.0 },
+                got: (name == "joinbig").then_some(40),
+            });
             show(a, Dlg::JoinAs { door, name: "Carol".into(), face: a.my_face.clone(), step });
         }
         "waitadm" | "waitmem" | "waitlong" => {
@@ -659,7 +723,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 art: Art::Letter,
                 names,
                 admin: name == "waitadm",
-                long: name == "waitlong",
+                since: (name == "waitlong").then_some(a.clock - 90_000_000),
+                strange: false,
+                late: f64::INFINITY,
+                got: None,
             });
             a.ask_waiting(c);
         }
@@ -705,6 +772,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 r.members.retain(|(u, _)| &**u != "frank");
             }
             gone(a, &["frank"]);
+            a.invites.remove("owls");
             old(a);
             let n = Notice::Removed { who: ids(&["frank"]), by: "alice".into(), cleared: false, link: true };
             more(a, "owls", vec![notice("rmw", at(0, 20, 58), n)]);
@@ -725,7 +793,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             more(a, "owls", l);
         }
         "leaveown" => show(a, Dlg::LeaveOwn { room: owls }),
-        "hand" => show(a, Dlg::Hand { room: owls, who: None, words: None }),
+        "hand" => show(a, Dlg::Hand { room: owls, who: None, words: None, bad: false }),
         "leaveroom" => {
             open(a, "build");
             show(a, Dlg::leave(&"build".into()));
@@ -745,6 +813,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 r.out = Some("judy".into());
             }
         }
+        "toonew" => {
+            open(a, "build");
+            place(a, "build", "", &[]);
+            a.chat_mut("build").moved = true;
+        }
         "sprofile" => settings(a, "profile"),
         "sdevices" => settings(a, "devices"),
         "srecovery" => settings(a, "recovery"),
@@ -760,6 +833,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "slook" => settings(a, "look"),
         "svoice" => settings(a, "voice"),
+        "smicquiet" => {
+            settings(a, "voice");
+            (a.mic_test, a.mic_since) = (Some(0.02), a.now - 6.0);
+        }
         "sptt" => {
             settings(a, "voice");
             a.prefs.push = true;
@@ -769,6 +846,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "snotif" => settings(a, "notify"),
         "schats" => settings(a, "chats"),
         "sconn" => settings(a, "connection"),
+        "lanblocked" => {
+            (a.os, a.lan_blocked) = (Os::Mac, true);
+            settings(a, "connection");
+        }
         "sabout" => settings(a, "about"),
         "linuxkeys" => {
             a.os = Os::Linux;
@@ -796,7 +877,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "helper" => {
             a.prefs.push = true;
-            show(a, Dlg::TalkHelper { game: Some("Hollow Crown".into()) });
+            show(a, Dlg::TalkHelper { game: Some((Some("Hollow Crown".into()), String::new())) });
         }
         "recovery" | "recheck" | "lockit" => {
             settings(a, "recovery");
@@ -819,7 +900,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "export" => {
             settings(a, "recovery");
-            show(a, Dlg::export());
+            show(a, Dlg::Export { history: true, pass: None, see: false });
         }
         "import" => {
             settings(a, "recovery");
@@ -827,6 +908,11 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new(), bad: false });
         }
         "first" => setup(a, Step::Start),
+        "shut" => {
+            setup(a, Step::Shut);
+            let why = "Nothing was deleted. Check that Warble may write to ~/.local/share/warble, then try again.";
+            a.filled.wrong = Some(why.into());
+        }
         "name" => {
             setup(a, Step::Name);
             a.filled.name = "Carol".into();
@@ -836,6 +922,10 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "back" => setup(a, Step::Back),
         "words" => setup(a, Step::Code),
         "linkwords" => setup(a, Step::Words),
+        "linkstay" => {
+            setup(a, Step::Reach);
+            a.filled.linked = true;
+        }
         "backfile" => {
             setup(a, Step::Backup);
             a.filled.backup = Some(backup());
@@ -847,6 +937,16 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
             a.code_saved = true;
         }
         "quit" => show(a, Dlg::Quit),
+        "quitfile" => {
+            a.giving = true;
+            show(a, Dlg::Quit);
+        }
+        "watchers" => {
+            a.voice = None;
+            let r = a.room_mut("owls").expect("it is there");
+            r.voice.iter_mut().for_each(|(_, l)| l.retain(|u| &**u != ME));
+            r.watchers = vec!["grace".into(), ME.into()];
+        }
         "botask" | "botshut" => {
             old(a);
             let mut q = rush();
@@ -873,6 +973,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                 values: vec!["Pap".into(), "60".into()],
                 focus: Some(0),
                 hi: 0,
+                done: false,
             });
         }
         "botplay" => {

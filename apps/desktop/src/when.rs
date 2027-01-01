@@ -75,12 +75,6 @@ pub fn file_day(ms: i64) -> String {
     format!("{:04}-{:02}-{:02}", z.year(), z.month(), z.day())
 }
 
-/// A moment the way files are named, such as `2026-12-28 20.12.05`.
-pub fn file_name(ms: i64) -> String {
-    let z = at(ms);
-    format!("{} {:02}.{:02}.{:02}", file_day(ms), z.hour(), z.minute(), z.second())
-}
-
 /// The time of day without its half, for tight places.
 pub fn short(ms: i64) -> String {
     let t = clock(ms);
@@ -241,10 +235,20 @@ pub fn lasted(seconds: f64) -> String {
     }
 }
 
+/// A long time in whole days, but at least one.
+pub fn whole_days(ms: u64) -> String {
+    match (ms + 43_200_000) / 86_400_000 {
+        0 | 1 => t!("a day"),
+        n => t!("{n} days", n = n),
+    }
+}
+
 /// How big a file is.
 pub fn size(bytes: u64) -> String {
     let b = bytes as f64;
-    if b < 1e6 {
+    if bytes == 0 {
+        "0 KB".into()
+    } else if b < 1e6 {
         format!("{} KB", (b / 1e3).round().max(1.0))
     } else if b < 1e9 {
         let m = b / 1e6;

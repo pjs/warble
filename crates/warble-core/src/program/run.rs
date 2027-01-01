@@ -5,7 +5,7 @@
 //!
 //! This part knows nothing about rooms, so that a bot can also run in a pretend one.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -79,7 +79,8 @@ impl Toml {
 }
 
 pub fn read_toml(dir: &Path) -> Result<Toml, String> {
-    let s = std::fs::read_to_string(dir.join(FILE)).map_err(|e| format!("bot.toml can't be read: {e}"))?;
+    let s = std::fs::read_to_string(dir.join(FILE))
+        .map_err(|e| format!("{} can't be read: {e}", dir.join(FILE).display()))?;
     parse_toml(&s)
 }
 
@@ -155,6 +156,26 @@ fn find(name: &str, dir: &Path, places: &[PathBuf]) -> Option<PathBuf> {
     places.iter().find_map(|p| near(p))
 }
 
+/// Whether this only points to the Microsoft Store. Windows puts a python.exe like that where Python isn't installed.
+#[cfg(windows)]
+fn is_shop_sign(p: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    p.parent().is_some_and(|d| d.ends_with("Microsoft\\WindowsApps"))
+        && !std::process::Command::new(p)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn is_shop_sign(_: &Path) -> bool {
+    false
+}
+
 /// The program to run, and what goes in front of its other words.
 fn program(name: &str, dir: &Path) -> Result<PathBuf, String> {
     let places = places();
@@ -162,7 +183,7 @@ fn program(name: &str, dir: &Path) -> Result<PathBuf, String> {
         let own = if cfg!(windows) { "Scripts\\python.exe" } else { "bin/python" };
         let own = [".venv", "venv"].iter().map(|v| dir.join(v).join(own)).find(|p| p.is_file());
         let names: &[&str] = if cfg!(windows) { &["py", "python", "python3"] } else { &["python3", "python"] };
-        let any = || names.iter().find_map(|n| find(n, dir, &places));
+        let any = || names.iter().find_map(|n| find(n, dir, &places).filter(|p| !is_shop_sign(p)));
         return own.or_else(any).ok_or_else(|| {
             "Python isn't installed here. Get it from python.org, then turn the bot on again.".to_owned()
         });
@@ -192,6 +213,8 @@ pub struct Asked {
 #[derive(Debug)]
 pub enum News {
     Did(Box<Asked>),
+    /// It asked for something nobody can read: the number, if there is one, and why.
+    Unread(Option<i64>, String),
     /// Something for the log.
     Line(String),
     /// It ended, and how.
@@ -235,7 +258,8 @@ struct Running {
     counts: Arc<AtomicBool>,
     /// Dropping it asks the program to stop.
     stop: Option<oneshot::Sender<()>>,
-    over: tokio::task::JoinHandle<()>,
+    /// It ended, and whether that went well.
+    over: tokio::task::JoinHandle<bool>,
 }
 
 /// The program of one bot.
@@ -257,6 +281,8 @@ pub struct Program {
     again: Option<Instant>,
     /// What its files looked like when it was started, and at the last look.
     files: (u64, u64),
+    /// Files in its folder that it saved itself, which are no reason to start it again.
+    saved: HashSet<PathBuf>,
 }
 
 impl Program {
@@ -277,6 +303,7 @@ impl Program {
             crashes: 0,
             again: None,
             files: (0, 0),
+            saved: HashSet::new(),
         };
         p.launch();
         p
@@ -286,7 +313,7 @@ impl Program {
         self.again = None;
         self.ready = false;
         self.broken = None;
-        let now = look(&self.dir);
+        let now = look(&self.dir, &self.saved);
         self.files = (now, now);
         self.started = Instant::now();
         let started = read_toml(&self.dir).and_then(|t| {
@@ -309,6 +336,12 @@ impl Program {
 
     pub fn is_ready(&self) -> bool {
         self.ready
+    }
+
+    /// Why it can't answer right now: it is broken, or it crashed and isn't back yet.
+    pub fn trouble(&self) -> Option<String> {
+        let back = self.crashes == 0 || self.ready;
+        self.broken.clone().or_else(|| (!back).then(|| "It crashed and is starting again. Its log says why.".into()))
     }
 
     pub fn pipe(&self) -> Option<Pipe> {
@@ -370,7 +403,7 @@ impl Program {
             self.launch();
             return Some("Starting again");
         }
-        let now = look(&self.dir);
+        let now = look(&self.dir, &self.saved);
         let before = std::mem::replace(&mut self.files.1, now);
         // Whoever saves several files at once is given a moment for it.
         if now != self.files.0 && now == before {
@@ -378,6 +411,16 @@ impl Program {
             return Some("Its files changed, so it starts again");
         }
         None
+    }
+
+    /// Notes a new file that was saved because the program asked for it.
+    pub fn saved(&mut self, path: &Path) {
+        // The program may have written the way there in another form.
+        if let (Ok(dir), Ok(path)) = (self.dir.canonicalize(), path.canonicalize())
+            && let Ok(p) = path.strip_prefix(dir)
+        {
+            self.saved.insert(p.to_owned());
+        }
     }
 
     pub fn restart(&mut self) {
@@ -388,23 +431,25 @@ impl Program {
         self.launch();
     }
 
-    pub async fn stop(mut self) {
-        if let Some(r) = self.running.take() {
-            end(r).await;
+    /// Gives whether the program had nothing to complain about in the end.
+    pub async fn stop(mut self) -> bool {
+        match self.running.take() {
+            Some(r) => end(r).await,
+            None => true,
         }
     }
 }
 
 /// Asks the program to end, and waits for it.
-async fn end(mut r: Running) {
+async fn end(mut r: Running) -> bool {
     r.counts.store(false, Ordering::Relaxed);
     r.pipe.line(write(&Event::Stop(StopEvent {})));
     r.stop.take();
-    let _ = r.over.await;
+    r.over.await.unwrap_or(false)
 }
 
-/// A number that changes when a file of the bot does.
-fn look(dir: &Path) -> u64 {
+/// A number that changes when a file of the bot does, apart from those it saved itself.
+fn look(dir: &Path, saved: &HashSet<PathBuf>) -> u64 {
     const NOT: [&str; 6] = [DATA, "target", "node_modules", "__pycache__", "venv", "Cargo.lock"];
     let mut hash = DefaultHasher::new();
     let mut left = 3000;
@@ -419,6 +464,9 @@ fn look(dir: &Path) -> u64 {
                 continue;
             }
             left -= 1;
+            if e.path().strip_prefix(dir).is_ok_and(|p| saved.contains(p)) {
+                continue;
+            }
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() {
                 dirs.push(e.path());
@@ -488,10 +536,12 @@ fn spawn(dir: &Path, t: &Toml, tell: Tell, counts: Arc<AtomicBool>) -> Result<Ru
                     Ok(s) => s.code().map_or_else(|| "The program crashed.".into(), |c| format!("The program crashed with code {c}.")),
                     Err(e) => format!("The program is gone: {e}."),
                 }));
+                false
             }
             _ = stopped => {
-                let _ = tokio::time::timeout(GRACE, child.wait()).await;
+                let s = tokio::time::timeout(GRACE, child.wait()).await;
                 kill(&mut child, id).await;
+                !matches!(s, Ok(Ok(s)) if s.code().is_some_and(|c| c != 0))
             }
         }
     });
@@ -529,6 +579,8 @@ async fn read(mut from: impl tokio::io::AsyncBufRead + Unpin, tell: Tell, speaks
                 Err(e) => {
                     let start: String = s.chars().take(200).collect();
                     tell(News::Line(format!("Warble doesn't understand this: {start} ({e})")));
+                    let n = serde_json::from_str::<serde_json::Value>(s).ok().and_then(|v| v.get("n")?.as_i64());
+                    tell(News::Unread(n, format!("Warble doesn't understand it: {e}")));
                 }
             }
         } else if !s.is_empty() {
@@ -621,6 +673,26 @@ mod tests {
         assert_eq!(w("python bot.py"), ["python", "bot.py"]);
         assert_eq!(w(" node  'my bot.js' \"\" "), ["node", "my bot.js", ""]);
         assert!(w("  ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_changes_by_others_start_it_again() {
+        let dir = std::env::temp_dir().join(format!("warble-look-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("maps")).unwrap();
+        // It can't run, but its files are looked after all the same.
+        std::fs::write(dir.join(FILE), "name = \"Dice\"\nrun = \"no-such-program\"\n").unwrap();
+        let mut p = Program::start(&dir, &dir.join(DATA), Arc::new(|_| {}));
+        assert_eq!((p.tick(), p.tick()), (None, None));
+        for name in ["here.txt", "maps/../maps/b.txt"] {
+            std::fs::write(dir.join(name), "abc").unwrap();
+            p.saved(&dir.join(name));
+            assert_eq!((p.tick(), p.tick(), p.tick()), (None, None, None), "it saved {name} itself");
+        }
+        std::fs::write(dir.join("bot.py"), "print()").unwrap();
+        assert_eq!(p.tick(), None, "there may be more to come");
+        assert!(p.tick().is_some());
+        assert_eq!((p.tick(), p.tick()), (None, None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

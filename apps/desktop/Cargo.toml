@@ -20,6 +20,11 @@ path = "src/bin/pictures.rs"
 required-features = ["demo"]
 
 [[bin]]
+name = "look"
+path = "src/bin/look.rs"
+required-features = ["demo"]
+
+[[bin]]
 name = "warble-console"
 path = "src/bin/console.rs"
 
@@ -42,11 +47,13 @@ nokhwa = { version = "0.10", default-features = false, features = ["input-native
 qrcodegen = "1.8"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rfd = "0.18"
+raw-window-handle = "0.6"
 rqrr = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt", "sync"] }
+unicode-segmentation = "1"
 url = "2.5"
 velopack = { version = "1.2", features = ["public-utils"] }
 warble-core = { path = "../../crates/warble-core" }
@@ -55,11 +62,16 @@ warble-keys = { path = "../../crates/warble-keys" }
 warble-media = { path = "../../crates/warble-media" }
 warble-net = { path = "../../crates/warble-net" }
 warble-screen = { path = "../../crates/warble-screen" }
+warble-embed = { path = "../../crates/warble-embed" }
+warble-spell = { path = "../../crates/warble-spell" }
 warble-sync = { path = "../../crates/warble-sync" }
 warble-ui = { path = "../../crates/warble-ui" }
 warble-update = { path = "../../crates/warble-update" }
 warble-voice = { path = "../../crates/warble-voice" }
 zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1", features = ["net", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", features = ["blocking"] }
@@ -70,15 +82,18 @@ zbus = "5"
 tray-icon = { version = "0.29", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = "0.9"
+widestring = "1.2"
 windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Security_Credentials",
     "Security_Cryptography",
     "Storage_Streams",
     "UI_Notifications",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -86,8 +101,9 @@ windows-version = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSRunningApplication", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 

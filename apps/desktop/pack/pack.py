@@ -31,6 +31,11 @@ ICONS = HERE.parent / "assets/app"
 DEV = os.environ.get("WARBLE_CHANNEL", "").lower() == "dev"
 CARGO = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
 VERSION = os.environ.get("WARBLE_VERSION") or re.search(r'^version = "(.+)"', CARGO, re.M)[1]
+if DEV and "WARBLE_COMMIT" not in os.environ:
+    # The nightly builds say what they were made from.
+    commit = subprocess.run(["git", "rev-parse", "--short=9", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    if commit.returncode == 0:
+        os.environ["WARBLE_COMMIT"] = commit.stdout.strip()
 ID = "io.github.pjs.warble" + (".dev" if DEV else "")
 TITLE = "Warble Dev" if DEV else "Warble"
 # The name of its links, its icons and its command.
@@ -113,21 +118,20 @@ def windows(work, out):
     built = cargo(target, "-p", "warble-keys", "--no-default-features", static=True)
     shutil.copy(built / "warble-keys.exe", folder)
     icon = ICONS / ("dev/warble.ico" if DEV else "warble.ico")
-    # 22000 is the first Windows 11. The installer says so on an older one.
+    # 22000 is the first Windows 11. The installer says so on an older one. Warble is made for 25H2 and later, but
+    # nothing in it needs that, so it doesn't stop on 24H2.
     vpk("win", folder, out, f"windows-{arch}", "--runtime", f"win10.0.22000-{arch}", "--mainExe", "Warble.exe",
         "--icon", icon, "--aumid", ID, "--shortcuts", "StartMenuRoot", "--noPortable")
     (out / f"{ID}-windows-{arch}-Setup.exe").replace(out / f"{FILE}-windows-{arch}-setup.exe")
 
 
 def macos(work, out):
-    targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    target = "aarch64-apple-darwin"
     app = work / f"{TITLE}.app"
     programs, resources = app / "Contents/MacOS", app / "Contents/Resources"
     programs.mkdir(parents=True)
-    papers(resources, "warble", *targets)
-    built = [cargo(t, "-p", "warble", "--bin", "warble") / "warble" for t in targets]
-    # One download for both kinds of Mac.
-    run("lipo", "-create", *built, "-output", programs / "Warble")
+    papers(resources, "warble", target)
+    shutil.copy(cargo(target, "-p", "warble", "--bin", "warble") / "warble", programs / "Warble")
     shutil.copy(ICONS / ("dev/warble.icns" if DEV else "warble.icns"), resources / "Warble.icns")
     about = {
         "CFBundleIdentifier": ID,
@@ -141,19 +145,19 @@ def macos(work, out):
         "CFBundleVersion": VERSION.replace("-dev", ""),
         "CFBundleURLTypes": [{"CFBundleURLName": ID, "CFBundleURLSchemes": [SHORT]}],
         "LSApplicationCategoryType": "public.app-category.social-networking",
-        "LSMinimumSystemVersion": "15.0",
+        "LSMinimumSystemVersion": "26.0",
         "NSHighResolutionCapable": True,
-        "NSSupportsAutomaticGraphicsSwitching": True,
         "NSHumanReadableCopyright": "Copyright (C) The Warble Contributors",
         "NSMicrophoneUsageDescription": "Your friends hear you through it when you join voice.",
         "NSAudioCaptureUsageDescription": "Your friends hear the sound of what you share.",
         "NSCameraUsageDescription": "Warble reads the code on another device with it. It never records video.",
+        "NSBonjourServices": ["_warble._udp"],
         "NSLocalNetworkUsageDescription": "Warble finds friends on the same network, and connects to them directly.",
         "NSFaceIDUsageDescription": "It opens the lock in front of your identity.",
     }
     with open(app / "Contents/Info.plist", "wb") as f:
         plistlib.dump(about, f)
-    # A signature that names nobody. Macs with Apple's chips don't start a program without one.
+    # A signature that names nobody. Macs don't start a program without one.
     vpk("osx", app, out, "macos", "--mainExe", "Warble", "--noInst", "--signAppIdentity", "-", "--signEntitlements",
         HERE / "warble.entitlements")
     disk = work / "disk"
@@ -166,7 +170,7 @@ def macos(work, out):
     (disk / "Applications").symlink_to("/Applications")
     # It fills a disk that it can't let go of while macOS still looks through the new files on it.
     again(10, "hdiutil", "create", "-volname", TITLE, "-srcfolder", disk, "-format", "ULMO", "-ov",
-          out / f"{FILE}-macos-universal.dmg")
+          out / f"{FILE}-macos-arm64.dmg")
 
 
 def desktop_file(command):
@@ -179,6 +183,7 @@ Icon={SHORT}
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/{SHORT};
+StartupNotify=true
 StartupWMClass={SHORT}
 """
 

@@ -17,11 +17,18 @@ const END: u8 = 1;
 const SAMPLES: usize = 400;
 /// Nobody waits longer than this for a late packet, in milliseconds.
 const MOST: f64 = 250.0;
+/// How long nothing may be missing until it isn't expected any more, in milliseconds.
+const CLEAN: f64 = 20_000.0;
 const STEREO: usize = 2;
 
 /// Puts the byte in front that every packet starts with.
 pub fn wrap(level: Level, end: bool) -> u8 {
     (u8::from(end) * END) | ((level as u8) << 1)
+}
+
+/// Whether a packet says that silence follows.
+pub fn ends(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|b| b & END != 0)
 }
 
 struct Packet {
@@ -54,6 +61,9 @@ pub struct Incoming {
     empty: u32,
     ended: bool,
     level: Level,
+    /// The unit after the newest one that came, and when one was last skipped before it.
+    newest: u32,
+    skipped: f64,
     health: Health,
     loud: f32,
 }
@@ -71,6 +81,8 @@ impl Incoming {
             empty: 0,
             ended: true,
             level: Level::Full,
+            newest: 0,
+            skipped: f64::NEG_INFINITY,
             health: Health::default(),
             loud: 0.0,
         })
@@ -81,7 +93,7 @@ impl Incoming {
         let Some((head, data)) = data.split_first() else { return };
         let Some(units) = Decoder::units(data) else { return };
         // Nobody talks long enough to get to the last numbers, and there has to be one after each.
-        if seq > u32::MAX / 2 || self.next.is_some_and(|n| seq < n) {
+        if seq > u32::MAX / 2 {
             return;
         }
         // Someone who starts over after a long time, or with a new device, counts from the beginning.
@@ -90,17 +102,25 @@ impl Incoming {
             self.transit.clear();
             self.early.clear();
             self.next = None;
+            self.newest = 0;
+        }
+        if self.next.is_some_and(|n| seq < n) {
+            return;
         }
         self.level = match (head >> 1) & 3 {
             0 => Level::Full,
             1 => Level::Protected,
             _ => Level::Light,
         };
+        if self.next.is_some() && seq > self.newest {
+            self.skipped = now;
+        }
+        self.newest = self.newest.max(seq + units as u32);
         self.transit.push_back(late);
         if self.transit.len() > SAMPLES {
             self.transit.pop_front();
         }
-        self.measure();
+        self.measure(now);
         self.health.came += units as u32;
         let p = Packet { data: data.to_vec(), units: units as u32, end: head & END != 0 };
         self.early.insert(seq, p);
@@ -109,16 +129,18 @@ impl Incoming {
         }
     }
 
-    fn measure(&mut self) {
+    fn measure(&mut self, now: f64) {
         let mut all: Vec<f64> = self.transit.iter().copied().collect();
         all.sort_by(f64::total_cmp);
         self.base = all[0];
         let slow = all[(all.len() - 1) * 97 / 100];
-        // Repair data comes with the packets after, so there has to be time for one of those.
+        // Repair data comes with the packets after, so there has to be time for one of those. The small ones also go over
+        // relays, where nothing gets lost and there is nothing to wait for.
         let repair = match self.level {
             Level::Full => 0.0,
             Level::Protected => 10.0,
-            Level::Light => 20.0,
+            Level::Light if now - self.skipped > CLEAN => 0.0,
+            Level::Light => 40.0,
         };
         self.wait = (slow - self.base + repair).clamp(2.0, MOST);
     }
@@ -359,6 +381,9 @@ mod tests {
         assert!(r.delay <= 30.0 + 10.0 + 5.0, "{} ms", r.delay);
         let whole = r.heard.len() as f64 / 960.0;
         assert!((whole - 1000.0).abs() <= 1.0, "{whole} units");
+        // The small packets don't wait for repair data while nothing is lost.
+        let r = call(Level::Light, 0.0, 0.0);
+        assert!(r.delay <= 30.0 + 40.0 + 5.0, "{} ms", r.delay);
     }
 
     #[test]
@@ -373,11 +398,27 @@ mod tests {
     }
 
     #[test]
+    fn whoever_starts_over_is_heard_again() {
+        let mut p = vec![wrap(Level::Full, false)];
+        Encoder::new(Level::Full, Sort::Speech, 1, 128).unwrap().encode(&hum(1, 1), &mut p).unwrap();
+        let mut b = Incoming::new().unwrap();
+        b.put(5000, &p, 0.0);
+        b.put(5001, &p, 10.0);
+        b.next = Some(5002);
+        b.early.clear();
+        b.put(4990, &p, 20.0);
+        assert!(b.early.is_empty(), "this one is only late");
+        b.put(1, &p, 6000.0);
+        assert!(b.early.contains_key(&1));
+    }
+
+    #[test]
     fn a_shaky_line_waits_as_long_as_it_must() {
         for level in crate::codec::LEVELS {
             let r = call(level, 40.0, 0.0);
             assert!(r.lost < 40, "{level:?} lost {}", r.lost);
-            assert!(r.delay < 30.0 + 40.0 + 35.0, "{level:?} {} ms", r.delay);
+            let packet = level.units() as f64 * 10.0;
+            assert!(r.delay < 30.0 + 40.0 + packet + 15.0, "{level:?} {} ms", r.delay);
             assert!((0.5..1.4).contains(&(power(&r.heard) / power(&hum(1000, 2)))));
         }
     }

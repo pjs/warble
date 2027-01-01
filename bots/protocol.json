@@ -137,13 +137,14 @@
       }
     },
     "answer": {
-      "about": "Someone answered a question of the bot, or changed their answer.",
+      "about": "Someone answered a question of the bot, changed their answer, or took it back.",
       "fields": {
         "room": ["room", "Where."],
         "question": ["text", "Which one."],
         "by": ["Person", "Who."],
-        "button": ["number?", "The button they pressed, counted from 0, or nothing if they took it back."],
-        "values": ["{any}", "What they filled in."]
+        "button": ["number?", "The button they pressed, counted from 0, or nothing if they pressed none."],
+        "values": ["{any}", "What they filled in."],
+        "on": ["yes", "They took their answer back if this is false."]
       }
     },
     "typing": {
@@ -190,7 +191,7 @@
       "fields": { "room": ["room", "Where."], "person": ["Person", "Who."] }
     },
     "call": {
-      "about": "Someone calls the bot. Pick up by joining voice in their chat, or `decline`.",
+      "about": "Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.",
       "fields": { "room": ["room", "The chat with them."], "by": ["Person", "Who."] }
     },
     "sound": {
@@ -265,7 +266,7 @@
       }
     },
     "ask": {
-      "about": "Posts a question that people answer with buttons or fields.",
+      "about": "Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields as they are by then.",
       "gives": "id",
       "fields": {
         "room": ["room", "Where."],
@@ -347,7 +348,7 @@
       "fields": { "person": ["text", "Whose."], "on": ["yes=true", "Whether to watch."] }
     },
     "status": {
-      "about": "Sets the note below the bot's name.",
+      "about": "Sets the note on the bot's card.",
       "fields": { "text": ["text", "The note, or nothing."] }
     },
     "log": {

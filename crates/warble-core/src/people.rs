@@ -12,16 +12,28 @@ use warble_net::Here;
 use warble_sync::log::{Moment, Profile};
 use warble_sync::members::{Act, Did, Icon, Kind, Role};
 use warble_sync::room::Room;
+use warble_sync::store::Op;
 
 use crate::Res;
 use crate::api::{BotView, Command, DeviceView, Event, MeView, PersonView, Reach, Safe};
-use crate::node::{Node, clock, cx};
+use crate::chat::lines;
+use crate::node::{Node, Place, clock, cx};
+use crate::own::CODE_SAVED;
 use crate::papers::{VERSION, Version};
 use crate::wire::{Beat, Signal};
 
+/// In milliseconds.
+const DAY: i64 = 86_400_000;
+/// After this many seconds with a link, a room has told everything that is new.
+const SETTLED: u32 = 15;
+
 /// Someone counts as online for this long after the last sign of them.
 const AROUND: Duration = Duration::from_secs(70);
-const BEAT: Duration = Duration::from_secs(30);
+/// A link that breaks is usually back within this long. Whoever isn't, and isn't heard of by another way, is gone.
+const MISSED: Duration = Duration::from_secs(15);
+/// A clock that is off by less than this wasn't set, but only ran a little slower or faster.
+const MOVED: i64 = 2000;
+pub const BEAT: Duration = Duration::from_secs(30);
 
 /// What this device knows of another one since it started.
 #[derive(Default)]
@@ -37,15 +49,30 @@ pub struct Heard {
     pub clock: Option<i64>,
     /// The link is new, so every room starts over with it.
     pub again: bool,
+    /// The link ended without a goodbye.
+    pub lost: Option<Instant>,
     pub status: String,
     pub score: u32,
     pub version: Version,
+    /// How it wants to hear what people are called.
+    pub names: AsksForNames,
+}
+
+/// Whether a device asks for the names that it lacks. Older versions don't.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum AsksForNames {
+    /// It hasn't said anything on this link yet.
+    #[default]
+    Unsure,
+    Yes,
+    No,
 }
 
 impl Node {
     pub fn on_heard(&mut self, d: &Hash) {
         let h = self.heard.entry(*d).or_default();
-        (h.last, h.bye, h.again) = (Some(Instant::now()), false, true);
+        (h.last, h.bye, h.again, h.lost) = (Some(Instant::now()), false, true, None);
+        h.names = AsksForNames::Unsure;
     }
 
     // ---- beats ----
@@ -53,23 +80,35 @@ impl Node {
     /// Tells every room that this device is here, and what it does.
     pub fn beat(&mut self) {
         self.beat_due = Some(Instant::now() + BEAT);
-        let status = self.status().map(|(t, _)| t).unwrap_or_default();
-        let news = self.calls.news.take();
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            let beat = Beat {
-                time: clock(),
-                bye: false,
-                status: status.clone(),
-                voice: self.my_voice(&id),
-                open: self.ladder.open,
-                relays: self.relay_specs(),
-                host: self.hosting(&id),
-                score: self.host_score(),
-                version: VERSION,
-                notice: self.papers.notice(),
-            };
-            // Who is in voice is told at once and signed. The rest only shares the room's key.
-            self.signal(&id, &Signal::Beat(beat), news == Some(id));
+            self.beat_in(&id, false);
+            self.tell_far(&id);
+        }
+    }
+
+    /// Tells one room. One that is signed says for certain who it is from, but it is a lot of work for everyone.
+    pub fn beat_in(&mut self, room: &Hash, signed: bool) {
+        self.calls.told = self.host_score();
+        let beat = Beat {
+            time: clock(),
+            bye: false,
+            status: self.status().map(|(t, _)| t).unwrap_or_default(),
+            voice: self.my_voice(room),
+            open: self.ladder.open,
+            relays: self.relay_specs(),
+            host: self.hosting(room),
+            score: self.calls.told,
+            version: VERSION,
+            notice: self.papers.notice(),
+        };
+        self.signal(room, &Signal::Beat(beat), signed);
+    }
+
+    /// Whoever has just come into a room learns at once that this device is in voice there, or calls them.
+    pub fn beat_for_new(&mut self, room: &Hash) {
+        if self.calls.is_in(room) {
+            let soon = Instant::now() + Duration::from_millis(300);
+            self.beat_due = Some(self.beat_due.map_or(soon, |t| t.min(soon)));
         }
     }
 
@@ -77,7 +116,14 @@ impl Node {
         self.beat_due = Some(Instant::now());
     }
 
-    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat) -> Res {
+    pub fn on_beat(&mut self, room: &Hash, from: Hash, b: Beat, signed: bool) -> Res {
+        // Beats may take different ways, and one that was overtaken says what is no longer so. How long that can take has
+        // a limit, because their clock may have been set back. A signature counts in any case, because the time in a beat
+        // without one can be made up by any member.
+        let late = |(o, t): &(Beat, Instant)| (1..10_000).contains(&(o.time - b.time)) && t.elapsed() < AROUND;
+        if !signed && self.places.get(room).and_then(|p| p.beats.get(&from)).is_some_and(late) {
+            return Ok(());
+        }
         let who = self.known.get(&from).map(|k| k.person);
         let now = clock();
         let h = self.heard.entry(from).or_default();
@@ -110,19 +156,12 @@ impl Node {
     }
 
     pub fn people_tick(&mut self) -> Res {
-        // Whoever hasn't been heard from drops off, and when they were last around is noted.
-        let mut gone = vec![];
-        for (who, v) in &self.sent_people {
-            if v.online != self.is_online(who) {
-                gone.push(*who);
-            }
-        }
-        for who in gone {
-            if !self.is_online(&who) {
-                self.store.set(&format!("seen {}", who.hex()), &clock())?;
-            }
-            self.dirty.people.insert(who);
-        }
+        self.note_machine();
+        // Whoever hasn't been heard from drops off.
+        let gone: Vec<Hash> =
+            self.sent_people.iter().filter(|(w, v)| v.online != self.is_online(w)).map(|(w, _)| *w).collect();
+        self.dirty.people.extend(gone);
+        self.dirty.me |= self.own_near() != self.sent_near;
         if let Some((_, Some(until))) = self.status()
             && until <= clock()
         {
@@ -133,16 +172,34 @@ impl Node {
         for (id, p) in &mut self.places {
             let n = p.beats.len();
             p.beats.retain(|_, (_, t)| t.elapsed() < AROUND);
-            if p.beats.len() != n {
+            // Whoever seems to be in voice may turn out to be gone without a word from anyone.
+            if p.beats.len() != n || p.beats.values().any(|(b, _)| b.voice.is_some()) {
                 self.dirty.rooms.insert(*id);
             }
+            p.far.retain(|_, (_, t)| t.elapsed() < AROUND);
+        }
+        // A name that was only given at a door is said in the room as well. Right after the start is too early: if the
+        // files here are an old copy, the others have to say so before anything new is written.
+        let mut settled = vec![];
+        for (id, p) in &mut self.places {
+            if p.linked < SETTLED && p.room.is_in() && p.room.has_links() {
+                p.linked += 1;
+                settled.extend((p.linked == SETTLED).then_some(*id));
+            }
+        }
+        for id in settled {
+            self.spread_profile(Some(&id))?;
         }
         Ok(())
     }
 
     pub fn is_near(&self, d: &Hash) -> bool {
         self.net.link(d).is_some()
-            || self.heard.get(d).is_some_and(|h| !h.bye && h.last.is_some_and(|t| t.elapsed() < AROUND))
+            || self.heard.get(d).is_some_and(|h| {
+                let broke = h.lost.filter(|t| h.last.is_none_or(|l| l < *t));
+                let around = |l: Instant| broke.map_or(l.elapsed() < AROUND, |t| t.elapsed() < MISSED);
+                !h.bye && h.last.is_some_and(around)
+            })
     }
 
     pub fn is_online(&self, who: &Hash) -> bool {
@@ -150,6 +207,45 @@ impl Node {
     }
 
     // ---- the clock ----
+
+    /// How many milliseconds ago something was written. The clock of whoever wrote it may be off, and once their device
+    /// was heard from, it is known by how much.
+    pub fn age(&self, op: &Op) -> i64 {
+        let off = self.heard.get(&op.link.by).and_then(|h| h.clock);
+        off.map_or(self.now, |off| clock() + off) - op.link.said()
+    }
+
+    /// Looks whether this computer's clock was set to another time since the last look.
+    pub fn look_at_clock(&mut self) -> Res {
+        let c = clock();
+        let (was, since) = std::mem::replace(&mut self.clock_was, (c, Instant::now()));
+        let by = c - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
+        if by.abs() > MOVED {
+            // What is known of the friends' clocks is how far they are from this one. A computer that was asleep looks
+            // the same as one whose clock was set ahead, so then they have to be heard from again.
+            self.heard.values_mut().for_each(|h| h.clock = h.clock.filter(|_| by < 0).map(|c| c - by));
+            if by < 0 {
+                // It was ahead until now, and what made up for that would put it as far behind.
+                self.check_clock();
+            }
+        }
+        let was = std::mem::replace(&mut self.now, c + self.shift);
+        let ahead = self.now - was - i64::try_from(since.elapsed().as_millis()).unwrap_or(0);
+        if ahead > MOVED && self.store.undo_kept(ahead, self.now)? {
+            self.dirty.chats.extend(self.places.keys());
+        }
+        if self.now < was - MOVED {
+            self.next_show = None;
+            self.dirty.chats.extend(self.places.keys());
+            self.store.keep_shown(was, self.now)?;
+            for id in self.places.keys().copied().collect::<Vec<_>>() {
+                self.wake(&id)?;
+                let p = self.places.get_mut(&id).expect("it was there a moment ago");
+                p.room.clock_went_back(cx!(self))?;
+            }
+        }
+        Ok(())
+    }
 
     /// Compares this PC's clock with the friends', one of each person.
     fn check_clock(&mut self) {
@@ -162,22 +258,29 @@ impl Node {
                 each.insert(k.person, c);
             }
         }
-        if each.len() < 3 {
-            return;
-        }
         let mut all: Vec<i64> = each.into_values().collect();
         all.sort_unstable();
+        if all.len() < 3 {
+            // Too few to say whose clock is wrong. But a message from more than a day ahead isn't shown to anyone yet.
+            let ms = all.last().map_or(0, |far| -far);
+            return self.tell_clock(ms > DAY, ms, false);
+        }
         let mid = all[all.len() / 2];
         let trust = self.store.get::<bool>("trust friends").ok().flatten();
-        if mid.abs() > 86_400_000 {
-            // A whole day is never put right without asking.
-            if !self.clock_told {
-                self.clock_told = true;
-                self.tell(Event::ClockOff(mid));
-            }
+        // A whole day is never put right without asking.
+        self.tell_clock(mid.abs() > DAY && trust != Some(true), -mid, true);
+        if mid.abs() > DAY {
             self.shift = if trust == Some(true) { mid } else { 0 };
         } else {
             self.shift = if mid.abs() > 30_000 { mid } else { 0 };
+        }
+    }
+
+    fn tell_clock(&mut self, off: bool, ms: i64, sure: bool) {
+        let now = off.then_some(sure);
+        if self.clock_told != now {
+            self.clock_told = now;
+            self.tell(Event::ClockOff { ms: if off { ms } else { 0 }, sure });
         }
     }
 
@@ -186,14 +289,19 @@ impl Node {
     /// What someone is called, in a room or everywhere.
     pub fn profile(&self, who: &Hash, room: Option<&Hash>) -> Option<Profile> {
         if let Some(p) = room.and_then(|r| self.places.get(r)).and_then(|p| p.room.profile(who)) {
-            return Some(p.clone());
+            return Some(p);
         }
         if *who == self.me.id {
             let m = self.mine();
             return Some(Profile { name: m.name, face: m.face, nick: false });
         }
         let known = self.places.values().find_map(|p| p.room.own_profile(who));
-        known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who))
+        let known = known.cloned().or_else(|| self.doors.names.get(who).cloned()).or_else(|| self.bot_profile(who));
+        // Someone who just reset their identity is called what they were called before, until they say otherwise.
+        known.or_else(|| {
+            let was = |p: &Place| p.room.list().resets.iter().find(|(_, new)| *new == who).map(|(old, _)| *old);
+            self.profile(&self.places.values().find_map(was)?, None)
+        })
     }
 
     pub fn name_of(&self, who: &Hash) -> String {
@@ -209,6 +317,7 @@ impl Node {
             let l = p.room.list();
             out.extend(l.members.keys().chain(l.waiting.keys()).chain(l.gone.keys()));
         }
+        out.extend(self.doors.asking.keys());
         out.insert(self.me.id);
         out
     }
@@ -219,19 +328,36 @@ impl Node {
         has(who) || owner.is_some_and(|o| has(&o))
     }
 
+    /// When someone was last here, by this device's clock.
+    pub fn last_seen(&self, who: &Hash) -> i64 {
+        self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0)
+    }
+
+    /// Who someone is by now, if they go on with a new identity.
+    fn now_is(&self, who: &Hash) -> Option<Hash> {
+        self.places.values().map(|p| p.room.list().now(who)).find(|n| n != who)
+    }
+
+    /// The identities that someone had before this one.
+    pub fn was(&self, who: &Hash) -> BTreeSet<Hash> {
+        let lists = self.places.values().map(|p| p.room.list());
+        lists.flat_map(|l| l.resets.keys().filter(|old| l.now(old) == *who)).copied().collect()
+    }
+
     pub fn person_view(&self, who: &Hash) -> PersonView {
         let p = self.profile(who, None);
         let mut v = PersonView {
             id: *who,
-            name: self.name_of(who),
+            name: p.as_ref().map(|p| clean(&p.name, 32)).unwrap_or_default(),
             face: p.map_or(Icon::Letter, |p| p.face),
             online: self.is_online(who),
-            seen: self.store.get(&format!("seen {}", who.hex())).ok().flatten().unwrap_or(0),
+            seen: self.last_seen(who),
             status: String::new(),
             reach: Reach::Not,
             verified: self.keeps.get::<bool>(&format!("verified/{}", who.hex())) == Some(true),
             fresh: false,
             blocked: self.is_blocked(who),
+            renewed: self.is_blocked(who) && self.now_is(who).is_some_and(|n| self.is_blocked(&n)),
             hush: self.store.get(&format!("hush {}", who.hex())).ok().flatten().unwrap_or(false),
             volume: self.store.get(&format!("volume {}", who.hex())).ok().flatten().unwrap_or(100),
             asked: self.doors.asking.contains_key(who),
@@ -243,8 +369,9 @@ impl Node {
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
             if let Some(l) = self.net.link(d) {
                 v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
-            } else if v.reach == Reach::Not && v.online {
-                v.reach = self.via(d).map_or(Reach::Not, |(who, ms)| Reach::Via(who, ms));
+            } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
+                let lost = if self.heard.get(d).is_some_and(|h| h.lost.is_some()) { Reach::Lost } else { Reach::Not };
+                v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));
             }
             if self.is_near(d)
                 && let Some(h) = self.heard.get(d)
@@ -265,6 +392,12 @@ impl Node {
         if v.bot.is_none() && self.bot_profile(who).is_some() {
             v.bot = Some(self.bot_view(who, self.me.id));
         }
+        // What a bot wrote stays, also when it has left.
+        if v.bot.is_none()
+            && let Some(owner) = self.places.values().find_map(|p| p.room.members().bot_of(who))
+        {
+            v.bot = Some(self.bot_view(who, *owner));
+        }
         v
     }
 
@@ -280,10 +413,10 @@ impl Node {
     pub fn looks_like(&self, room: &Room, who: &Hash) -> Option<String> {
         let l = room.list();
         let name = plain(&room.profile(who)?.name);
-        let joined = l.members.get(who)?.joined;
-        l.members.iter().filter(|(w, m)| *w != who && m.joined < joined).find_map(|(w, _)| {
-            let n = &room.profile(w)?.name;
-            (!name.is_empty() && plain(n) == name).then(|| clean(n, 32))
+        let joined = l.members.get(who)?.joined.ms;
+        l.members.iter().filter(|(w, m)| *w != who && m.joined.ms < joined).find_map(|(w, _)| {
+            let n = room.profile(w)?.name;
+            (!name.is_empty() && plain(&n) == name).then(|| clean(&n, 32))
         })
     }
 
@@ -316,12 +449,22 @@ impl Node {
                 cards.extend(m.devices.iter().map(|(d, c)| (*d, c.clone())));
             }
         }
-        let devices = cards.iter().map(|(d, c)| DeviceView {
-            id: *d,
-            name: c.name.clone(),
-            system: c.system.clone(),
-            seen: if *d == self.me.device || self.is_near(d) { clock() } else { self.device_seen(d).unwrap_or(c.made) },
-            here: *d == self.me.device,
+        let near = self.own_near();
+        let devices = cards.iter().map(|(d, c)| {
+            let here = (*d == self.me.device).then(|| (self.machine.name.clone(), self.machine.system.clone()));
+            let (name, system) = here.or_else(|| self.machine_of(d)).unwrap_or_default();
+            DeviceView {
+                id: *d,
+                name: clean(&name, 60),
+                system: clean(&system, 60),
+                online: near.contains(d) || *d == self.me.device,
+                seen: if near.contains(d) || *d == self.me.device {
+                    clock()
+                } else {
+                    self.device_seen(d).unwrap_or(c.made)
+                },
+                here: *d == self.me.device,
+            }
         });
         let status = self.status();
         MeView {
@@ -332,10 +475,22 @@ impl Node {
             until: status.as_ref().and_then(|s| s.1),
             status: status.map(|s| s.0).unwrap_or_default(),
             safe: if self.account.bot.is_some() { Safe::Open } else { self.kept.safe() },
+            code_saved: self.is_code_saved(),
             devices: devices.collect(),
             holds: self.keeps.get("holds"),
             bot: self.account.bot,
         }
+    }
+
+    /// Whether this person has their recovery code on paper. The device that made it notes that for the others.
+    pub fn is_code_saved(&self) -> bool {
+        self.account.bot.is_some() || self.kept.safe() != Safe::Unsaved && self.keeps.get(CODE_SAVED).unwrap_or(false)
+    }
+
+    /// Which other devices of this person are there right now.
+    pub fn own_near(&self) -> BTreeSet<Hash> {
+        let own = self.known.iter().filter(|(d, k)| k.person == self.me.id && **d != self.me.device);
+        own.map(|(d, _)| *d).filter(|d| self.is_near(d)).collect()
     }
 
     fn device_seen(&self, d: &Hash) -> Option<i64> {
@@ -362,19 +517,40 @@ impl Node {
     }
 
     pub fn on_list(&mut self, id: &Hash) -> Res {
+        if self.moved_on || self.heed_removals(id)? {
+            return Ok(());
+        }
         if *id == self.account.own {
             self.after_own_list()?;
         }
         let Some(p) = self.places.get_mut(id) else { return Ok(()) };
+        let early = std::mem::take(&mut p.early);
+        if !early.is_empty() {
+            self.take_names(id, early, None)?;
+        }
+        self.look_at_offered_names(id);
+        self.friends_changed(id);
+        let Some(p) = self.places.get_mut(id) else { return Ok(()) };
+        // This person's devices are shown from all rooms together.
+        self.dirty.me = true;
         let list = p.room.list().clone();
         let from = std::mem::replace(&mut p.events, list.events.len()).min(list.events.len());
         let direct = p.is_direct();
+        // Whoever did something may have a clock that is ahead. The chat says when it came here.
+        let early: Vec<_> =
+            list.events[from..].iter().filter(|e| e.said > self.now).map(|e| (e.id, self.now)).collect();
+        if !early.is_empty() {
+            let mut all: Vec<(Hash, i64)> = self.store.get(&lines(id))?.unwrap_or_default();
+            all.extend(early.into_iter().filter(|(e, _)| !all.iter().any(|(a, _)| a == e)).collect::<Vec<_>>());
+            self.store.set(&lines(id), &all)?;
+        }
         for e in &list.events[from..] {
             match &e.did {
                 // A reset counts everywhere this person is known, so it is passed on.
-                Did::Reset { old, new: _ } => self.pass_reset_on(id, old)?,
+                Did::Reset { old, new } => self.pass_reset_on(id, old, new)?,
                 Did::Removed { who, .. } => self.after_removal(id, who)?,
                 Did::Unlocked { who, .. } if *who == self.me.id => {
+                    self.wake(id)?;
                     let cx = cx!(self);
                     self.places.get_mut(id).expect("it was here a moment ago").room.look_back(cx)?;
                 }
@@ -385,12 +561,39 @@ impl Node {
                 _ => {}
             }
         }
+        if list.events[from..].iter().any(|e| {
+            matches!(
+                e.did,
+                Did::Joined { .. }
+                    | Did::Left { .. }
+                    | Did::Removed { .. }
+                    | Did::DeviceGone { .. }
+                    | Did::Reset { .. }
+            )
+        }) {
+            let p = self.places.get_mut(id).expect("it was here a moment ago");
+            let next = p.next_spares();
+            p.spares_due.get_or_insert(next);
+        }
         self.dirty.doors = true;
         self.after_list_for_bots(id)?;
+        if self.is_retired(id) {
+            self.needs_new_key()?;
+        }
         Ok(())
     }
 
-    fn pass_reset_on(&mut self, from: &Hash, old: &Hash) -> Res {
+    fn pass_reset_on(&mut self, from: &Hash, old: &Hash, new: &Hash) -> Res {
+        self.treat_alike(old, new)?;
+        if self.places[from].is_direct() && *old != self.me.id {
+            // The chat with them goes on, and so does what was being written there.
+            if let Some((_, text, re)) = self.store.drafts()?.into_iter().find(|(c, ..)| c == old) {
+                self.store.set_draft(new, &text, re.as_ref())?;
+                self.store.set_draft(old, "", None)?;
+            }
+            self.tell(Event::Renewed { old: *old, new: *new });
+            self.dirty.chats.insert(*from);
+        }
         let Some(change) = self.places[from].room.members().reset_of(old).cloned() else { return Ok(()) };
         for id in self.places.keys().copied().collect::<Vec<_>>() {
             let l = self.places[&id].room.list();
@@ -402,12 +605,36 @@ impl Node {
         self.keep::<bool>(&format!("verified/{}", old.hex()), None)
     }
 
+    /// Someone with a new recovery code is still the same person, so whatever was set for them goes on. What was set for
+    /// the new one since then stays.
+    fn treat_alike(&mut self, old: &Hash, new: &Hash) -> Res {
+        let block = |w: &Hash| format!("block/{}", w.hex());
+        if self.keeps.get(&block(old)) == Some(true) && !self.keeps.was_set(&block(new)) {
+            self.keep(&block(new), Some(&true))?;
+        }
+        let name = |what: &str, w: &Hash| format!("{what} {}", w.hex());
+        if let Some(percent) = self.store.get::<u32>(&name("volume", old))?
+            && self.store.get::<u32>(&name("volume", new))?.is_none()
+        {
+            self.store.set(&name("volume", new), &percent)?;
+            self.hub.volume(new, percent);
+        }
+        if let Some(yes) = self.store.get::<bool>(&name("hush", old))?
+            && self.store.get::<bool>(&name("hush", new))?.is_none()
+        {
+            self.store.set(&name("hush", new), &yes)?;
+            self.hub.hush(new, yes || self.is_blocked(new));
+        }
+        self.dirty.people.insert(*new);
+        Ok(())
+    }
+
     pub fn on_signal(&mut self, room: &Hash, from: Hash, s: Signal, signed: bool) -> Res {
         let Some(who) = self.known.get(&from).map(|k| k.person) else { return Ok(()) };
         match s {
             Signal::Beat(b) => {
                 // A device in voice says so with its name on it. Later updates only repeat it.
-                self.on_beat(room, from, b)
+                self.on_beat(room, from, b, signed)
             }
             Signal::Commands { about, list } if signed => self.on_commands(&who, about, list),
             Signal::Move { who: whom, side } if signed => self.on_moved(room, &who, &whom, side),
@@ -419,6 +646,10 @@ impl Node {
             }
             Signal::Suggest { to, command, param, text, options } if signed && to == self.me.id => {
                 self.tell(Event::Bots(crate::bots::Tell::Suggest { bot: who, command, param, text, options }));
+                Ok(())
+            }
+            Signal::Far(all) => {
+                self.on_far(room, from, all);
                 Ok(())
             }
             _ => Ok(()),
@@ -447,9 +678,7 @@ impl Node {
         }
         self.keep_dm(who)?;
         self.spread_profile(Some(&id))?;
-        if self.keeps.get::<Hash>("holds").is_some() {
-            self.tell_holder()?;
-        }
+        self.tell_holder_to(&id)?;
         Ok(id)
     }
 
@@ -478,6 +707,24 @@ pub fn clean(s: &str, most: usize) -> String {
         !c.is_control() && !hidden
     };
     s.trim().chars().filter(ok).take(most).collect::<String>().trim().to_owned()
+}
+
+/// What names are sorted by: `guest 2` comes before `Guest 10`.
+pub fn by_name(s: &str) -> Vec<(bool, usize, String)> {
+    let mut parts: Vec<(bool, usize, String)> = vec![];
+    for c in s.to_lowercase().chars() {
+        let text = !c.is_ascii_digit();
+        match parts.last_mut() {
+            Some(p) if p.0 == text => p.2.push(c),
+            _ => parts.push((text, 0, c.into())),
+        }
+    }
+    // The longer number is the larger one.
+    for p in parts.iter_mut().filter(|p| !p.0) {
+        p.2 = p.2.trim_start_matches('0').into();
+        p.1 = p.2.len();
+    }
+    parts
 }
 
 /// A name as someone reads it at a glance: `Аlice` with a Cyrillic А, `A1ice` and `ALICE ` all look like `alice`.
@@ -509,6 +756,13 @@ pub fn plain(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_in_names_count() {
+        let mut names = ["Guest 14", "guest 2", "Zoe", "Guest 1", "guest", "7up", "Guest 02b", "Guest 13", "Ana 3"];
+        names.sort_by_key(|n| by_name(n));
+        assert_eq!(names, ["7up", "Ana 3", "guest", "Guest 1", "guest 2", "Guest 02b", "Guest 13", "Guest 14", "Zoe"]);
+    }
 
     #[test]
     fn names_that_look_alike() {

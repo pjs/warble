@@ -5,26 +5,31 @@
 
 use std::rc::Rc;
 
+use warble_sync::plain::plain;
 use warble_ui::el::Ink;
 use warble_ui::{Ask, Cx, El, Key, Kid, On, Picture};
 
 use super::art::{Look, face, face_in, face_with, ic, ic_w, room_face, still};
 use super::bots;
-use super::parts::{btn, btn_i, ib, ib_s, who, with_key};
+use super::parts::{btn, btn_i, ib, ib_s, slide, who, with_key};
 use super::people::{bot_tag, note, open_person};
 use super::tags::{Body, Element, button, div, h1, p as para, span, textarea};
 use crate::app::{App, EmojiFor, Item, Net, Open, Popup, dm};
 use crate::cmd::Cmd;
 use crate::dialog::Dlg;
 use crate::format::{self, Block, Piece};
-use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Wait};
+use crate::model::{Att, File, Have, Id, Link, ME, Msg, Notice, Play, Wait};
 use crate::{emoji, t, when};
 
 // ---- the text of a message ----
 
 /// A room's own emoji.
 pub fn own_emoji(name: &str, of: &Picture) -> El<App> {
-    span("emo").role("img").label(name).body(Body::Picture { of: of.clone(), cover: true })
+    span("emo")
+        .role("img")
+        .label(name)
+        .attr("data-copy", format!(":{name}:"))
+        .body(Body::Picture { of: of.clone(), cover: true })
 }
 
 /// One emoji: a letter from the font, or `:name:` for one of the room's own.
@@ -41,10 +46,18 @@ fn names(a: &App, chat: &str) -> Vec<(String, Id)> {
         if !r.nick.is_empty() {
             l.push((r.nick.clone(), ME.into()));
         }
+        // Someone who goes by another name in this room may have been mentioned by their own.
+        let own = r.members.iter().map(|(u, _)| (a.name(u), u.clone())).filter(|n| !n.0.is_empty() && !l.contains(n));
+        l.extend(own.collect::<Vec<_>>());
         l
     } else {
         a.with(chat).into_iter().chain([Id::from(ME)]).map(|u| (a.name(&u), u)).collect()
     }
+}
+
+/// Only what they are called.
+pub fn names_in(a: &App, chat: &str) -> Vec<String> {
+    names(a, chat).into_iter().map(|(n, _)| n).collect()
 }
 
 fn inline(a: &App, text: &str, chat: &Id, names: &[(String, Id)]) -> Vec<Kid<App>> {
@@ -60,7 +73,7 @@ fn inline(a: &App, text: &str, chat: &Id, names: &[(String, Id)]) -> Vec<Kid<App
                 Kid::El(Element::new("strong", "").css("font-weight:650").kids(inline(a, inner, chat, names)))
             }
             Piece::Strike => Kid::El(Element::new("s", "").kids(inline(a, inner, chat, names))),
-            Piece::Italic => Kid::El(Element::new("em", "").kid(inner)),
+            Piece::Italic => Kid::El(Element::new("em", "").kids(inline(a, inner, chat, names))),
             Piece::Emoji => emo(a, whole, chat).map_or_else(|| Kid::Text(whole.into()), Kid::El),
             Piece::Name => {
                 let u = names.iter().find(|(n, _)| *n == whole[1..]).map_or_else(|| ME.into(), |(_, u)| u.clone());
@@ -144,22 +157,49 @@ pub fn file_icon(name: &str) -> &'static str {
 fn shown((w, h): (u32, u32)) -> (f32, f32) {
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
     let k = (432.0 / w).min(324.0 / h).min(1.0);
-    ((w * k).round().max(48.0), w / h)
+    let wide = (w * k).round().max(48.0);
+    // One that is very narrow or very flat is cut off, so that it never fills the chat or shrinks to a line.
+    (wide, (w / h).clamp(wide / 324.0, wide / 48.0))
 }
 
-/// A clip that is playing: the button to stop it, how far it is, and how long.
-fn playing(at: f64, length: f64, stop: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
-    let part = if length > 0.0 { (at / length * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-    div("vid show").css("position:absolute;inset:0;background:none;border-radius:0").kid(
-        div("ov bt")
-            .kid(button("vb").label(t!("Pause")).click(stop).kid(ic("pause", 16.0)))
-            .kid(
-                span("f1").css("height:3px;border-radius:2px;background:rgba(255,255,255,.3)").kid(
-                    span("").css(format!("display:block;width:{part}%;height:3px;border-radius:2px;background:#fff")),
-                ),
-            )
-            .kid(span("xs num").kid(format!("{} / {}", when::length(at), when::length(length)))),
-    )
+/// Starts a file in the chat, or lets it wait.
+fn turn(chat: &Id, m: &Msg, n: usize, on: bool) -> impl Fn(&mut App, &mut Cx) + 'static {
+    let (c, m) = (chat.clone(), m.id.clone());
+    move |a, cx| {
+        a.play(&c, &m, n, on);
+        // The space bar goes on with it.
+        cx.focus(format!("play {m} {n}"));
+    }
+}
+
+/// How far something is that plays, how long it is, and a way to go on somewhere else.
+fn progress(p: &Play, length: f64, m: &Msg, n: usize) -> [El<App>; 2] {
+    let (m, whole) = (m.id.clone(), (length * 10.0).max(1.0) as f32);
+    let at = p.at.clamp(0.0, length.max(0.0));
+    [
+        slide((at * 10.0) as f32, (0.0, whole), t!("Position"), move |a, to| a.seek(&m, n, f64::from(to) / 10.0))
+            .css("--thin:1;flex:1;min-width:0;width:auto"),
+        span("xs num").css("flex:none").kid(format!("{} / {}", when::length(at), when::length(length))),
+    ]
+}
+
+/// What lies over a clip that plays: the button to pause it, how far it is, and how long.
+fn playing(p: &Play, length: f64, chat: &Id, m: &Msg, n: usize) -> El<App> {
+    let (icon, label) = if p.paused { ("play", t!("Play")) } else { ("pause", t!("Pause")) };
+    div("vid show")
+        .css("position:absolute;inset:0;background:none;border-radius:0;aspect-ratio:auto;height:100%")
+        .click(turn(chat, m, n, p.paused))
+        .kid(
+            div("ov bt")
+                .kid(
+                    button("vb")
+                        .attr("id", format!("play {} {n}", m.id))
+                        .label(label)
+                        .click(turn(chat, m, n, p.paused))
+                        .kid(ic(icon, 16.0)),
+                )
+                .kids(progress(p, length, m, n)),
+        )
 }
 
 fn play_button(label: String, on: impl Fn(&mut App, &mut Cx) + 'static) -> El<App> {
@@ -170,7 +210,7 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     // What keeps its shape needs a box around it, or it stays as tall as it would be with enough room.
     let whole = |e: El<App>| div("").css("width:100%").kid(e);
     match &m.files[n] {
-        Att::Picture(f) => whole(picture(m, chat, n, f)),
+        Att::Picture(f) => whole(picture(a, m, chat, n, f)),
         Att::Clip(f) => whole(clip(a, m, chat, n, f)),
         Att::Link(l) => link(a, m, chat, n, l),
         Att::Ask(q) => bots::question(a, m, chat, n, q),
@@ -178,11 +218,46 @@ fn attachment(a: &App, m: &Msg, chat: &Id, n: usize) -> El<App> {
     }
 }
 
-fn picture(m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
+/// What stands in for a picture that isn't on this PC: how large it is, and whether it can come.
+pub fn missing(a: &App, f: &File) -> El<App> {
+    let (icon, words) = match &f.have {
+        Have::Coming(who, _) => (span("spin"), t!("Downloading from {name}", name = a.name(who))),
+        Have::Nowhere => {
+            (span("").kid(ic("clock", 16.0)), t!("{size}, not available right now", size = when::size(f.size)))
+        }
+        Have::There => (span("").kid(ic("download", 16.0)), when::size(f.size)),
+        // It is only being opened.
+        Have::Here | Have::Saved => return span("spin"),
+    };
+    span("away").kid(icon).kid(words)
+}
+
+fn picture(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     let (w, ratio) = shown(f.shape.unwrap_or((360, 203)));
     let (c1, m1, c2, m2) = (chat.clone(), m.id.clone(), chat.clone(), m.id.clone());
-    let e = button("img")
-        .css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"))
+    let e = button("img").css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}"));
+    let here = f.picture.is_some() || matches!(f.have, Have::Here | Have::Saved);
+    if !here {
+        let coming = matches!(f.have, Have::Coming(..));
+        let e = if coming { e } else { e.click(move |a, _| a.get_file(&c1, &m1, n)) };
+        let l = match f.have {
+            Have::Coming(..) => f.name.clone(),
+            Have::Nowhere => {
+                format!("{}, {}", f.name, t!("{size}, not available right now", size = when::size(f.size)))
+            }
+            _ => t!("Download {name}", name = f.name),
+        };
+        return e.label(l).kid(missing(a, f)).menu(move |a, c| {
+            let (c, m, cx) = (c2.clone(), m2.clone(), c);
+            let item = if coming {
+                Item::new(t!("Stop download")).icon("x").on(move |a, _| a.stop_file(&c, &m, n))
+            } else {
+                Item::new(t!("Save as")).icon("download").on(move |a, _| a.save_file(&c, &m, n))
+            };
+            a.items(cx, vec![item], Open::default());
+        });
+    }
+    let e = e
         .label(t!("Open {name}", name = f.name))
         .click(move |a, c| a.ask(c, Dlg::Image { chat: c1.clone(), msg: m1.clone(), at: n }))
         .menu(move |a, c| {
@@ -203,9 +278,9 @@ fn picture(m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
 
 fn clip(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     let play = a.playing.get(&(m.id.clone(), n));
-    let on = play.is_some();
+    let on = play.is_some_and(|p| !p.paused);
     let (w, ratio) = f.shape.map_or((432.0, 16.0 / 9.0), shown);
-    let (c1, m1, c2, m2) = (chat.clone(), m.id.clone(), chat.clone(), m.id.clone());
+    let (c1, m1) = (chat.clone(), m.id.clone());
     let e = div("img clip").css(format!("width:{w}px;max-width:100%;aspect-ratio:{ratio}")).menu(move |a, c| {
         let (c3, m3, c4, m4) = (c1.clone(), m1.clone(), c1.clone(), m1.clone());
         let items = vec![
@@ -222,12 +297,20 @@ fn clip(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
         _ => e,
     };
     let length = f.length.unwrap_or_default();
-    match play {
-        Some(p) => e.kid(playing(p.at, length, move |a, _| a.play(&c2, &m2, n, false))),
+    let e = match play {
+        Some(p) => e.kid(playing(p, length, chat, m, n)),
         None => e
-            .kid(play_button(t!("Play {name}", name = f.name), move |a, _| a.play(&c2, &m2, n, true)))
+            .kid(play_button(t!("Play {name}", name = f.name), turn(chat, m, n, true)))
             .kid(f.length.map(|l| span("dur num").kid(when::length(l)))),
-    }
+    };
+    let (c, id) = (chat.clone(), m.id.clone());
+    e.kid(
+        button("vb save")
+            .label(t!("Save {name}", name = f.name))
+            .tip(t!("Save as"))
+            .click(move |a, _| a.save_file(&c, &id, n))
+            .kid(ic("download", 16.0)),
+    )
 }
 
 fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {
@@ -235,37 +318,48 @@ fn link(a: &App, m: &Msg, chat: &Id, n: usize, l: &Link) -> El<App> {
         let url = l.url.clone();
         move |a: &mut App, c: &mut Cx| a.browse(c, &url)
     };
-    let Some(length) = l.length else {
+    if !l.plays {
         return div("lkc").css("width:400px").kid(l.still.as_ref().map(|s| still(s, "").css("aspect-ratio:16/9"))).kid(
             div("cap")
                 .kid(div("xs t3").kid(l.site.clone()))
                 .kid(button("b6").css("text-align:left").kid(l.title.clone()).click(web))
                 .kid((!l.text.is_empty()).then(|| div("t2 sm").css("margin-top:2px").kid(l.text.clone()))),
         );
-    };
-    let play = a.playing.get(&(m.id.clone(), n));
-    let (c1, m1) = (chat.clone(), m.id.clone());
+    }
+    let key = (m.id.clone(), n);
+    let tube = a.tube.as_ref().filter(|t| t.key == key);
+    let play = a.playing.get(&key);
     let screen = div("").css("position:relative;aspect-ratio:16/9;background:#0e0e0d");
     let screen = match (play.and_then(|p| p.video.clone()), &l.still) {
         (Some(v), _) => screen.kid(div("scene").body(Body::Video { of: v, cover: true })),
         (None, Some(p)) => screen.kid(still(p, "scene")),
         _ => screen,
     };
-    let screen = match play {
-        Some(p) => screen.kid(playing(p.at, length, move |a, _| a.play(&c1, &m1, n, false))),
-        None => screen
-            .kid(play_button(t!("Play {name}", name = l.title), move |a, _| a.play(&c1, &m1, n, true)))
-            .kid(span("dur num").kid(when::length(length))),
+    let length = l.length.unwrap_or_default();
+    let screen = match (tube, play) {
+        // The player of the site goes over the picture. Until it has something to show, a circle turns.
+        (Some(t), _) => screen
+            .kid((!t.ready).then(|| div("play").kid(span("spin"))))
+            .kid((!t.full).then(|| div("").css("position:absolute;inset:0").body(Body::Hole("tube".into())))),
+        (None, Some(p)) => screen.kid(playing(p, length, chat, m, n)),
+        _ => screen
+            .kid(play_button(t!("Play {name}", name = l.title), turn(chat, m, n, true)))
+            .kid(l.length.map(|l| span("dur num").kid(when::length(l)))),
     };
+    let end = tube.map(|_| button("lk").css("flex:none").kid(t!("Stop")).click(turn(chat, m, n, false)));
     div("lkc").kid(screen).kid(
         div("cap").kid(div("b6").kid(l.title.clone())).kid(
-            div("row t3 sm").css("justify-content:space-between").kid(span("el").kid(l.text.clone())).kid(
-                button("lk row")
-                    .css("gap:5px;flex:none")
-                    .kid(t!("Watch on {site}", site = l.site))
-                    .kid(ic("external-link", 14.0))
-                    .click(web),
-            ),
+            div("row t3 sm")
+                .css("justify-content:space-between;gap:14px")
+                .kid(span("el f1").kid(l.text.clone()))
+                .kid(end)
+                .kid(
+                    button("lk row")
+                        .css("gap:5px;flex:none")
+                        .kid(t!("Watch on {site}", site = l.site))
+                        .kid(ic("external-link", 14.0))
+                        .click(web),
+                ),
         ),
     )
 }
@@ -280,26 +374,46 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
     };
     let size = when::size(f.size);
     let line = match &f.have {
+        // A big one takes long enough to wonder how far it is.
+        Have::Coming(who, part) if f.size > 25_000_000 => {
+            let part = format!("{:.0}", (part * 100.0).floor());
+            t!("Downloading from {name}, {part}%", name = a.name(who), part = part)
+        }
         Have::Coming(who, _) => t!("Downloading from {name}", name = a.name(who)),
         Have::Nowhere => t!("{size}, not available right now", size = size),
-        _ => size,
+        _ => f.length.map_or(size.clone(), |l| format!("{}, {size}", when::length(l))),
     };
+    let play = a.playing.get(&(m.id.clone(), n));
     let end = match &f.have {
         Have::Coming(..) => span("spin").css("margin:6px"),
         Have::Nowhere => span("t3")
             .css("padding:6px")
             .tip(t!("Downloads automatically when someone who has it is online"))
             .kid(ic("clock", 16.0)),
-        Have::There => ib("download", t!("Download")).click(act(App::get_file)),
-        _ if can => btn("s", t!("Open")).click(act(App::open_file)),
-        Have::Saved => btn("s", t!("Show in folder")).click(act(App::show_file)),
-        Have::Here => btn("s", t!("Save")).click(act(App::save_file)),
+        Have::There => {
+            ib("download", t!("Download")).label(t!("Download {name}", name = f.name)).click(act(App::get_file))
+        }
+        _ if can && f.length.is_none() => {
+            btn("s", t!("Open")).label(t!("Open {name}", name = f.name)).click(act(App::open_file))
+        }
+        Have::Saved => {
+            btn("s", t!("Show in folder")).label(t!("Show {name} in folder", name = f.name)).click(act(App::show_file))
+        }
+        Have::Here => btn("s", t!("Save")).label(t!("Save {name}", name = f.name)).click(act(App::save_file)),
     };
     let e = div("file")
-        .kid(span("t2").kid(ic_w(file_icon(&f.name), 22.0, 1.5)))
-        .kid(div("f1").kid(file_name(&f.name, "")).kid(div("xs t3").kid(line)))
+        .kid(match (f.length, play.is_some_and(|p| !p.paused)) {
+            (Some(_), true) => ib("pause", t!("Pause")).click(turn(chat, m, n, false)),
+            (Some(_), false) => ib("play", t!("Play")).click(turn(chat, m, n, true)),
+            _ => span("t2").kid(ic_w(file_icon(&f.name), 22.0, 1.5)),
+        })
+        .kid(div("f1").kid(file_name(&f.name, "")).kid(match (play, f.length) {
+            (Some(p), Some(l)) => div("row t3").css("gap:10px").kids(progress(p, l, m, n)),
+            _ => div("xs t3").kid(line),
+        }))
         .kid(end);
-    if !here {
+    let coming = matches!(f.have, Have::Coming(..));
+    if !here && !coming {
         return e;
     }
     let (c, m) = (chat.clone(), m.id.clone());
@@ -309,6 +423,11 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
             move |a: &mut App, _: &mut Cx| what(a, &c, &m, n)
         };
         let mut items = Vec::new();
+        if coming {
+            items.push(Item::new(t!("Stop download")).icon("x").on(act(App::stop_file)));
+            a.items(cx, items, Open::default());
+            return;
+        }
         if can {
             items.push(Item::new(t!("Open")).icon("external-link").on(act(App::open_file)));
         }
@@ -326,6 +445,9 @@ fn file(a: &App, m: &Msg, chat: &Id, n: usize, f: &File) -> El<App> {
 fn waits(a: &App, m: &Msg, w: &Wait) -> El<App> {
     let text = match w {
         Wait::Net => t!("Waiting for your connection"),
+        Wait::Versions => t!("Waiting until everyone here has updated Warble"),
+        // Someone is there, so it only takes its time, as through a slow relay.
+        _ if a.waits(&a.cur).is_none() => t!("Still on its way"),
         Wait::Anyone => t!("Waiting for someone to come online"),
         Wait::Person(u) if a.person(u).asked => t!("Waiting for {name} to accept", name = a.name(u)),
         Wait::Person(u) => t!("Waiting for {name} to come online", name = a.name(u)),
@@ -344,8 +466,7 @@ fn message_menu(a: &App, m: &Msg, chat: &Id) -> Vec<Item> {
         c.copy(text.clone());
         a.toast(t!("Text copied")).icon = Some("check");
     });
-    let room = a.room(chat);
-    if room.is_some_and(|r| r.out.is_some()) {
+    if a.is_closed(chat) {
         return vec![copy];
     }
     let (c1, m1, c2, m2, c3, m3) = (chat.clone(), id.clone(), chat.clone(), id.clone(), chat.clone(), id.clone());
@@ -353,9 +474,10 @@ fn message_menu(a: &App, m: &Msg, chat: &Id) -> Vec<Item> {
         Item::new(t!("Reply")).icon("reply").on(move |a, c| a.reply(c, &c1, &m1)),
         Item::new(t!("React")).icon("smile").stay().on(move |a, _| {
             let to = EmojiFor::Message(c2.clone(), m2.clone());
+            a.menus += 1;
             if let Some(m) = &mut a.menu {
                 m.what = Popup::Emoji { find: String::new(), to };
-                (m.width, m.label) = (Some(324.0), t!("Emoji"));
+                (m.width, m.label, m.serial) = (Some(324.0), t!("Emoji"), a.menus);
                 m.sub.clear();
             }
         }),
@@ -392,11 +514,11 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     let me = &*m.who == ME;
     let conv = a.chat(chat)?;
     let room = a.room(chat).is_some().then(|| chat.clone());
-    let gone = a.room(chat).is_some_and(|r| r.out.is_some());
+    let gone = a.is_closed(chat);
     let re = m.re.as_ref().and_then(|r| conv.msg(r));
     let to_me = !me && (a.names_me(chat, &m.text) || re.is_some_and(|r| &*r.who == ME));
     let name = |u: &str| room.as_ref().map_or_else(|| a.name(u), |r| a.name_in(u, r));
-    let editing = a.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
+    let editing = conv.edit.as_ref().filter(|(i, _)| *i == m.id).map(|(_, t)| t);
     let person = |u: &Id| {
         let (u, r) = (u.clone(), room.clone());
         move |a: &mut App, c: &mut Cx| open_person(a, c, &u, r.as_ref(), Open::default())
@@ -425,6 +547,18 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
                 .kid(span("el").kid(format::line(r)))
                 .click(move |a, cx| a.jump(cx, &c, &id)),
         );
+    } else if let Some(id) = m.re.clone() {
+        let c = chat.clone();
+        inner = inner.kid(if conv.more {
+            button("rp")
+                .key("re")
+                .label(t!("Jump to the message"))
+                .kid(span("el").kid(t!("An earlier message")))
+                .click(move |a, cx| a.jump(cx, &c, &id))
+        } else {
+            // It was deleted, or it is from before you came.
+            div("rp").key("re").kid(span("el").kid(t!("The original message isn’t here")))
+        });
     }
     if first {
         inner = inner.kid(
@@ -437,7 +571,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         );
     }
     if let Some(t) = editing {
-        inner = inner.kid(edit_box(t).key("edit"));
+        inner = inner.kid(edit_box(a, t, chat).key("edit"));
     } else if !m.text.is_empty() {
         inner = inner.kid(text(a, &m.text, m.edited, chat).key("text"));
     }
@@ -506,6 +640,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         let right = Open { right: true, ..Open::default() };
         div("mbar")
             .key("bar")
+            .attr("data-keep-focus", "")
             .kids(quick)
             .kid(ib("smile", t!("React")).attr("data-react", "1").click(move |a, c| {
                 pick_emoji(a, c, EmojiFor::Message(c1.clone(), m1.clone()), right);
@@ -515,7 +650,7 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
                 (me && !m.text.is_empty())
                     .then(|| ib("pencil", t!("Edit")).click(move |a, c| a.edit_message(c, &c3, &m3))),
             )
-            .kid(ib("ellipsis", t!("More")).click(move |a, c| {
+            .kid(ib("ellipsis", t!("More")).attr("aria-haspopup", "menu").click(move |a, c| {
                 let Some(m) = a.chat(&c4).and_then(|x| x.msg(&m4)).cloned() else { return };
                 let items = message_menu(a, &m, &c4);
                 a.items(c, items, right);
@@ -527,7 +662,10 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
         Element::new("article", "m")
             .key(m.id.clone())
             .attr("id", format!("m-{}", m.id))
+            .label(spoken(m, name(&m.who), re.map(|r| name(&r.who))))
             .attr("data-hold", "")
+            .attr("tabindex", "0")
+            .attr("data-roam", "")
             .cls_if(first, "first")
             .cls_if(to_me, "men")
             .cls_if(a.hit.as_ref().is_some_and(|(h, _)| *h == m.id), "hit")
@@ -544,7 +682,81 @@ pub fn message(a: &App, m: &Msg, chat: &Id, first: bool, last: bool) -> Option<E
     )
 }
 
-fn edit_box(text: &str) -> El<App> {
+/// A message as a screen reader says it, with what others see around the words.
+fn spoken(m: &Msg, who: String, re: Option<String>) -> String {
+    let mut all = vec![who, when::short(m.at)];
+    all.extend(re.map(|r| t!("in reply to {name}", name = r)));
+    let mut said = format!("{}: {}", all.join(", "), format::aloud(m));
+    let mut add = |s: String| {
+        said.push_str(", ");
+        said.push_str(&s);
+    };
+    if !m.text.trim().is_empty() && !m.files.is_empty() {
+        add(format::files(m));
+    }
+    if m.edited {
+        add(t!("edited"));
+    }
+    for (e, who) in &m.reactions {
+        add(format!("{} {}", emoji::spoken(e), who.len()));
+    }
+    said
+}
+
+/// The menu of a box for messages. For a word that may be misspelled, it offers what may have been meant.
+fn box_menu(a: &mut App, c: &mut Cx, id: &'static str, text: &str) {
+    let names = names_in(a, &a.cur);
+    let put = move |c: &mut Cx, r: std::ops::Range<usize>, new: &str| {
+        c.focus(id);
+        c.ask(Ask::Select(id.into(), r));
+        c.ask(Ask::Type(new.to_owned()));
+    };
+    let mut items = vec![];
+    let at = c.letter.filter(|_| a.prefs.spelling);
+    let word = at.and_then(|at| format::words(text, &names).into_iter().find(|r| (r.start..=r.end).contains(&at)));
+    if let Some(r) = word
+        && let Some(Some(hints)) = a.spelled.get(&text[r.clone()])
+    {
+        for h in hints {
+            let (r, h2) = (r.clone(), h.clone());
+            items.push(Item::new(h).on(move |_, c| put(c, r.clone(), &h2)));
+        }
+        let word = text[r].to_owned();
+        items.push(Item::new(t!("Add to dictionary")).on(move |a, c| {
+            a.spelled.insert(word.clone(), None);
+            a.send(Cmd::AddWord(word.clone()));
+            c.focus(id);
+        }));
+        items.push(Item::sep());
+    }
+    let (sel, all) = (c.sel.clone(), 0..text.len());
+    if let Some(s) = text.get(sel.clone()).filter(|s| !s.is_empty()) {
+        let (s1, s2) = (s.to_owned(), s.to_owned());
+        items.push(Item::new(t!("Cut")).key("Ctrl+X").on(move |_, c| {
+            c.copy(s1.clone());
+            put(c, sel.clone(), "");
+        }));
+        items.push(Item::new(t!("Copy")).key("Ctrl+C").on(move |_, c| {
+            c.copy(s2.clone());
+            c.focus(id);
+        }));
+    }
+    items.push(Item::new(t!("Paste")).key("Ctrl+V").on(move |_, c| {
+        c.focus(id);
+        c.ask(Ask::Paste);
+    }));
+    if !text.is_empty() {
+        items.push(Item::new(t!("Select all")).key("Ctrl+A").on(move |_, c| {
+            c.focus(id);
+            c.ask(Ask::Select(id.into(), all.clone()));
+        }));
+    }
+    a.items(c, items, Open::default());
+}
+
+fn edit_box(a: &App, text: &str, chat: &Id) -> El<App> {
+    let marks = ink(a, text, &names_in(a, chat), text.len());
+    let t2 = text.to_owned();
     div("cmp")
         .css("margin:4px 0 6px;border-radius:var(--r3)")
         .kid(
@@ -552,8 +764,11 @@ fn edit_box(text: &str) -> El<App> {
                 .attr("id", "edit")
                 .label(t!("Edit message"))
                 .css("padding:9px 13px")
+                .field(|f| f.ink = marks)
+                .menu(move |a, c| box_menu(a, c, "edit", &t2))
                 .on(On::Input, |a, c| {
-                    if let Some((_, t)) = &mut a.edit {
+                    let chat = a.cur.clone();
+                    if let Some((_, t)) = &mut a.chat_mut(&chat).edit {
                         t.clone_from(&c.text);
                     }
                 })
@@ -585,7 +800,7 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
     let one = |e: &str, l: String, show: El<App>, css: &str| {
         let (to, e2) = (to.clone(), e.to_owned());
         show.key(e.to_owned())
-            .label(l.clone())
+            .label(emoji::spoken(e))
             .tip(format!(":{l}:"))
             .css(css)
             .attr("data-keep-focus", "")
@@ -613,7 +828,13 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
         })
         .collect();
     let any = !own.is_empty();
-    let mut list = div("sc").css("height:252px;margin-top:4px").attr("id", "emoji-list").on(On::Scroll, |a, c| {
+    // Enter takes the first one that was found.
+    let mut first = a
+        .room(chat)
+        .and_then(|r| r.emoji.iter().find(|e| !q.is_empty() && e.name.contains(&q)))
+        .map(|e| format!(":{}:", e.name));
+    let list = div("sc").css("height:252px;margin-top:4px").attr("id", "emoji-list").attr("data-grid", "");
+    let mut list = list.on(On::Scroll, |a, c| {
         if c.scroll.y < 300.0 {
             a.emoji_rows += 1;
         }
@@ -635,6 +856,7 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
         }
     } else {
         let found: Vec<&str> = emoji::find(&q, 80).iter().map(|e| e.as_str()).collect();
+        first = first.or_else(|| found.first().map(|e| (*e).to_owned()));
         if !found.is_empty() {
             list = list.kid(head(t!("Emoji"))).kid(grid(&found));
         } else if !any {
@@ -647,11 +869,18 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
             div("row in").css("height:32px;gap:8px;padding:0 9px").kid(ic("search", 14.0)).kid(
                 super::tags::input("", find, t!("Find an emoji"))
                     .attr("id", "find-emoji")
+                    .attr("data-first", "")
                     .label(t!("Find an emoji"))
                     .css("border:0;background:none;flex:1;min-width:0")
                     .on(On::Input, |a, c| {
                         if let Some(Popup::Emoji { find, .. }) = a.menu.as_mut().map(|m| &mut m.what) {
                             find.clone_from(&c.text);
+                        }
+                    })
+                    .on(On::Key, move |a, c| {
+                        if let (Some(Key::Enter), Some(e)) = (c.key(), &first) {
+                            c.take();
+                            a.pick_emoji(c, &to, e);
                         }
                     }),
             ),
@@ -662,14 +891,14 @@ pub fn emojis(a: &App, find: &str, to: &EmojiFor) -> El<App> {
 // ---- notices ----
 
 /// Why someone at the door is there: a friend's invite, or coming back after being removed.
-pub fn asks(a: &App, k: &crate::model::Knock) -> String {
+pub fn asks(a: &App, k: &crate::model::Knock, room: &str) -> String {
     match &k.back {
         Some((by, when)) if &**by == ME => t!("wants to come back. You removed them {when}.", when = when),
         Some((by, when)) => {
-            t!("wants to come back. {name} removed them {when}.", name = a.name(by), when = when)
+            t!("wants to come back. {name} removed them {when}.", name = a.name_in(by, room), when = when)
         }
         None if &*k.by == ME => t!("wants to join with your invite."),
-        None => t!("wants to join with {name}’s invite.", name = a.name(&k.by)),
+        None => t!("wants to join with {name}’s invite.", name = a.name_in(&k.by, room)),
     }
 }
 
@@ -696,6 +925,18 @@ pub fn bold(text: &str, names: &[(&str, String)]) -> Vec<Kid<App>> {
     out
 }
 
+/// Where it says that someone joined, the last time if they were gone in between.
+fn last_came<'a>(msgs: &'a [Msg], who: &Id) -> Option<&'a Id> {
+    let came = |m: &&Msg| matches!(&m.notice, Some(Notice::Joined { who: w, .. }) if w == who);
+    msgs.iter().rfind(came).map(|m| &m.id)
+}
+
+/// Whether you came after someone else, and so have nothing earlier to share.
+fn came_later(msgs: &[Msg], than: &Msg) -> bool {
+    let me = |m: &Msg| matches!(&m.notice, Some(Notice::Joined { who, open: false, .. }) if &**who == ME);
+    msgs.iter().any(|m| me(m) && m.at > than.at)
+}
+
 fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
     let lk = |l: String| button("lk").kid(l);
     let name = |u: &Id| a.name_in(u, chat);
@@ -716,7 +957,10 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                         .kid(ic("check", 14.0))
                         .kid(t!("Can see earlier messages")),
                 )
-            } else if &**who != ME && a.room(chat).is_some_and(|r| r.history && r.out.is_none()) {
+            } else if &**who != ME
+                && a.room(chat).is_some_and(|r| r.history && r.out.is_none() && r.role(who).is_some())
+                && a.chat(chat).is_some_and(|c| last_came(&c.msgs, who) == Some(&m.id) && !came_later(&c.msgs, m))
+            {
                 let (c, u, id) = (chat.clone(), who.clone(), m.id.clone());
                 Some(lk(t!("Share earlier messages")).click(move |a, cx| {
                     a.ask(cx, Dlg::Unlock { room: c.clone(), who: u.clone(), msg: id.clone() });
@@ -731,6 +975,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         }
         Notice::DeviceAdded { who } => ("laptop", bold(&t!("{who} added a device."), &[("who", name(who))]), None),
         Notice::DeviceGone { who } => ("laptop", bold(&t!("{who} removed a device."), &[("who", name(who))]), None),
+        Notice::Reset { who } if &**who == ME => {
+            ("shield-alert", vec![Kid::Text(t!("You reset your identity.").into())], None)
+        }
         Notice::Reset { who } => {
             let u = who.clone();
             (
@@ -753,7 +1000,9 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
                 end += &t!(" and cleared what they sent");
             }
             end += ".";
-            if *link {
+            // Once there is another one, nothing is left to do.
+            let link = *link && !a.invites.get(chat).is_some_and(|l| l.iter().any(|i| &*i.by == ME));
+            if link {
                 end += &format!(" {}", t!("Your invite link stopped working."));
             }
             words.push(Kid::Text(end.into()));
@@ -763,11 +1012,31 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
         }
         Notice::Left { who } => ("log-out", bold(&t!("{who} left."), &[("who", name(who))]), None),
         Notice::Owner { who } => ("crown", bold(&t!("{who} is now the owner."), &[("who", name(who))]), None),
+        Notice::Overruled { who, by, role } => {
+            let start = if *role {
+                t!("{by} changed what {who} can do while the room was split. That doesn’t count any more.")
+            } else {
+                t!("{by} removed {who} while the room was split. That doesn’t count any more.")
+            };
+            let names: Vec<String> = who.iter().map(name).collect();
+            ("triangle-alert", bold(&start, &[("by", name(by)), ("who", self::who(&names))]), None)
+        }
+        Notice::TwoWays { who } => {
+            let text = t!("A device of {who} sent two different messages as one. Both are here, and it starts over.");
+            ("triangle-alert", bold(&text, &[("who", name(who))]), None)
+        }
         Notice::Call { who, length } => (
             "phone",
             vec![Kid::Text(t!("Call with {name}, {time}", name = a.name(who), time = when::lasted(*length)).into())],
             None,
         ),
+        Notice::Called { who } => ("phone", bold(&t!("You called {who}."), &[("who", name(who))]), None),
+        Notice::TurnedDown { who } => {
+            let u = who.clone();
+            let more =
+                (a.call.is_none() && a.up(who)).then(|| lk(t!("Call back")).click(move |a, c| a.ask_call(c, &u)));
+            ("phone-missed", bold(&t!("You declined a call from {who}."), &[("who", name(who))]), more)
+        }
         Notice::Missed { who, out } => {
             let words = if *out {
                 bold(&t!("{who} didn’t answer."), &[("who", name(who))])
@@ -789,7 +1058,7 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
             ("sparkles", words, None)
         }
     };
-    div("sys")
+    Element::new("article", "sys")
         .key(m.id.clone())
         .attr("id", format!("m-{}", m.id))
         .attr("data-hold", "")
@@ -804,6 +1073,10 @@ fn notice(a: &App, m: &Msg, chat: &Id, n: &Notice) -> El<App> {
 }
 
 // ---- the whole chat ----
+
+/// How much there can be above the end of a chat before the oldest of it goes again. It is far more than any window shows,
+/// so what is left always fills it.
+const FULL: f32 = 5000.0;
 
 /// How far apart two messages can be and still belong together, in milliseconds.
 const APART: i64 = 7 * 60_000;
@@ -887,16 +1160,21 @@ pub fn chat(a: &App) -> El<App> {
         let c = id.clone();
         button("late")
             .key("late")
-            .kid(span("").kid(t!("{n} earlier messages from {names}", n = n, names = who(&names))))
-            .kid(span("lk").css("padding:0 6px").kid(t!("Jump to them")))
+            .kid(span("").kid(if n == 1 {
+                t!("An earlier message from {name}", name = who(&names))
+            } else {
+                t!("{n} earlier messages from {names}", n = n, names = who(&names))
+            }))
+            .kid(span("lk").css("padding:0 6px").kid(if n == 1 { t!("Jump to it") } else { t!("Jump to them") }))
             .click(move |a, cx| {
-                a.chat_mut(&c).late = None;
+                let chat = a.chat_mut(&c);
+                (chat.late, chat.jumped) = (None, Some(first.clone()));
                 a.jump(cx, &c, &first);
             })
     });
     let intro = match (&with, room) {
         (Some(u), _) if empty => Some(hello(a, u)),
-        (None, Some(r)) if r.members.len() == 1 => Some(fresh(a, &id)),
+        (None, Some(r)) if r.members.len() == 1 && r.out.is_none() => Some(fresh(a, &id)),
         _ => None,
     };
     let reads = with.as_ref().and_then(|u| Some((u, a.person(u).bot.as_ref()?))).map(|(_, b)| {
@@ -908,15 +1186,26 @@ pub fn chat(a: &App) -> El<App> {
         };
         div("sys").key("reads").kid(span("gi").kid(ic("eye", 18.0))).kid(span("f1").kids(words))
     });
-    let c2 = id.clone();
+    let (c2, c3) = (id.clone(), id.clone());
     let list = div("msgs sc")
         .key(format!("msgs {id}"))
         .attr("id", "messages")
         .stick()
+        .open_if(a.chat(&id).is_some_and(|c| c.later))
         .on(On::Scroll, move |a, c| {
-            a.far = if c.scroll.y > 140.0 { a.far.max(1) } else { 0 };
             if c.scroll.x < 400.0 {
                 a.older(&c2);
+            }
+            if c.scroll.y < 400.0 {
+                a.newer(&c2);
+            }
+        })
+        .on(On::End, move |a, c| {
+            let near = c.scroll.y <= warble_ui::ui::NEAR;
+            a.far = if near { 0 } else { a.far.max(1) };
+            // Everything that is loaded costs time with every letter that someone types.
+            if near && c.scroll.x > FULL && a.chat(&c3).is_some_and(|c| !c.later && c.edit.is_none()) {
+                a.newest(&c3);
             }
         })
         .kid(
@@ -940,16 +1229,17 @@ fn dock(a: &App, id: &Id) -> El<App> {
     };
     let one = |t: String| vec![Kid::Text(t.into())];
     let mut e = div("dock").key("dock");
-    if a.far > 0 {
-        let new = a.far == 2;
+    if a.far > 0 || conv.is_some_and(|c| c.later) {
+        let (new, here) = (a.far == 2, id.clone());
         let b = button("latest")
             .key("latest")
             .cls_if(new, "new")
             .label(t!("Jump to the newest message"))
             .kid(new.then(|| t!("New message")))
             .kid(ic("arrow-down", 16.0))
-            .click(|a, c| {
+            .click(move |a, c| {
                 a.far = 0;
+                a.newest(&here);
                 c.ask(Ask::ScrollEnd("messages".into()));
             });
         e = e.kid(if new { b } else { b.tip(t!("Newest message")) });
@@ -958,19 +1248,30 @@ fn dock(a: &App, id: &Id) -> El<App> {
         e = e.kid(bar(true, "wifi-off", one(t!("You’re offline. Messages send when you’re back."))).key("offline"));
     }
     if let Some(off) = &a.clock_off {
-        let text = t!("Your {pc}’s clock looks wrong. It’s {off} your friends’.", pc = a.os.pc(), off = off);
-        e = e.kid(bar(true, "clock", one(text)).key("clock").kid(btn("s", t!("Use their time")).click(|a, _| {
+        let (pc, time) = (a.os.pc(), off.by.clone());
+        let text = match (off.sure, off.ahead) {
+            (true, true) => {
+                t!("Your {pc}’s clock looks wrong. It’s {time} ahead of your friends’.", pc = pc, time = time)
+            }
+            (true, false) => {
+                t!("Your {pc}’s clock looks wrong. It’s {time} behind your friends’.", pc = pc, time = time)
+            }
+            // With one or two others, nobody can say whose clock is wrong.
+            _ => t!("Friends can’t see your new messages yet, because your clocks are {time} apart.", time = time),
+        };
+        let fix = btn("s", t!("Use their time")).click(|a, _| {
             a.clock_off = None;
             a.send(Cmd::FixClock);
             a.toast(t!("Your messages go by your friends’ time now")).icon = Some("circle-check");
-        })));
+        });
+        e = e.kid(bar(true, "clock", one(text)).key("clock").kid(off.sure.then_some(fix)));
     }
     let knocks = room.filter(|_| admin).map(|r| r.knocks.as_slice()).unwrap_or_default();
     match knocks {
         [] => {}
         [k] => {
-            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name(&k.who)))];
-            words.push(Kid::Text(format!(" {}", asks(a, k)).into()));
+            let mut words = vec![Kid::El(Element::new("b", "").kid(a.name_in(&k.who, id)))];
+            words.push(Kid::Text(format!(" {}", asks(a, k, id)).into()));
             let (r1, u1, r2, u2) = (id.clone(), k.who.clone(), id.clone(), k.who.clone());
             e = e.kid(
                 bar(false, "user-plus", words)
@@ -980,7 +1281,7 @@ fn dock(a: &App, id: &Id) -> El<App> {
             );
         }
         many => {
-            let names: Vec<String> = many.iter().map(|k| a.name(&k.who)).collect();
+            let names: Vec<String> = many.iter().map(|k| a.name_in(&k.who, id)).collect();
             let r = id.clone();
             e = e.kid(
                 bar(false, "user-plus", bold(&t!("{who} are waiting to join."), &[("who", who(&names))]))
@@ -995,7 +1296,10 @@ fn dock(a: &App, id: &Id) -> El<App> {
         e = e.kid(
             bar(true, "triangle-alert", words)
                 .key("flood")
-                .kid(btn("s g", t!("Ignore")).click(move |a, _| a.chat_mut(&c).flood = None))
+                .kid(btn("s g", t!("Ignore")).click(move |a, _| {
+                    let c = a.chat_mut(&c);
+                    c.ignored = c.flood.take();
+                }))
                 .kid(btn("s", t!("Remove and clear")).click(move |a, cx| a.ask(cx, Dlg::remove_and_clear(&u2, &r)))),
         );
     }
@@ -1020,8 +1324,11 @@ fn dock(a: &App, id: &Id) -> El<App> {
     }
     if let Some(by) = room.and_then(|r| r.out.as_ref()) {
         let r = id.clone();
-        let text =
-            t!("{name} removed you from this room. You can still read what was sent before.", name = a.name_in(by, id));
+        let text = if **by == *ME {
+            t!("You left this room. You can still read what was sent before.")
+        } else {
+            t!("{name} removed you from this room. You can still read what was sent before.", name = a.name_in(by, id))
+        };
         return e.kid(
             div("cmp row gone")
                 .key("gone")
@@ -1029,13 +1336,32 @@ fn dock(a: &App, id: &Id) -> El<App> {
                 .kid(btn("", t!("Delete room")).click(move |a, c| a.ask(c, Dlg::DeleteRoom { room: r.clone() }))),
         );
     }
+    if conv.is_some_and(|c| c.moved) {
+        let update = if a.update.ready.is_some() {
+            btn("p", t!("Restart to update")).click(|a, _| {
+                a.send(Cmd::Restart);
+            })
+        } else {
+            btn("p", t!("Update")).click(|a, _| {
+                a.settings("general");
+                a.check_updates();
+            })
+        };
+        let text = if room.is_some() {
+            t!("This room has moved to a newer version of Warble. Update to rejoin.")
+        } else {
+            t!("This chat has moved to a newer version of Warble. Update to go on.")
+        };
+        return e.kid(div("cmp row gone").key("gone").kid(span("f1 t2").kid(text)).kid(update));
+    }
     e.kid(composer(a, id).key("composer"))
 }
 
 // ---- writing ----
 
-/// The box shows formatting as you type. Letters keep their width, so the caret always lines up.
-fn ink(text: &str, names: &[String]) -> Vec<Ink> {
+/// The box shows formatting as you type. Letters keep their width, so the caret always lines up. The word that ends at the
+/// caret isn't done yet, so nothing is wrong with it.
+fn ink(a: &App, text: &str, names: &[String], caret: usize) -> Vec<Ink> {
     let mut out = Vec::new();
     for (r, p) in format::pieces(text, names) {
         let class = match p {
@@ -1054,6 +1380,11 @@ fn ink(text: &str, names: &[String]) -> Vec<Ink> {
         out.push(Ink { range: r.start + m..r.end - m, class });
         out.push(Ink { range: r.end - m..r.end, class: "mark" });
     }
+    if a.prefs.spelling {
+        let wrong = |r: &std::ops::Range<usize>| matches!(a.spelled.get(&text[r.clone()]), Some(Some(_)));
+        let all = format::words(text, names).into_iter().filter(|r| r.end != caret && wrong(r));
+        out.extend(all.map(|range| Ink { range, class: "wrong" }));
+    }
     out
 }
 
@@ -1069,12 +1400,15 @@ pub enum Offer {
     None(String),
 }
 
-/// The word before the caret that starts with this letter.
+/// What stands between this letter and the caret, if a word begins with it.
+fn after(text: &str, letter: char) -> Option<(usize, &str)> {
+    let (before, rest) = text.rsplit_once(letter)?;
+    before.chars().next_back().is_none_or(char::is_whitespace).then_some((before.len(), rest))
+}
+
+/// The same, if it is still that word.
 fn word(text: &str, letter: char) -> Option<(usize, &str)> {
-    let at = text.rfind(letter)?;
-    let rest = &text[at + letter.len_utf8()..];
-    let clear = text[..at].chars().next_back().is_none_or(char::is_whitespace);
-    (clear && rest.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((at, rest))
+    after(text, letter).filter(|(_, rest)| rest.chars().all(|c| c.is_alphanumeric() || c == '_'))
 }
 
 pub fn offer(a: &App, id: &Id) -> Offer {
@@ -1083,16 +1417,23 @@ pub fn offer(a: &App, id: &Id) -> Offer {
         return Offer::Nothing;
     }
     let text = c.draft.get(..a.caret).unwrap_or(&c.draft);
-    if let (Some((at, w)), Some(r)) = (word(text, '@'), a.room(id)) {
+    if let (Some((at, w)), Some(r)) = (after(text, '@'), a.room(id)) {
         let w = w.to_lowercase();
-        let l: Vec<Id> = r
-            .members
-            .iter()
-            .map(|(u, _)| u.clone())
-            .filter(|u| &**u != ME && a.name_in(u, id).to_lowercase().starts_with(&w))
-            .collect();
-        if !l.is_empty() {
-            return Offer::People(at, l);
+        // Names can have more than one word. Once a whole one is there, what follows is the rest of the message.
+        let whole = |u: &Id| {
+            let is = |n: String| w.strip_prefix(&n.to_lowercase()).is_some_and(|more| more.starts_with(' '));
+            is(a.name_in(u, id)) || is(a.name(u))
+        };
+        if !r.members.iter().any(|(u, _)| whole(u)) {
+            let l: Vec<Id> = r
+                .members
+                .iter()
+                .map(|(u, _)| u.clone())
+                .filter(|u| &**u != ME && plain(&a.name_in(u, id)).starts_with(&plain(&w)))
+                .collect();
+            if !l.is_empty() {
+                return Offer::People(at, l);
+            }
         }
     }
     if let Some((at, w)) = word(text, ':').filter(|(_, w)| w.chars().count() >= 2) {
@@ -1141,7 +1482,10 @@ fn offers(a: &App, id: &Id, o: &Offer) -> Option<El<App>> {
             .attr_if(on, "id", "picked")
             .cls_if(on, "hov")
             .on(On::Enter, move |a, _| a.hi = i)
-            .click(|a, c| a.take_offer(c))
+            .click(move |a, c| {
+                a.hi = i;
+                a.take_offer(c);
+            })
     };
     Some(match o {
         Offer::Nothing => return None,
@@ -1254,7 +1598,8 @@ fn composer(a: &App, id: &Id) -> El<App> {
                         let c = a.cur.clone();
                         let files = &mut a.chat_mut(&c).files;
                         if i < files.len() {
-                            files.remove(i);
+                            let f = files.remove(i);
+                            a.send(Cmd::Unattach(f.path));
                         }
                     }),
             )
@@ -1263,13 +1608,15 @@ fn composer(a: &App, id: &Id) -> El<App> {
 
     let ready = !v.trim().is_empty() || !conv.files.is_empty();
     let (c1, c2) = (id.clone(), id.clone());
-    let names: Vec<String> = names(a, id).into_iter().map(|(n, _)| n).collect();
-    let marks = ink(&v, &names);
+    let marks = ink(a, &v, &names_in(a, id), a.caret);
+    let v2 = v.clone();
     let hint = t!("Message {name}", name = name);
     let field = textarea("", v, hint.clone())
         .attr("id", "composer")
+        .attr("aria-activedescendant", "picked")
         .label(hint)
         .field(|f| f.ink = marks)
+        .menu(move |a, c| box_menu(a, c, "composer", &v2))
         .on(On::Input, |a, c| a.typed(c))
         .on(On::Select, |a, c| {
             a.sel = !c.sel.is_empty();
@@ -1285,25 +1632,29 @@ fn composer(a: &App, id: &Id) -> El<App> {
         .on(On::Key, |a, c| a.compose_key(c));
     let line = div("line")
         .key("line")
-        .kid(ib_s("plus", 18.0, t!("Add a picture or file")).attr("data-plus", "1").attr("id", "add").click(
-            move |a, c| {
-                let mut items = vec![
-                    Item::new(t!("Picture or video")).icon("image").on(|a, _| a.pick_files(true)),
-                    Item::new(t!("File")).icon("paperclip").on(|a, _| a.pick_files(false)),
-                    Item::new(t!("Code block")).icon("square-code").on(|a, c| a.wrap(c, "```\n", "\n```")),
-                ];
-                if !bots::commands(a, &c1).is_empty() {
-                    items.push(Item::new(t!("Bot command")).icon("bot").key("/").on(|a, c| {
-                        let id = a.cur.clone();
-                        a.chat_mut(&id).draft = "/".into();
-                        a.caret = 1;
-                        a.shut = None;
-                        c.focus("composer");
-                    }));
-                }
-                a.items(c, items, Open { up: true, ..Open::default() });
-            },
-        ))
+        .kid(
+            ib_s("plus", 18.0, t!("Add a picture or file"))
+                .attr("data-plus", "1")
+                .attr("id", "add")
+                .attr("aria-haspopup", "menu")
+                .click(move |a, c| {
+                    let mut items = vec![
+                        Item::new(t!("Picture or video")).icon("image").on(|a, _| a.pick_files(true)),
+                        Item::new(t!("File")).icon("paperclip").on(|a, _| a.pick_files(false)),
+                        Item::new(t!("Code block")).icon("square-code").on(|a, c| a.wrap(c, "```\n", "\n```")),
+                    ];
+                    if !bots::commands(a, &c1).is_empty() {
+                        items.push(Item::new(t!("Bot command")).icon("bot").key("/").on(|a, c| {
+                            let id = a.cur.clone();
+                            a.chat_mut(&id).draft = "/".into();
+                            a.caret = 1;
+                            a.shut = None;
+                            c.focus("composer");
+                        }));
+                    }
+                    a.items(c, items, Open { up: true, ..Open::default() });
+                }),
+        )
         .kid(div("tx").kid(field))
         .kid(super::parts::pressed(ib_s("type", 18.0, t!("Formatting")), a.tools).attr("data-keep-focus", "").click(
             |a, c| {
@@ -1318,7 +1669,7 @@ fn composer(a: &App, id: &Id) -> El<App> {
             button("send")
                 .label(t!("Send"))
                 .tip(t!("Send"))
-                .attr("data-key", a.keys("Enter"))
+                .attr("data-key", a.keys(if a.prefs.enter_sends { "Enter" } else { "Ctrl+Enter" }))
                 .attr("data-keep-focus", "")
                 .disabled(!ready)
                 .kid(ic_w(if ready { "arrow-up" } else { "corner-down-left" }, 18.0, if ready { 2.0 } else { 1.55 }))
@@ -1343,10 +1694,10 @@ fn choice(icon: &'static str, label: String) -> El<App> {
 }
 
 pub fn home(a: &App) -> El<App> {
-    let name = a.name(ME);
     let (title, text) = if a.back {
         (
-            t!("Welcome back, {name}", name = name),
+            // With only the recovery code, the name comes later, from a room or another device.
+            a.own_name().map_or_else(|| t!("Welcome back"), |n| t!("Welcome back, {name}", name = n)),
             t!(
                 "Your rooms still know you. Ask a friend in each one for an invite, and you’ll be the same member as before."
             ),
@@ -1383,6 +1734,17 @@ fn stranger(a: &App, u: &Id, size: f32) -> El<App> {
     )
 }
 
+/// Says so if a stranger goes by the name of someone you know.
+fn namesake(a: &App, u: &Id) -> Option<String> {
+    a.namesake(u).map(|(who, n)| {
+        if &*who == ME {
+            t!("They go by the same name as you.")
+        } else {
+            t!("You already know {name}. This may be someone else.", name = n)
+        }
+    })
+}
+
 /// One request opens straight away. Several open as a list, and clicking one shows everything they wrote.
 pub fn requests(a: &App) -> El<App> {
     let open = match a.requests.as_slice() {
@@ -1416,7 +1778,8 @@ pub fn requests(a: &App) -> El<App> {
                                         .kid(Element::new("b", "").kid(a.name(v)))
                                         .kid(Element::new("time", "").kid(a.said(m.at))),
                                 )
-                                .kid(div("rqx").kid(m.text)),
+                                .kid(div("rqx").kid(m.text))
+                                .kid(namesake(a, v).map(|t| div("rqk").kid(t))),
                         )
                         .kid(btn("s g", t!("Delete")).click(move |a, _| a.refuse(&u2)))
                         .kid(btn("s", t!("Accept")).click(move |a, _| a.accept(&u3)))
@@ -1440,7 +1803,8 @@ pub fn requests(a: &App) -> El<App> {
                             )
                             .kid(para("t2").kid(t!(
                                 "They have your link. You share no rooms. Until you accept, they can only send plain text."
-                            ))),
+                            )))
+                            .kid(namesake(a, &u).map(|t| para("rqk").kid(t))),
                     )
                     .kids(sent(&u).into_iter().enumerate().map(|(i, m)| {
                         Element::new("article", if i > 0 { "m" } else { "m first" })

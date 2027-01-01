@@ -3,13 +3,21 @@
 
 //! Notifications.
 
-use warble_ui::Picture;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+
+use warble_ui::style::Family;
+use warble_ui::svg::Svgs;
+use warble_ui::text::{Face, Fit, Run};
 use warble_ui::window::Waker;
+use warble_ui::{Color, Picture, Text};
 
 use super::{News, tell};
+use crate::app::App;
 use crate::live::Wake;
 use crate::model::{Art, Id};
 use crate::t;
+use crate::view::art::initial;
 
 /// What a notification says.
 #[derive(Clone, Default)]
@@ -22,9 +30,105 @@ pub struct Note {
     pub chat: Option<Id>,
     /// The message to answer or jump to.
     pub msg: Option<String>,
-    pub face: Art,
+    pub face: Look,
 }
 
+/// How someone looks in the round place for their picture.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+#[derive(Clone, Default)]
+pub struct Look {
+    art: Art,
+    /// What stands there without a picture.
+    letter: String,
+    /// The colour behind it.
+    color: String,
+}
+
+impl Look {
+    pub fn of(a: &App, who: &str, room: &str) -> Self {
+        let letter = initial(&a.name_in(who, room));
+        Self { art: a.art_in(who, room).clone(), letter, color: a.person(who).color.clone() }
+    }
+
+    /// The picture as a small file.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+    fn png(&self) -> Option<Vec<u8>> {
+        let i = match &self.art {
+            Art::Picture(p) => match p.at(0.0).0 {
+                Picture::Pixels { width, height, data, .. } => {
+                    let all = image::RgbaImage::from_raw(*width, *height, data.to_vec())?;
+                    image::imageops::resize(&all, FACE, FACE, image::imageops::FilterType::Triangle)
+                }
+                Picture::Svg(s) => {
+                    let r = Svgs::default().draw(s, FACE, FACE)?;
+                    let mut i = image::RgbaImage::from_raw(r.width, r.height, r.data)?;
+                    // Such a picture fills all of it, and only its rim could let something through.
+                    i.pixels_mut().for_each(|p| p.0[3] = 255);
+                    i
+                }
+                Picture::Moving(_) => return None,
+            },
+            _ => self.draw_letter()?,
+        };
+        let mut out = std::io::Cursor::new(vec![]);
+        i.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        Some(out.into_inner())
+    }
+
+    /// The same as in the window: a dark tone of the colour on the colour itself.
+    #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+    fn draw_letter(&self) -> Option<image::RgbaImage> {
+        let back = Color::from_hex(self.color.trim_start_matches('#'))?;
+        let ink = back.mix(0.26, Color::from_u8(28, 27, 24, 255), 0.74);
+        let size = FACE as f32;
+        let face = Face {
+            family: Family::Sans,
+            size: size * 0.44,
+            weight: 500,
+            italic: false,
+            line: size,
+            spacing: 0.0,
+            tabular: false,
+            color: ink,
+            underline: false,
+            strike: false,
+        };
+        // Warble's own letters are there at once. The system's have to be looked for.
+        let mut text = Text::new(!self.letter.is_ascii());
+        let set = text.layout(&[Run { text: self.letter.as_str().into(), face, node: 0, space: None }], Fit::default());
+        let line = set.lines.first()?;
+        let mut i = image::RgbaImage::from_pixel(FACE, FACE, bytes(back));
+        for g in &line.glyphs {
+            let (key, x, y) = Text::key(g, 1.0, g.x + (size - line.width) / 2.0, line.baseline + g.y);
+            let Some(b) = text.bitmap(key) else { continue };
+            let each = if b.color { 4 } else { 1 };
+            for (n, dot) in b.data.chunks_exact(each).enumerate() {
+                let n = n as i32;
+                let at = (x + b.left + n % b.width as i32, y - b.top + n / b.width as i32);
+                let Some(under) = i.get_pixel_mut_checked(at.0 as u32, at.1 as u32) else { continue };
+                // An emoji has colours of its own.
+                let (over, much) =
+                    if b.color { (image::Rgba([dot[0], dot[1], dot[2], 255]), dot[3]) } else { (bytes(ink), dot[0]) };
+                for (u, o) in under.0.iter_mut().zip(over.0) {
+                    *u = ((u32::from(*u) * u32::from(255 - much) + u32::from(o) * u32::from(much)) / 255) as u8;
+                }
+            }
+        }
+        Some(i)
+    }
+}
+
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+fn bytes(c: Color) -> image::Rgba<u8> {
+    image::Rgba(c.array().map(|v| (v * 255.0).round() as u8))
+}
+
+/// How many pixels wide and high these pictures are.
+#[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code, reason = "macOS shows the app's own icon"))]
+const FACE: u32 = 96;
+/// A Mac takes a notification off the screen after about five seconds, but a call rings for longer. So it comes up again
+/// until it is answered or swiped away.
+const CALL_AGAIN: Duration = Duration::from_secs(7);
 /// The buttons, as the system hands them back.
 const REPLY: &str = "reply";
 const MUTE: &str = "mute";
@@ -63,20 +167,24 @@ impl About {
 }
 
 /// One notification, ready for the system.
+#[derive(Clone)]
 struct Ready {
-    #[cfg_attr(target_os = "windows", expect(dead_code, reason = "Windows takes all of them away at once"))]
     id: String,
     title: String,
     text: String,
-    /// A small PNG.
+    /// Who it is from.
     #[cfg_attr(target_os = "macos", expect(dead_code, reason = "macOS shows the app's own icon"))]
-    face: Option<Vec<u8>>,
+    face: Look,
     about: About,
 }
 
 enum Do {
     Show(Box<Ready>),
+    /// The same, unless someone has taken the old one away.
+    Change(Box<Ready>),
     Close(String),
+    #[cfg(target_os = "macos")]
+    Look,
 }
 
 /// Shows notifications from a thread of its own, because some desktops take their time.
@@ -87,10 +195,39 @@ impl Notes {
         let (tx, rx) = std::sync::mpsc::channel::<Do>();
         let _ = std::thread::Builder::new().name("notes".into()).spawn(move || {
             let mut sys = sys::Sys::new(wake);
-            while let Ok(d) = rx.recv() {
+            // A call that still rings, and when it comes up again.
+            let mut rings: Option<(Ready, Instant)> = None;
+            loop {
+                let next = match &rings {
+                    Some((_, at)) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                let d = match next {
+                    Ok(d) => d,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        rings = rings.filter(|(r, _)| sys.has(&r.id)).map(|(r, _)| {
+                            sys.show(r.clone(), false);
+                            (r, Instant::now() + CALL_AGAIN)
+                        });
+                        continue;
+                    }
+                };
                 match d {
-                    Do::Show(r) => sys.show(*r),
-                    Do::Close(id) => sys.close(&id),
+                    Do::Show(r) => {
+                        if cfg!(target_os = "macos") && matches!(r.about, About::Call(_)) {
+                            rings = Some(((*r).clone(), Instant::now() + CALL_AGAIN));
+                        }
+                        sys.show(*r, false);
+                    }
+                    Do::Change(r) if sys.has(&r.id) => sys.show(*r, true),
+                    Do::Change(_) => {}
+                    Do::Close(id) => {
+                        rings = rings.filter(|(r, _)| r.id != id);
+                        sys.close(&id);
+                    }
+                    #[cfg(target_os = "macos")]
+                    Do::Look => sys.look(),
                 }
             }
         });
@@ -98,38 +235,69 @@ impl Notes {
     }
 
     pub fn show(&self, n: Note) {
-        let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
-        let r = Ready { id: n.id, title: n.title, text: n.text, face: png(&n.face), about };
-        let _ = self.0.send(Do::Show(Box::new(r)));
+        let _ = self.0.send(Do::Show(Box::new(ready(n))));
     }
 
-    pub fn call(&self, who: &Id, name: String, face: &Art) {
+    /// Shows this in place of the one with the same id, if that is still there.
+    pub fn change(&self, n: Note) {
+        let _ = self.0.send(Do::Change(Box::new(ready(n))));
+    }
+
+    pub fn call(&self, who: &Id, name: String, text: String, face: Look) {
         let about = About::Call(who.clone());
-        let r =
-            Ready { id: format!("call {who}"), title: name, text: t!("Calls you on Warble"), face: png(face), about };
+        let r = Ready { id: format!("call {who}"), title: name, text, face, about };
         let _ = self.0.send(Do::Show(Box::new(r)));
     }
 
     pub fn end_call(&self, who: &Id) {
-        let _ = self.0.send(Do::Close(format!("call {who}")));
+        self.close(format!("call {who}"));
+    }
+
+    pub fn close(&self, id: String) {
+        let _ = self.0.send(Do::Close(id));
+    }
+
+    /// Finds out whether the system shows them.
+    #[cfg_attr(not(target_os = "macos"), expect(clippy::unused_self, reason = "only a Mac says so"))]
+    pub fn look(&self) {
+        #[cfg(target_os = "macos")]
+        let _ = self.0.send(Do::Look);
     }
 }
 
-/// A person's picture as a small file, if they have one.
-fn png(face: &Art) -> Option<Vec<u8>> {
-    let Art::Picture(p) = face else { return None };
-    let Picture::Pixels { width, height, data, .. } = p.at(0.0).0 else { return None };
-    let i = image::RgbaImage::from_raw(*width, *height, data.to_vec())?;
-    let i = image::imageops::thumbnail(&i, 96, 96);
-    let mut out = std::io::Cursor::new(vec![]);
-    i.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+/// Text as it stands in XML, without the letters that can't.
+#[cfg(any(target_os = "windows", test))]
+fn escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\n' | '\t' => out.push(c),
+            '\0'..=' ' if c != ' ' => {}
+            '\u{fffe}' | '\u{ffff}' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn ready(n: Note) -> Ready {
+    let about = n.chat.map_or(About::Nothing, |c| About::Message(c, n.msg));
+    Ready { id: n.id, title: n.title, text: n.text, face: n.face, about }
+}
+
+/// Where the pictures next to notifications are written, because the system wants a file. It is emptied at every start.
+pub fn faces() -> std::path::PathBuf {
+    super::data_dir().join("faces")
 }
 
 /// Writes a picture where the system can read it.
 #[cfg(not(target_os = "macos"))]
 fn face_file(png: &[u8]) -> Option<std::path::PathBuf> {
-    let dir = super::data_dir().join("faces");
+    let dir = faces();
     let to = dir.join(format!("{}.png", warble_crypto::Hash::of("warble face", &[png]).short()));
     if !to.exists() {
         std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&to, png)).ok()?;
@@ -187,6 +355,12 @@ mod sys {
                         if let Some(a) = about {
                             tell(&wake, a.clicked(&what));
                         }
+                    } else if member == "ActivationToken" {
+                        // It comes right before the click that it belongs to.
+                        let Ok((n, t)) = m.body().deserialize::<(u32, String)>() else { continue };
+                        if shown.lock().is_ok_and(|s| s.about.contains_key(&n)) {
+                            tell(&wake, crate::os::News::Token(t));
+                        }
                     } else if member == "NotificationClosed" {
                         let Ok((n, _)) = m.body().deserialize::<(u32, u32)>() else { continue };
                         if let Ok(mut s) = shown.lock() {
@@ -200,7 +374,8 @@ mod sys {
             Ok(())
         }
 
-        pub fn show(&mut self, r: Ready) {
+        /// This one takes the place of the one before by itself, so it doesn't matter if it is shown again.
+        pub fn show(&mut self, r: Ready, _again: bool) {
             if self.bus.is_none()
                 && let Err(e) = self.connect()
             {
@@ -221,7 +396,7 @@ mod sys {
             if call {
                 hints.insert("urgency", 2u8.into());
             }
-            if let Some(f) = r.face.as_deref().and_then(face_file) {
+            if let Some(f) = r.face.png().as_deref().and_then(face_file) {
                 hints.insert("image-path", f.display().to_string().into());
             }
             let text = if self.markup {
@@ -245,6 +420,10 @@ mod sys {
             }
         }
 
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.lock().is_ok_and(|s| s.ids.contains_key(id))
+        }
+
         pub fn close(&mut self, id: &str) {
             let n = self.shown.lock().ok().and_then(|mut s| s.ids.remove(id));
             if let (Some(n), Some(bus)) = (n, &self.bus) {
@@ -256,47 +435,109 @@ mod sys {
 
 #[cfg(target_os = "windows")]
 mod sys {
-    use tauri_winrt_notification::{IconCrop, Scenario, Toast};
-    use windows::UI::Notifications::ToastNotificationManager;
-    use windows::core::HSTRING;
+    use std::collections::HashMap;
 
-    use super::{About, Ready, Wake, Waker, face_file, tell};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+    use windows::core::{HSTRING, IInspectable, Interface, Result};
+
+    use super::{About, Ready, Wake, Waker, escaped, face_file, tell};
+
+    /// Windows finds a notification again by its tag and its group.
+    const GROUP: &str = "warble";
 
     pub struct Sys {
         wake: Waker<Wake>,
+        /// The ones that weren't taken away.
+        shown: HashMap<String, ToastNotification>,
+    }
+
+    /// A tag has at most 64 letters.
+    fn tag(id: &str) -> HSTRING {
+        HSTRING::from(&warble_crypto::Hash::of("warble note", &[id.as_bytes()]).hex()[..32])
+    }
+
+    fn xml(r: &Ready) -> String {
+        let call = matches!(r.about, About::Call(_));
+        let call = if call { " scenario=\"incomingCall\" useButtonStyle=\"true\"" } else { "" };
+        let face = r.face.png().as_deref().and_then(face_file).map(|f| {
+            let (f, alt) = (escaped(&f.display().to_string()), escaped(&r.title));
+            format!("<image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"file:///{f}\" alt=\"{alt}\"/>")
+        });
+        let buttons = r.about.buttons().into_iter();
+        let button = |(id, l): (&str, String)| {
+            let look = match id {
+                super::ANSWER => " hint-buttonStyle=\"Success\"",
+                super::DECLINE => " hint-buttonStyle=\"Critical\"",
+                _ => "",
+            };
+            format!("<action content=\"{}\" arguments=\"{id}\"{look}/>", escaped(&l))
+        };
+        let buttons: String = buttons.map(button).collect();
+        format!(
+            "<toast{call}><visual><binding template=\"ToastGeneric\">{}<text>{}</text><text>{}</text></binding></visual>\
+             <audio silent=\"true\"/><actions>{buttons}</actions></toast>",
+            face.unwrap_or_default(),
+            escaped(&r.title),
+            escaped(&r.text),
+        )
     }
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
-            Self { wake }
-        }
-
-        pub fn show(&mut self, r: Ready) {
-            let mut t = Toast::new(crate::os::APP_ID).title(&r.title).text1(&r.text).sound(None);
-            if let Some(f) = r.face.as_deref().and_then(face_file) {
-                t = t.icon(&f, IconCrop::Circular, &r.title);
-            }
-            for (id, label) in r.about.buttons() {
-                t = t.add_button(&label, id);
-            }
-            if matches!(r.about, About::Call(_)) {
-                t = t.scenario(Scenario::IncomingCall);
-            }
-            let (wake, about) = (self.wake.clone(), r.about);
-            t = t.on_activated(move |b| {
-                tell(&wake, about.clicked(b.as_deref().unwrap_or_default()));
-                Ok(())
-            });
-            if let Err(e) = t.show() {
-                log::warn!("a notification can't be shown: {e}");
-            }
-        }
-
-        /// Only calls are taken away again, and they are the only ones that stay by themselves.
-        pub fn close(&mut self, _: &str) {
-            let clear = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
-            if let Err(e) = clear() {
+            // Nobody answers to those of an earlier run any more, and what they say may be gone.
+            let all = || ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(crate::os::APP_ID));
+            if let Err(e) = all() {
                 log::debug!("no notification to take away: {e}");
+            }
+            Self { wake, shown: HashMap::new() }
+        }
+
+        fn make(&self, r: &Ready, again: bool) -> Result<ToastNotification> {
+            let x = XmlDocument::new()?;
+            x.LoadXml(&HSTRING::from(xml(r)))?;
+            let t = ToastNotification::CreateToastNotification(&x)?;
+            if !r.id.is_empty() {
+                t.SetTag(&tag(&r.id))?;
+                t.SetGroup(&HSTRING::from(GROUP))?;
+            }
+            t.SetSuppressPopup(again)?;
+            let (wake, about) = (self.wake.clone(), r.about.clone());
+            t.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, what| {
+                let what = what.as_ref().and_then(|w| w.cast::<ToastActivatedEventArgs>().ok());
+                let button = what.and_then(|w| w.Arguments().ok()).map(|b| b.to_string());
+                tell(&wake, about.clicked(button.as_deref().unwrap_or_default()));
+                Ok(())
+            }))?;
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::os::APP_ID))?.Show(&t)?;
+            Ok(t)
+        }
+
+        /// With `again`, it only takes the place of the one before and doesn't pop up another time.
+        pub fn show(&mut self, r: Ready, again: bool) {
+            match self.make(&r, again) {
+                Ok(_) if r.id.is_empty() => {}
+                Ok(t) => _ = self.shown.insert(r.id, t),
+                Err(e) => log::warn!("a notification can't be shown: {e}"),
+            }
+        }
+
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.contains_key(id)
+        }
+
+        /// Takes it off the screen, and out of the list of those that nobody has looked at.
+        pub fn close(&mut self, id: &str) {
+            let Some(t) = self.shown.remove(id) else { return };
+            let app = HSTRING::from(crate::os::APP_ID);
+            let hide = || ToastNotificationManager::CreateToastNotifierWithId(&app)?.Hide(&t);
+            let forget =
+                || ToastNotificationManager::History()?.RemoveGroupedTagWithId(&tag(id), &HSTRING::from(GROUP), &app);
+            for r in [hide(), forget()] {
+                if let Err(e) = r {
+                    log::debug!("no notification to take away: {e}");
+                }
             }
         }
     }
@@ -306,6 +547,7 @@ mod sys {
 mod sys {
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use block2::{DynBlock, RcBlock};
@@ -314,9 +556,10 @@ mod sys {
     use objc2::{AnyThread, DefinedClass, define_class, msg_send};
     use objc2_foundation::{NSArray, NSBundle, NSError, NSSet, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+        UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+        UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
+        UNNotificationDismissActionIdentifier, UNNotificationInterruptionLevel, UNNotificationPresentationOptions,
+        UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNUserNotificationCenter,
         UNUserNotificationCenterDelegate,
     };
 
@@ -344,7 +587,9 @@ mod sys {
                 let id = r.notification().request().identifier().to_string();
                 let button = r.actionIdentifier().to_string();
                 let about = self.ivars().shown.lock().ok().and_then(|mut s| s.remove(&id));
-                if let Some(a) = about {
+                // SAFETY: the system sets it once, before the program starts.
+                let away = button == unsafe { UNNotificationDismissActionIdentifier }.to_string();
+                if let Some(a) = about.filter(|_| !away) {
                     tell(&self.ivars().wake, a.clicked(&button));
                 }
                 done.call(());
@@ -371,23 +616,29 @@ mod sys {
     }
 
     pub struct Sys {
+        wake: Waker<Wake>,
         center: Option<(Retained<UNUserNotificationCenter>, Retained<Delegate>)>,
         shown: Shown,
         next: u64,
         asked: Cell<bool>,
+        /// The system said no when it was asked in this run. Until someone changes that, it may go on saying that nobody has
+        /// decided yet.
+        refused: Arc<AtomicBool>,
     }
 
     impl Sys {
         pub fn new(wake: Waker<Wake>) -> Self {
-            let shown = Shown::default();
+            let (shown, to) = (Shown::default(), wake.clone());
             // Outside of an app bundle there is no notification centre, and asking for it would end the program.
             let center = NSBundle::mainBundle().bundleIdentifier().map(|_| {
                 let c = UNUserNotificationCenter::currentNotificationCenter();
                 let d = Delegate::new(wake, shown.clone());
                 c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
+                // Nobody answers to those of an earlier run any more, and what they say may be gone.
+                c.removeAllDeliveredNotifications();
                 (c, d)
             });
-            Self { center, shown, next: 0, asked: Cell::new(false) }
+            Self { wake: to, center, shown, next: 0, asked: Cell::new(false), refused: Arc::default() }
         }
 
         /// The system asks for leave with the first notification, not at the first start.
@@ -415,7 +666,11 @@ mod sys {
                     &NSString::from_str(id),
                     &NSArray::from_retained_slice(&actions),
                     &NSArray::new(),
-                    UNNotificationCategoryOptions::empty(),
+                    // Whoever swipes a call away doesn't want to see it again.
+                    match about {
+                        About::Call(_) => UNNotificationCategoryOptions::CustomDismissAction,
+                        _ => UNNotificationCategoryOptions::empty(),
+                    },
                 )
             };
             let some = || Some(String::new());
@@ -424,10 +679,18 @@ mod sys {
                 set("direct", &About::Message("@".into(), some())),
                 set("call", &About::Call("@".into())),
             ]));
-            let done = RcBlock::new(|yes: Bool, _: *mut NSError| {
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
+            let done = RcBlock::new(move |yes: Bool, e: *mut NSError| {
+                refused.store(!yes.as_bool(), Ordering::Relaxed);
                 if !yes.as_bool() {
-                    log::info!("the system shows no notifications of Warble");
+                    // SAFETY: the system hands over an error or nothing, and it lives through this call.
+                    let why = unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string());
+                    log::info!(
+                        "the system shows no notifications of Warble: {}",
+                        why.as_deref().unwrap_or("not allowed")
+                    );
                 }
+                tell(&wake, crate::os::News::Notes(yes.as_bool()));
             });
             c.requestAuthorizationWithOptions_completionHandler(
                 UNAuthorizationOptions::Alert | UNAuthorizationOptions::Badge,
@@ -435,7 +698,24 @@ mod sys {
             );
         }
 
-        pub fn show(&mut self, r: Ready) {
+        /// Whoever said no once, or left while the system was asking, isn't asked again.
+        pub fn look(&self) {
+            let Some((c, _)) = &self.center else { return };
+            let (wake, refused) = (self.wake.clone(), self.refused.clone());
+            let done = RcBlock::new(move |s: std::ptr::NonNull<UNNotificationSettings>| {
+                // SAFETY: the system hands them over, and they live through this call.
+                let may = match unsafe { s.as_ref() }.authorizationStatus() {
+                    UNAuthorizationStatus::Denied => false,
+                    UNAuthorizationStatus::NotDetermined => !refused.load(Ordering::Relaxed),
+                    _ => true,
+                };
+                tell(&wake, crate::os::News::Notes(may));
+            });
+            c.getNotificationSettingsWithCompletionHandler(&done);
+        }
+
+        /// With `again`, it only takes the place of the one before and doesn't pop up another time.
+        pub fn show(&mut self, r: Ready, again: bool) {
             let Some((c, _)) = &self.center else { return };
             self.ask(c);
             let n = UNMutableNotificationContent::new();
@@ -448,6 +728,9 @@ mod sys {
                 About::Call(_) => "call",
             };
             n.setCategoryIdentifier(&NSString::from_str(kind));
+            if again {
+                n.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
+            }
             self.next += 1;
             let id = if r.id.is_empty() { format!("note {}", self.next) } else { r.id };
             if let Ok(mut s) = self.shown.lock() {
@@ -457,7 +740,14 @@ mod sys {
             c.addNotificationRequest_withCompletionHandler(&q, None);
         }
 
+        pub fn has(&self, id: &str) -> bool {
+            self.shown.lock().is_ok_and(|s| s.contains_key(id))
+        }
+
         pub fn close(&mut self, id: &str) {
+            if let Ok(mut s) = self.shown.lock() {
+                s.remove(id);
+            }
             let Some((c, _)) = &self.center else { return };
             c.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[NSString::from_str(id)]));
         }
@@ -469,6 +759,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_someone_writes_is_only_text() {
+        assert_eq!(escaped("<b> & \"x\"\u{0}\u{1b}\n"), "&lt;b&gt; &amp; &quot;x&quot;\n");
+    }
+
+    #[test]
     fn buttons() {
         let room = About::Message("r1".into(), Some("m".into()));
         assert_eq!(room.buttons().iter().map(|b| b.0).collect::<Vec<_>>(), [REPLY, MUTE]);
@@ -478,5 +773,31 @@ mod tests {
         assert_eq!(About::Message("@x".into(), Some("m".into())).buttons().len(), 1);
         assert!(matches!(About::Call("x".into()).clicked(DECLINE), News::Answer(_, false)));
         assert!(matches!(About::Nothing.clicked("default"), News::Open));
+    }
+
+    /// Everyone has a face there, not only those with a photo of their own.
+    #[test]
+    fn everyone_has_a_face() {
+        let look = |art, letter: &str| Look { art, letter: letter.into(), color: "#CFDDB8".into() };
+        let photo =
+            Picture::Pixels { id: 1, width: 2, height: 2, data: std::sync::Arc::new([9, 90, 200, 255].repeat(4)) };
+        let all = [
+            ("letter", look(Art::Letter, "M")),
+            ("other", look(Art::Letter, "Ж")),
+            ("own", look(Art::Picture(crate::view::art::preset_picture("cat").unwrap()), "M")),
+            ("photo", look(Art::Picture(photo), "M")),
+        ];
+        for (name, l) in all {
+            let png = l.png().unwrap_or_else(|| panic!("{name}: no picture"));
+            if let Some(dir) = std::env::var_os("WARBLE_PICTURES") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), &png).unwrap();
+            }
+            let i = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(i.dimensions(), (FACE, FACE), "{name}");
+            assert!(i.pixels().all(|p| p.0[3] == 255), "{name}");
+            let tones: std::collections::HashSet<_> = i.pixels().collect();
+            assert_eq!(tones.len() == 1, name == "photo", "{name}: {} tones", tones.len());
+        }
+        assert!(Look::default().png().is_none());
     }
 }

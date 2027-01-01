@@ -14,7 +14,7 @@ use warble_crypto::file::new_key;
 use warble_crypto::hybrid::{Signature, Use};
 use warble_crypto::identity::Master;
 use warble_crypto::vault::{self, Cost, Locked};
-use warble_crypto::{Hash, pack, random, seal, unpack};
+use warble_crypto::{Hash, pack, random, seal, unpack, unpack_open};
 use warble_net::Here;
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, What};
@@ -22,12 +22,15 @@ use warble_sync::room::{Cx, Me, Room};
 use warble_sync::store::{OpKind, Store};
 use zeroize::Zeroizing;
 
-use crate::account::{self, Account, Kept, Secrets};
+use crate::account::{self, Account, Kept, Secrets, Trace};
 use crate::api::Event;
-use crate::node::{End, Node, clock, cx};
+use crate::node::{End, Node, clock, cx, ticks};
 use crate::wire::Wire;
 use crate::{Config, Fail, Res};
 
+/// How long a copy waits until it goes over a public relay, and how long after the one before.
+const COPY_WAITS: Duration = Duration::from_secs(60);
+const COPY_EACH: Duration = Duration::from_secs(5);
 const MONTH: i64 = 30 * 86_400_000;
 /// The largest copy a friend holds.
 const MOST: usize = 4 << 20;
@@ -62,6 +65,34 @@ struct Record {
     cards: Vec<(DeviceCard, Here)>,
 }
 
+/// The [`Trace`] of one of a person's devices, sealed to their recovery code. What others leave in the DHT for that device
+/// can only be found with it, so without it a new device that takes its place would have to know where they are.
+#[derive(Serialize, Deserialize)]
+struct Trail {
+    /// The hash of what is sealed, so that a device can tell without the recovery code whether it still counts.
+    of: Hash,
+    sealed: Vec<u8>,
+}
+
+/// How many devices of others in each room are in a copy.
+const FRIENDS: usize = 5;
+
+/// What friends hold may be opened years later, by any version and with nothing but the recovery code. So the first byte
+/// says how the rest is written.
+const FORM: u8 = 1;
+
+const TRAIL: &[u8] = b"warble trail";
+/// What the devices whose place this one takes found others by.
+const OLD: &str = "old traces";
+
+fn note_old(store: &Store, trace: Trace) -> Res {
+    let mut all: Vec<Trace> = store.get(OLD)?.unwrap_or_default();
+    all.retain(|t| *t != trace);
+    all.insert(0, trace);
+    all.truncate(8);
+    Ok(store.set(OLD, &all)?)
+}
+
 /// Direct messages for someone who is away.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeldBag {
@@ -81,6 +112,10 @@ pub struct Hold {
     pub ring_due: bool,
     made: Option<Instant>,
     mine: Option<Copy>,
+    /// Who still gets that copy, and when. Over a public relay it isn't sent while there may be more urgent things.
+    owed: HashMap<Hash, Instant>,
+    /// Which devices of others in each room are in the last copy, and whether it says where they are.
+    friends: HashMap<Hash, Vec<(Hash, bool)>>,
     /// Up to which operation each chat was left with the bot.
     given: HashMap<Hash, Hash>,
 }
@@ -123,11 +158,41 @@ impl Node {
         self.keep("ring", Some(&random::<32>()))
     }
 
+    /// What the devices that this one takes the place of found others by.
+    pub fn old_traces(&self) -> Vec<Trace> {
+        self.store.get(OLD).ok().flatten().unwrap_or_default()
+    }
+
+    /// Everything is found again.
+    pub fn forget_old_traces(&self) -> Res {
+        Ok(self.store.unset(OLD)?)
+    }
+
+    fn leave_trail(&mut self) -> Res {
+        let trace = pack(&self.account.trace());
+        let of = Hash::of("warble trail", &[&trace]);
+        let name = format!("trail/{}", self.me.device.hex());
+        if self.keeps.get::<Trail>(&name).is_none_or(|t| t.of != of) {
+            let sealed = seal::seal_to(&self.account.copy, TRAIL, &[&[FORM][..], &trace].concat())?;
+            self.keep(&name, Some(&Trail { of, sealed }))?;
+        }
+        let own: Vec<String> = self.own_cards().iter().map(|c| c.what.id().hex()).collect();
+        let gone: Vec<String> =
+            self.keeps.all("trail/").filter(|(d, _)| !own.iter().any(|o| o == d)).map(|(d, _)| d.to_owned()).collect();
+        for d in gone {
+            self.keep::<Trail>(&format!("trail/{d}"), None)?;
+        }
+        Ok(())
+    }
+
     fn write_copy(&mut self) -> Res {
+        self.leave_trail()?;
         let ring = self.ring()?;
         let me = self.me.id;
         let mut cards: HashMap<Hash, (DeviceCard, Here)> = HashMap::new();
+        cards.insert(self.me.device, (self.me.card.what.clone(), self.here()));
         let mut rooms = vec![];
+        let mut friends = HashMap::new();
         for (id, p) in &self.places {
             if p.kind == warble_sync::members::Kind::Own || !p.room.is_member(&self.me) {
                 continue;
@@ -135,18 +200,23 @@ impl Node {
             rooms.push(*id);
             let list = p.room.list();
             let mut all: Vec<_> = list.devices().filter(|(_, c)| c.person != me).collect();
-            all.sort_by_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
-            for (d, c) in all.into_iter().take(5) {
-                let at = self.store.get(&format!("at {}", d.hex()))?.unwrap_or_default();
-                cards.entry(*d).or_insert_with(|| (c.clone(), at));
+            // Once for each, because links come and go meanwhile.
+            all.sort_by_cached_key(|(d, _)| (!self.is_near(d), !self.heard.get(d).is_some_and(|h| h.open)));
+            let mut some = vec![];
+            for (d, c) in all.into_iter().take(FRIENDS) {
+                let at: Option<Here> = self.store.get(&format!("at {}", d.hex()))?;
+                some.push((*d, at.is_some()));
+                cards.entry(*d).or_insert_with(|| (c.clone(), at.unwrap_or_default()));
             }
+            friends.insert(*id, some);
         }
+        self.hold.friends = friends;
         let r = Record { keeps: self.keeps.snapshot(), rooms, cards: cards.into_values().collect() };
         let k = new_key();
         let sealed = Sealed {
             ring: seal::seal(&ring, &me.0, &k),
             copy: seal::seal_to(&self.account.copy, &me.0, &k)?,
-            body: seal::seal(&k, &me.0, &pack(&r)),
+            body: seal::seal(&k, &me.0, &[&[FORM][..], &pack(&r)].concat()),
         };
         if sealed.body.len() > MOST {
             return Err("the copy for friends is too big".into());
@@ -156,11 +226,48 @@ impl Node {
         self.store.set("copy number", &number)?;
         let sig = self.me.key.sign(Use::Record, &Copy::print(&me, number, &sealed));
         let c = Copy { who: me, number, by: self.me.card.clone(), sig, sealed };
-        for l in self.net.links() {
-            l.send(pack(&Wire::Copy(Box::new(c.clone()))));
-        }
         self.hold.mine = Some(c);
+        for l in self.net.links() {
+            self.give_copy(l.device());
+        }
         Ok(())
+    }
+
+    /// A device is to get the copy of this person's own lists. It is large, and through a public relay not much gets
+    /// through at once. Those who have just come into a room have more urgent things to say.
+    fn give_copy(&mut self, d: Hash) {
+        if self.net.link(&d).is_some_and(|l| l.is_public()) {
+            let last = self.hold.owed.values().max().copied();
+            let next = last.map_or(Instant::now() + COPY_WAITS, |t| t + COPY_EACH);
+            self.hold.owed.entry(d).or_insert(next);
+        } else if let Some(c) = &self.hold.mine {
+            self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+        }
+    }
+
+    fn give_copies(&mut self) {
+        let due: Vec<Hash> = self.hold.owed.iter().filter(|(_, t)| **t <= Instant::now()).map(|(d, _)| *d).collect();
+        for d in due {
+            self.hold.owed.remove(&d);
+            if let Some(c) = &self.hold.mine {
+                self.send_big(&d, &Wire::Copy(Box::new(c.clone())));
+            }
+        }
+    }
+
+    /// The members of a room changed. Without someone who is in it, a new device would never find its way back there, and
+    /// people make a room first and let others in afterwards.
+    pub fn friends_changed(&mut self, room: &Hash) {
+        let Some(p) = self.places.get(room).filter(|p| p.kind != warble_sync::members::Kind::Own) else { return };
+        let list = p.room.list();
+        let there = list.devices().filter(|(_, c)| c.person != self.me.id).count();
+        let some = self.hold.friends.get(room).map_or(&[][..], Vec::as_slice);
+        self.hold.due |= some.len() < there.min(FRIENDS) || some.iter().any(|(d, _)| list.device(d).is_none());
+    }
+
+    /// Somebody said where they are.
+    pub fn friend_is_somewhere(&mut self, d: &Hash) {
+        self.hold.due |= self.hold.friends.values().flatten().any(|(f, at)| f == d && !at);
     }
 
     /// Tells a device which copies there are of its person's lists.
@@ -187,8 +294,8 @@ impl Node {
         if let Some(n) = numbers.iter().max().filter(|n| **n > known.max(mine) || waits) {
             self.send(d, &Wire::WantCopy { who, number: *n });
         }
-        if let Some(c) = self.hold.mine.as_ref().filter(|c| !numbers.contains(&c.number)) {
-            self.send(d, &Wire::Copy(Box::new(c.clone())));
+        if self.hold.mine.as_ref().is_some_and(|c| !numbers.contains(&c.number)) {
+            self.give_copy(*d);
         }
     }
 
@@ -198,7 +305,7 @@ impl Node {
             let mut all = self.copies(&who);
             all.extend(self.hold.mine.clone().filter(|c| c.who == who));
             if let Some(c) = all.into_iter().find(|c| c.number == number) {
-                self.send(d, &Wire::Copy(Box::new(c)));
+                self.send_big(d, &Wire::Copy(Box::new(c)));
             }
         }
         Ok(())
@@ -242,28 +349,41 @@ impl Node {
         let me = self.me.id;
         let open = |k: Option<Vec<u8>>| -> Option<Record> {
             let k: [u8; 32] = k?.try_into().ok()?;
-            unpack(&seal::open(&k, &me.0, &c.sealed.body).ok()?).ok()
+            unpack_open(seal::open(&k, &me.0, &c.sealed.body).ok()?.strip_prefix(&[FORM])?).ok()
         };
         let ring = self.keeps.get::<[u8; 32]>("ring");
         let r = open(ring.and_then(|r| seal::open(&r, &me.0, &c.sealed.ring).ok()));
         let words = waits.and_then(|s| <[u8; 64]>::try_from(s).ok()).map(seal::Box::from_seed);
-        let r = r.or_else(|| open(words.and_then(|b| b.open(&me.0, &c.sealed.copy).ok())));
+        let r = r.or_else(|| open(words.as_ref().and_then(|b| b.open(&me.0, &c.sealed.copy).ok())));
         let Some(r) = r else { return Ok(()) };
         self.store.set("copy taken", &c.number)?;
         self.store.unset("copy seed")?;
+        for (name, _, v) in &r.keeps {
+            if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
+                && let Ok(t) = unpack_open::<Trail>(v)
+                && let Some(trace) =
+                    b.open(TRAIL, &t.sealed).ok().and_then(|s| unpack_open(s.strip_prefix(&[FORM])?).ok())
+            {
+                note_old(&self.store, trace)?;
+            }
+        }
         self.take_copied(r.keeps)?;
         self.lost(&r.rooms, r.cards)
     }
 
     /// Notes rooms that this device still has to find its way back into.
     fn lost(&mut self, rooms: &[Hash], cards: Vec<(DeviceCard, Here)>) -> Res {
-        let left = |r: &Hash| self.keeps.get::<bool>(&format!("left/{}", r.hex())) == Some(true);
+        let left = |r: &Hash| self.keeps.get::<i64>(&format!("left/{}", r.hex())).is_some();
         let new: Vec<Hash> = rooms.iter().filter(|r| !self.places.contains_key(r) && !left(r)).copied().collect();
         if new.is_empty() {
             return Ok(());
         }
         let mut lost: Vec<Hash> = self.store.get("lost rooms")?.unwrap_or_default();
-        lost.extend(new.iter().filter(|r| !lost.contains(r)).copied().collect::<Vec<_>>());
+        let more: Vec<Hash> = new.into_iter().filter(|r| !lost.contains(r)).collect();
+        if !more.is_empty() {
+            self.look_again();
+        }
+        lost.extend(more);
         self.store.set("lost rooms", &lost)?;
         let mut old: Vec<DeviceCard> = self.store.get("lost cards")?.unwrap_or_default();
         for (c, at) in cards {
@@ -284,6 +404,7 @@ impl Node {
             (self.hold.due, self.hold.made) = (false, Some(Instant::now()));
             self.write_copy()?;
         }
+        self.give_copies();
         self.leave_with_bots()
     }
 
@@ -291,11 +412,19 @@ impl Node {
 
     /// Tells everyone in a direct message which bot holds them while this person is away.
     pub fn tell_holder(&mut self) -> Res {
-        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
         for id in self.places.keys().copied().collect::<Vec<_>>() {
-            if self.places[&id].is_direct() && self.places[&id].room.is_member(&self.me) {
-                self.say(&id, &What::Keep { name: "holds".into(), value: value.clone() })?;
-            }
+            self.tell_holder_to(&id)?;
+        }
+        Ok(())
+    }
+
+    /// The same for one direct message, which may be new.
+    pub fn tell_holder_to(&mut self, room: &Hash) -> Res {
+        let value = self.keeps.get::<Hash>("holds").map(|b| pack(&b));
+        let p = &self.places[room];
+        if p.is_direct() && p.room.is_member(&self.me) && (value.is_some() || self.holder(room, &self.me.id).is_some())
+        {
+            self.say(room, &What::Keep { name: "holds".into(), value })?;
         }
         Ok(())
     }
@@ -306,7 +435,7 @@ impl Node {
         let all = self.store.of_kind(p.room.n, OpKind::Keep).ok()?;
         let last = all.into_iter().rev().find(|o| p.room.person_of(&o.link.by) == Some(*who))?;
         match last.what? {
-            What::Keep { name, value: Some(v) } if name == "holds" => unpack(&v).ok(),
+            What::Keep { name, value: Some(v) } if name == "holds" => unpack_open(&v).ok(),
             _ => None,
         }
     }
@@ -355,6 +484,7 @@ impl Node {
             let k = account::inbox(&self.account.device).open(&b.room.0, k)?;
             let k: [u8; 32] = k.try_into().map_err(|_| Fail::from("it makes no sense"))?;
             let plain = seal::open(&k, &b.room.0, &b.body)?;
+            self.wake(&b.room)?;
             let cx = cx!(self);
             let Some(p) = self.places.get_mut(&b.room) else { return Ok(()) };
             let ops = p.room.take_parcel(cx, &plain)?;
@@ -429,11 +559,14 @@ impl Node {
     }
 
     pub fn export(&mut self, path: PathBuf, history: bool, pass: Option<Zeroizing<String>>) -> Res {
-        let mut s = self.secrets()?;
-        if s.master.is_some() && pass.is_none() {
-            return Err("save the recovery code first, because only it opens the backup".into());
+        let s = self.secrets()?;
+        // The backup doesn't hold the code, so nobody would have it once this device is gone.
+        if s.master.is_some() {
+            return Err("save the recovery code first".into());
         }
-        s.master = None;
+        if pass.is_none() && !self.is_code_saved() {
+            return Err("nobody has the recovery code, so the backup needs a passphrase".into());
+        }
         let key: [u8; 32] = random();
         let lock = match &pass {
             Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),
@@ -443,6 +576,7 @@ impl Node {
         let other = Store::open(&temp, &key)?;
         self.store.copy_to(&other)?;
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
+        other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
         other.unset("kept")?;
         if !history {
             other.forget_history()?;
@@ -466,15 +600,20 @@ impl Node {
         tokio::task::spawn_blocking(move || {
             let old = Opened::new(&dir, &path, &secret);
             jobs.run(move |n| {
-                let r = old.map_err(|e| (e, "secret")).and_then(|old| {
-                    let Ok(Some(b)) = old.store().get::<Backup>("backup") else {
-                        return Err(("that is not a backup of Warble".into(), "damaged"));
-                    };
-                    if b.person.id() != n.me.id {
-                        return Err(("it belongs to someone else".into(), "person"));
-                    }
-                    n.take_in(old.store()).map_err(|e| (e, "damaged"))
-                });
+                let r = old
+                    .map_err(|e| {
+                        let why = wrong(&e);
+                        (e, why)
+                    })
+                    .and_then(|old| {
+                        let Ok(Some(b)) = old.store().get::<Backup>("backup") else {
+                            return Err(("that is not a backup of Warble".into(), "damaged"));
+                        };
+                        if b.person.id() != n.me.id {
+                            return Err(("it belongs to someone else".into(), "person"));
+                        }
+                        n.take_in(old.store()).map_err(|e| (e, "damaged"))
+                    });
                 if let Err((e, _)) = &r {
                     tracing::warn!("the backup can't be taken in: {e}");
                 }
@@ -485,7 +624,7 @@ impl Node {
 
     fn take_in(&mut self, old: &Store) -> Res {
         let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
-        let left = |r: &Hash| self.keeps.get::<bool>(&format!("left/{}", r.hex())) == Some(true);
+        let left = |r: &Hash| self.keeps.get::<i64>(&format!("left/{}", r.hex())).is_some();
         let mut keeps: Vec<(String, Moment, Option<Vec<u8>>)> = vec![];
         for (name, (at, value)) in old.all::<(Moment, Option<Vec<u8>>)>("copied ")? {
             keeps.push((name.trim_start_matches("copied ").to_owned(), at, value));
@@ -501,7 +640,7 @@ impl Node {
                     }
                 } else if !left(&id) && self.store.take_room(old, n, &id)? {
                     rooms.push(id);
-                    cards.extend(others(old, &was.me()?, n, id)?);
+                    cards.extend(devices(old, &was.me()?, n, id)?);
                 }
             }
             Ok(())
@@ -513,6 +652,8 @@ impl Node {
             there.push((c, at));
         }
         self.lost(&rooms, there)?;
+        note_old(&self.store, was.trace())?;
+        rooms.extend(self.again.iter().filter(|r| !rooms.contains(r)).copied().collect::<Vec<_>>());
         self.store.set("begin again in", &rooms)?;
         // The rooms are read from the database anew before anything else is written to it.
         self.end = Some(End::Again);
@@ -546,8 +687,8 @@ struct Backup {
     person: warble_crypto::identity::Person,
 }
 
-/// Whether a backup asks for a passphrase. The others open with the recovery code.
-pub fn asks_for_passphrase(path: &Path) -> bool {
+/// Whether a backup asks for a passphrase. The others open with the recovery code. Nothing if it is no backup.
+pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
     let read = || -> Res<bool> {
         let mut f = std::fs::File::open(path)?;
         let (mut magic, mut n) = ([0; MAGIC.len()], [0; 4]);
@@ -561,7 +702,7 @@ pub fn asks_for_passphrase(path: &Path) -> bool {
         f.read_exact(&mut head)?;
         Ok(matches!(unpack(&head)?, Lock::Passphrase(_)))
     };
-    read().unwrap_or(false)
+    read().ok()
 }
 
 fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
@@ -624,19 +765,25 @@ impl Drop for Opened {
     }
 }
 
-/// Comes back from a backup file, with the recovery code or the passphrase.
-pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
-    take_over(c, store, Opened::new(&c.dir, path, secret)?.store())
+/// Why a backup file doesn't open.
+pub fn wrong(e: &Fail) -> &'static str {
+    if matches!(e, Fail::Old) { "old" } else { "secret" }
 }
 
-/// The devices of others in the rooms of a database, which know the way back into them.
-fn others(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
-    let r = Room::open(Cx { store, me, now: clock() }, n, id)?;
-    Ok(r.list().devices().filter(|(_, c)| c.person != me.id).map(|(_, c)| c.clone()).collect())
+/// Comes back from a backup file, with the recovery code or the passphrase.
+pub fn restore(c: &Config, store: &Store, path: &Path, secret: &str) -> Res {
+    take_over(store, Opened::new(&c.dir, path, secret)?.store())
+}
+
+/// The devices in the rooms of a database, which know the way back into them. The person's own count, too: what is lost
+/// may still be online, and since then friends may have moved to devices that only it knows.
+fn devices(store: &Store, me: &Me, n: i64, id: Hash) -> Res<Vec<DeviceCard>> {
+    let r = Room::open(Cx { store, me, now: clock(), tick: ticks() }, n, id)?;
+    Ok(r.list().devices().map(|(_, c)| c.clone()).collect())
 }
 
 /// Goes on with someone's old database as a new device.
-fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
+fn take_over(store: &Store, old: &Store) -> Res {
     let b: Backup = old.get("backup")?.ok_or("that is not a backup of Warble")?;
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
     old.copy_to(store)?;
@@ -646,7 +793,8 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     let rooms = store.rooms()?;
     let mut cards: Vec<DeviceCard> = vec![];
     let mut lost = vec![];
-    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, &c.machine, clock());
+    let trace = was.trace();
+    let mut a = Account::new(b.person, &b.secrets.key(), was.copy, clock());
     let me = a.me()?;
     for (n, id) in rooms {
         if id == was.own {
@@ -658,7 +806,7 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
             store.drop_room(n)?;
             continue;
         }
-        if let Ok(l) = others(store, &me, n, id) {
+        if let Ok(l) = devices(store, &me, n, id) {
             cards.extend(l);
             lost.push(id);
         }
@@ -666,9 +814,11 @@ fn take_over(c: &Config, store: &Store, old: &Store) -> Res {
     a.own = Node::start_own(store, &me, clock())?;
     store.set("begin again", &true)?;
     store.set("lost rooms", &lost)?;
+    cards.sort_by_key(|c| (c.id(), std::cmp::Reverse(c.version)));
     cards.dedup_by_key(|c| c.id());
     store.set("lost cards", &cards)?;
-    for name in ["port", "relay port", "copy number"] {
+    note_old(store, trace)?;
+    for name in ["port", "relay port", "copy number", crate::own::FORMER] {
         store.unset(name)?;
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;

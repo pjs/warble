@@ -16,6 +16,15 @@ pub enum Kind {
 /// it on.
 pub const NOTICE: &str = ".warble-notice";
 
+/// The site that a link leads to, by the name that is in the link itself.
+pub fn site(link: &str) -> String {
+    if warble_embed::Video::read(link).is_some() {
+        return "YouTube".into();
+    }
+    let host = url::Url::parse(link).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    host.strip_prefix("www.").map_or(host.clone(), str::to_owned)
+}
+
 /// Which kind of link this is, if it is one of Warble's.
 pub fn kind(text: &str) -> Option<Kind> {
     let text = text.trim();
@@ -45,5 +54,14 @@ mod tests {
         assert_eq!(kind("https://pjs.github.io/warble/#room/short"), None);
         assert_eq!(kind("https://example.com/#room/q7Zk2vXn9TfR"), None);
         assert_eq!(kind("https://pjs.github.io/warble/#room/q7Zk2v<b>9TfR"), None);
+    }
+
+    #[test]
+    fn names_the_real_site() {
+        assert_eq!(site("https://youtu.be/dQw4w9WgXcQ"), "YouTube");
+        assert_eq!(site("https://www.example.com/watch?v=dQw4w9WgXcQ"), "example.com");
+        assert_eq!(site("https://youtube.com@example.com/"), "example.com");
+        // Letters from another alphabet that look the same are written out.
+        assert_eq!(site("https://ехample.com/"), "xn--ample-ywe6i.com");
     }
 }

@@ -69,8 +69,20 @@ fn a_bot_beside_its_owner() {
     alice.send(Cmd::Bots(Do::List));
     let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Helper"));
     assert!(!b.on && b.rooms.is_empty() && b.fresh);
-    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
-    alice.send(Cmd::Bots(Do::On { id: b.id.clone(), on: true }));
+    // A mistake in its description is told once, and nothing starts.
+    let start = || Cmd::Bots(Do::Start { id: b.id.clone(), rooms: vec![room] });
+    let toml = std::fs::read_to_string(dir.join("bot.toml")).unwrap();
+    std::fs::write(dir.join("bot.toml"), format!("surprise = 3\n{toml}")).unwrap();
+    alice.send(start());
+    alice.hear("the list says why it can't start", |e| list(e, |b| b.broken.is_some() && !b.on));
+    alice.hear("it is told", |e| matches!(e, Event::Refused(_)).then_some(()));
+    std::fs::write(dir.join("bot.toml"), toml).unwrap();
+    alice.send(start());
+    alice.hear("it starts", |e| match e {
+        Event::Bots(Tell::Started(id)) => (*id == b.id).then_some(()),
+        Event::Refused(why) => panic!("{why}"),
+        _ => None,
+    });
     let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
     bob.until("he sees its commands", |p| {
         let ready =
@@ -115,11 +127,22 @@ fn a_bot_beside_its_owner() {
     let q = bob.chats[&room].msgs.iter().find(open).unwrap().id;
     bob.send(Cmd::Answer { chat: room, msg: q, choice: None, values: vec![text("Because")] });
     bob.reads(room, "Bob wrote Because");
+    bob.until("it shows what he answered", |p| {
+        let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
+        m.ask
+            .as_ref()
+            .unwrap()
+            .answers
+            .iter()
+            .any(|(w, c, v)| *w == p.id() && c.is_none() && *v == [Given::Text("Because".into())])
+    });
     bob.send(Cmd::Answer { chat: room, msg: q, choice: Some(1), values: vec![] });
     bob.until("it closes", |p| {
         let m = p.chats[&room].msgs.iter().find(|m| m.id == q).unwrap();
         let a = m.ask.as_ref().unwrap();
-        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1)
+        // What he wrote before goes along.
+        let both = a.answers.iter().any(|(w, c, v)| *w == p.id() && *c == Some(1) && v.len() == 1);
+        a.ask.closed.as_deref() == Some("Done") && a.ask.won == Some(1) && both
     });
     alice.see();
     assert!(!alice.chats[&room].msgs.iter().any(|m| m.id == q), "the question was only for Bob");
@@ -127,6 +150,18 @@ fn a_bot_beside_its_owner() {
     // A chat with only the bot.
     use_it(&bob, room, bot, "test chat", vec![]);
     bob.until("a direct message", |p| says(p, bot, "Only you and me: True"));
+
+    // Out of the room and in again, it goes on where it was, and does nothing twice.
+    use_it(&bob, room, bot, "echo", vec![("Text", text("only"))]);
+    bob.reads(room, "only only");
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![] }));
+    bob.until("it is out of the room", |p| !p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    alice.send(Cmd::Bots(Do::Rooms { id: b.id.clone(), rooms: vec![room] }));
+    bob.until("it is back", |p| p.rooms[&room].members.iter().any(|(w, _)| *w == bot));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    use_it(&bob, room, bot, "echo", vec![("Text", text("back"))]);
+    bob.reads(room, "back back");
 
     // It starts again when its files are saved, and remembers what it kept.
     use_it(&bob, room, bot, "test count", vec![]);
@@ -136,6 +171,7 @@ fn a_bot_beside_its_owner() {
     alice.hear("it starts again", |e| list(e, |b| b.log.iter().any(|(_, l)| l.contains("files changed"))));
     use_it(&bob, room, bot, "test count", vec![]);
     bob.until("two", |p| says(p, bot, "2"));
+    assert_eq!(bob.chats[&room].msgs.iter().filter(|m| m.text == "only only").count(), 1);
 
     // And it goes.
     alice.send(Cmd::Bots(Do::Remove(b.id)));
@@ -143,11 +179,218 @@ fn a_bot_beside_its_owner() {
     assert!(dir.join("data").is_dir());
 }
 
+/// A program that asks for something nobody can read hears that it didn't work. It would wait forever otherwise.
+#[test]
+fn a_bot_that_makes_mistakes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = r#"
+import os
+import time
+from warble import Bot, Error
+
+bot = Bot()
+
+@bot.command("try", "Does everything wrong")
+def wrong(c):
+    n = 0
+    for do in (
+        lambda: c.reply(42),
+        lambda: c.react(""),
+        lambda: c.react("well done"),
+        lambda: c.room.ask("Well?", buttons=["Yes", ""]),
+        lambda: c.room.ask("Well?"),
+        lambda: bot.decline(c.by),
+        lambda: bot.watch(c.by),
+    ):
+        try:
+            do()
+        except Error:
+            n += 1
+    c.react("\U0001f44d")
+    c.react("\u2764\ufe0f")
+    c.reply(f"{n} mistakes")
+
+@bot.command("flood", "Says far too much")
+def flood(c):
+    n = 0
+    start = time.monotonic()
+    for i in range(150):
+        try:
+            c.room.say(str(i))
+        except Error:
+            n += 1
+    with open("refused.part", "w") as f:
+        f.write(f"{n} {int(time.monotonic() - start) + 1}")
+    os.rename("refused.part", "refused")
+
+bot.run()
+"#;
+    write(alice.core.dir(), "Clumsy", code);
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Clumsy"));
+    alice.send(Cmd::Bots(Do::Start { id: b.id, rooms: vec![room] }));
+    let bot = alice.hear("it has an identity", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person));
+    alice.until("its command", |p| {
+        p.people.get(&bot).is_some_and(|p| p.bot.as_ref().is_some_and(|b| b.commands.len() == 2))
+    });
+    use_it(&alice, room, bot, "try", vec![]);
+    alice.reads(room, "7 mistakes");
+    // Ten in ten seconds show, and a hundred may wait. The longer it takes to say all that, the more have shown by then.
+    use_it(&alice, room, bot, "flood", vec![]);
+    let count = alice.core.dir().join("bots-here/clumsy/refused");
+    alice.until("it was stopped", |_| count.exists());
+    let said = std::fs::read_to_string(count).unwrap();
+    let (refused, took) = said.split_once(' ').unwrap();
+    let (refused, took): (usize, usize) = (refused.parse().unwrap(), took.parse().unwrap());
+    let least = 40usize.saturating_sub(took);
+    assert!((least..60).contains(&refused), "{refused} of 150 were refused in {took} s");
+}
+
+/// A bot can be turned on again right after it was turned off or removed, and goes by the name it got in between.
+#[test]
+fn a_bot_is_turned_on_again() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nbot = Bot()\n\n@bot.command(\"roll\", \"Rolls\")\ndef roll(c):\n    \
+                c.reply(\"rolled\")\n\nbot.run()\n";
+    write(alice.core.dir(), "Dice", code);
+    alice.send(Cmd::Bots(Do::List));
+    let id = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Dice")).id;
+    let start = || Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] });
+    let started = |p: &mut Pc| {
+        p.hear("it starts", |e| match e {
+            Event::Bots(Tell::Started(_)) => Some(()),
+            Event::Refused(why) => panic!("{why}"),
+            _ => None,
+        });
+        p.hear("it is on", |e| list(e, |b| b.on && b.rooms == [room]).and_then(|b| b.person))
+    };
+    let rolls = |p: &mut Pc, bot: Hash, times: usize| {
+        let knows = |p: &PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 1);
+        p.until("it is there", |p| p.people.get(&bot).is_some_and(knows));
+        use_it(p, room, bot, "roll", vec![]);
+        p.until("it answers", |p| p.chats[&room].msgs.iter().filter(|m| m.text == "rolled").count() == times);
+    };
+    alice.send(start());
+    let bot = started(&mut alice);
+    rolls(&mut alice, bot, 1);
+    alice.send(Cmd::Bots(Do::On { id: id.clone(), on: false }));
+    alice.send(Cmd::Bots(Do::Name { id: id.clone(), name: "Cube".into() }));
+    alice.send(Cmd::Bots(Do::On { id: id.clone(), on: true }));
+    alice.until("it has its new name", |p| p.people.get(&bot).is_some_and(|b| b.name == "Cube"));
+    rolls(&mut alice, bot, 2);
+    alice.send(Cmd::Bots(Do::Remove(id.clone())));
+    alice.send(start());
+    let new = started(&mut alice);
+    assert_ne!(new, bot, "it is another one now");
+    rolls(&mut alice, new, 3);
+    assert!(alice.people[&bot].bot.is_some(), "what the old one wrote still comes from a bot");
+    let folders = |p: &Pc| std::fs::read_dir(p.core.dir().join("bots")).unwrap().count();
+    alice.until("nothing is left of the old one", |p| folders(p) == 1);
+}
+
+/// Names that only differ in a space or a capital are still two bots, and a folder that is only there does nothing to
+/// another one.
+#[test]
+fn bots_with_nearly_the_same_name() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nBot().run()\n";
+    let bot = |p: &mut Pc, id: &str| {
+        p.send(Cmd::Bots(Do::List));
+        let id = p.hear("the bot in the folder", |e| list(e, |b| b.id == id)).id;
+        p.send(Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] }));
+        let who = p.hear("it has an identity", |e| list(e, |b| b.id == id && b.on).and_then(|b| b.person));
+        p.until("it is there", |p| p.people.get(&who).is_some_and(|p| p.online));
+        who
+    };
+    write(alice.core.dir(), "Dice bot", code);
+    let first = bot(&mut alice, "dice bot");
+
+    // It kept its things in a folder with nothing but its name before.
+    let (name, dir) = alice.off();
+    let at = std::fs::read_dir(dir.join("bots")).unwrap().next().unwrap().unwrap().path();
+    std::fs::rename(at, dir.join("bots/dice-bot")).unwrap();
+    warble_sync::store::Store::open(&dir.join("warble.db"), &[7; 32]).unwrap().unset("bot place dice bot").unwrap();
+    write(&dir, "Dice-bot", code);
+    let mut alice = Pc::at(&name, dir);
+    alice.until("it comes back", |p| p.people.get(&first).is_some_and(|p| p.online));
+    let second = bot(&mut alice, "dice-bot");
+    assert_ne!(first, second);
+    let mut alice = alice.again();
+    alice.until("both come back", |p| [first, second].iter().all(|b| p.people.get(b).is_some_and(|p| p.online)));
+
+    alice.send(Cmd::Bots(Do::Remove("dice-bot".into())));
+    alice.until("it leaves", |p| p.rooms[&room].members.len() == 2);
+    let mut alice = alice.again();
+    alice.until("the other one stays", |p| p.people.get(&first).is_some_and(|p| p.online));
+    assert_eq!(std::fs::read_dir(alice.core.dir().join("bots")).unwrap().count(), 1);
+}
+
+/// What another bot said isn't for a bot, also when that one has left before it hears of it.
+#[test]
+fn a_bot_does_not_hear_one_that_left() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    let code = "from warble import Bot\n\nbot = Bot()\n\n@bot.on(\"message\")\ndef heard(m):\n    \
+                m.reply(f\"heard {m.by.name}\")\n\n@bot.command(\"call\", \"Says something\")\ndef call(c):\n    \
+                c.room.say(\"@Ear hello\")\n\nbot.run()\n";
+    let mut bots = vec![];
+    for name in ["Ear", "Mouth"] {
+        write(alice.core.dir(), name, code);
+        alice.send(Cmd::Bots(Do::List));
+        let id = alice.hear("the bot in the folder", |e| list(e, |b| b.name == name)).id;
+        alice.send(Cmd::Bots(Do::Start { id: id.clone(), rooms: vec![room] }));
+        let bot =
+            alice.hear("it is on", |e| list(e, |b| b.name == name && b.on && b.rooms == [room]).and_then(|b| b.person));
+        let knows = |p: &PersonView| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 1);
+        alice.until("it is there", |p| p.people.get(&bot).is_some_and(knows));
+        bots.push((id, bot));
+    }
+    let [(ear, e), (mouth, m)] = &bots[..] else { unreachable!() };
+    alice.send(Cmd::Bots(Do::On { id: ear.clone(), on: false }));
+    alice.until("one is off", |p| !p.people[e].online);
+    use_it(&alice, room, *m, "call", vec![]);
+    alice.until("the other says something", |p| says(p, *m, "@Ear hello"));
+    alice.send(Cmd::Bots(Do::Remove(mouth.clone())));
+    alice.until("it is gone", |p| !p.rooms[&room].members.iter().any(|(w, _)| w == m));
+    alice.send(Cmd::Bots(Do::On { id: ear.clone(), on: true }));
+    alice.until("the first one is back", |p| p.people[e].online);
+    alice.say(room, "@Ear and me?");
+    alice.until("it answers", |p| says(p, *e, "heard Alice"));
+    assert!(!says(&alice, *e, "heard Mouth"));
+}
+
+/// A bot that can't stay up isn't shown as if it were fine.
+#[test]
+fn a_bot_that_crashes() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    write(alice.core.dir(), "Shaky", "raise SystemExit(3)\n");
+    alice.send(Cmd::Bots(Do::List));
+    let b = alice.hear("the bot in the folder", |e| list(e, |b| b.name == "Shaky"));
+    assert_eq!(b.broken, None);
+    alice.send(Cmd::Bots(Do::On { id: b.id, on: true }));
+    let why = alice.hear("it crashed", |e| list(e, |b| b.on && b.broken.is_some())).broken.unwrap();
+    assert!(why.contains("starting again"), "{why}");
+}
+
 #[test]
 fn a_bot_on_another_machine() {
     common::log();
     let mut alice = Pc::person("Alice");
     let room = alice.make_room("Lab");
+    let link = alice.invite(room, false);
+    let mut bob = Pc::person("Bob");
+    bob.join(&link);
+    let gone = bob.id();
+    alice.until("he said his name", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
+    drop(bob);
     alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
     let code = alice.hear("a code", |e| match e {
         Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
@@ -168,6 +411,7 @@ fn a_bot_on_another_machine() {
     alice.send(Cmd::Bots(Do::Allow(true)));
     tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Helper"));
     let bot = tower.id();
+    tower.until("it also knows who isn't here", |p| p.people.get(&gone).is_some_and(|x| x.name == "Bob"));
     alice.until("it is online with its commands", |p| {
         p.people.get(&bot).is_some_and(|p| p.online && p.bot.as_ref().is_some_and(|b| b.commands.len() == 6))
     });
@@ -192,8 +436,65 @@ fn a_bot_on_another_machine() {
     use_it(&alice, room, bot, "test count", vec![]);
     alice.reads(room, "2");
 
+    // Someone puts an old copy of its files back. It goes on with a new key, and its owner still finds it.
+    let device = tower.me.as_ref().unwrap().device;
+    let (name, dir) = tower.off();
+    let old = common::folder("old copy");
+    common::copy(&dir, &old);
+    let mut tower = Pc::at(&name, dir);
+    alice.within(60, "it is online after the copy", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "test count", vec![]);
+    alice.reads(room, "3");
+    tower.until("it is back", |p| p.me.is_some());
+    drop(tower);
+    let mut tower = Pc::at(&name, old);
+    tower.within(60, "it has a new key", |p| p.me.as_ref().is_some_and(|m| m.id == bot && m.device != device));
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    alice.within(60, "it is online with the new key", |p| p.people[&bot].online);
+    use_it(&alice, room, bot, "echo", vec![("Text", text("new key")), ("Times", text("1"))]);
+    alice.reads(room, "new key");
+
     alice.send(Cmd::Bots(Do::Remove(b.id)));
     tower.until("nobody is here any more", |p| p.fresh);
+}
+
+/// A bot's machine may be the reason for a new identity, so nobody goes there with the old keys afterwards.
+#[test]
+fn a_reset_stays_away_from_bots() {
+    common::log();
+    let mut alice = Pc::person("Alice");
+    let room = alice.make_room("Lab");
+    alice.send(Cmd::Bots(Do::Code { name: "Helper".into(), rooms: vec![room] }));
+    let code = alice.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    helper(tower.core.dir());
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    alice.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    alice.send(Cmd::Bots(Do::Allow(true)));
+    let old = alice.id();
+    tower.until("it knows its owner", |p| p.people.get(&old).is_some_and(|a| a.online));
+    let (name, dir) = tower.off();
+    alice.send(Cmd::Words);
+    let code = alice.hear("24 words", |e| match e {
+        Event::Words(w) => Some(w.join(" ")),
+        _ => None,
+    });
+    alice.send(Cmd::NewIdentity(common::secret(&code)));
+    alice
+        .until("she is someone new with her name", |p| p.me.as_ref().is_some_and(|m| m.id != old && m.name == "Alice"));
+    let mut tower = Pc::at(&name, dir);
+    tower.until("it is back", |p| p.me.is_some());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < end {
+        tower.see();
+        alice.see();
+        assert!(!tower.people.get(&old).is_some_and(|a| a.online), "it sees her");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// Two versions have to understand each other, because friends don't update on the same day. `WARBLE_OTHER` is the
@@ -300,4 +601,47 @@ fn bots_in_voice() {
     let m = alice.reads(room, "I hear Singer");
     assert_eq!(Some(m.who), listener.person);
     alice.until("the singer goes", |p| p.rooms[&room].voice.iter().map(|(_, l)| l.len()).sum::<usize>() == 2);
+}
+
+/// A bot holds what is said to its owner while they are away, also where the other one began to write.
+#[test]
+fn a_bot_holds_messages() {
+    common::log();
+    let mut hana = Pc::person("Hana");
+    let room = hana.make_room("Lab");
+    let link = hana.invite(room, false);
+    let mut finn = Pc::person("Finn");
+    finn.join(&link);
+    hana.send(Cmd::Bots(Do::Code { name: "Keeper".into(), rooms: vec![room] }));
+    let code = hana.hear("a code", |e| match e {
+        Event::Bots(Tell::Code { code, .. }) => Some(code.clone()),
+        _ => None,
+    });
+    let mut tower = Pc::new("Tower");
+    tower.until("nobody is here", |p| p.fresh);
+    tower.send(Cmd::RunBot(code));
+    hana.hear("someone uses it", |e| matches!(e, Event::Bots(Tell::Asks { .. })).then_some(()));
+    hana.send(Cmd::Bots(Do::Allow(true)));
+    tower.until("it is the bot now", |p| p.me.as_ref().is_some_and(|m| m.name == "Keeper"));
+    let (bot, her) = (tower.id(), hana.id());
+    finn.until("the bot is online", |p| p.people.get(&bot).is_some_and(|b| b.online));
+    hana.send(Cmd::HoldMessages(Some(bot)));
+    hana.until("it is chosen", |p| p.me.as_ref().is_some_and(|m| m.holds == Some(bot)));
+    finn.say(her, "hello");
+    hana.reads(finn.id(), "hello");
+    finn.until("she knows of it", |p| p.msg(her, "hello").is_some_and(|m| m.wait.is_none()));
+    let (name, dir) = hana.off();
+    finn.until("she is gone", |p| !p.people[&her].online);
+    finn.say(her, "are you there?");
+    finn.within(60, "the bot has it", |p| p.msg(her, "are you there?").is_some_and(|m| m.held.is_some()));
+    let him = finn.id();
+    drop(finn);
+    let mut hana = Pc::at(&name, dir);
+    hana.within(60, "it comes from the bot", |p| {
+        p.chats.get(&him).is_some_and(|c| c.msgs.iter().any(|m| m.text == "are you there?"))
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let (_, dir) = tower.off();
+    let store = warble_sync::store::Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    assert!(store.all::<()>("bag ").is_ok_and(|b| b.is_empty()), "the bot keeps nothing that has arrived");
 }

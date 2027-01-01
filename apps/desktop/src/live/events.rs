@@ -9,47 +9,118 @@ use warble_core::api::{self, Event, Joining, Linking};
 use warble_core::bots::Tell;
 use warble_core::{Cmd as Do, Core};
 use warble_crypto::Hash;
+use warble_keys::Help;
 use warble_sync::log::FileKind;
 use warble_ui::Ask;
 use warble_voice::Sound;
 
 use super::{Join, Live, door};
-use crate::app::{App, Net, View, Waiting, act, dm};
+
+use crate::app::{App, ClockOff, Net, Used, View, Waiting, act, dm};
+use crate::cmd::Picked;
 use crate::dialog::Dlg;
 use crate::model::{Art, Bot, Id, ME, Msg, MyBot, Notify};
-use crate::os::{self, Note};
+use crate::os::{self, Look, Note};
 use crate::view::setup::Step;
 use crate::{dlg, t, when};
 
-/// What a refused thing is called on the screen.
+/// Says on the screen why something didn't work. The core's own words are for the log.
 fn plain(why: &str) -> String {
-    let mut c = why.trim().trim_end_matches('.').chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    let has = |l: &[&str]| l.iter().any(|w| why.contains(w));
+    let (full, shut) =
+        if cfg!(windows) { ("(os error 112)", "(os error 5)") } else { ("(os error 28)", "(os error 13)") };
+    if has(&["enough free space", "disk is full", full]) {
+        t!("There isn’t enough free space on this disk")
+    } else if has(&[shut]) {
+        t!("Warble isn’t allowed to use that file or folder")
+    } else if has(&["the file changed while"]) {
+        t!("The file changed while Warble was reading it")
+    } else if has(&["an admin removed this bot"]) {
+        t!("An admin removed this bot, so only an admin can let it back in")
+    } else if has(&["you share no room with them"]) {
+        t!("You don’t share a room with them any more")
+    } else if has(&["this bot is from an early version"]) {
+        t!("This bot is from an early version. Remove it and set it up again.")
+    } else {
+        t!("That didn’t work")
+    }
+}
+
+/// Why a bot doesn't run. What its own files are to blame for is told as it comes, in the words of whatever read them.
+fn trouble(why: &str) -> String {
+    if why == "its folder is gone" {
+        t!("Its folder is gone.")
+    } else if why.starts_with("It crashed and") {
+        t!("It crashed and is starting again. Its log says why.")
+    } else if let Some(n) = why.strip_prefix("It crashed ").and_then(|w| w.split(' ').next()) {
+        t!("It crashed {n} times in a row. Its log says why.", n = n)
+    } else {
+        let known = plain(why);
+        if known == t!("That didn’t work") { why.to_owned() } else { known }
+    }
 }
 
 impl Live {
     pub fn heard(&mut self, a: &mut App, e: Event) {
         match e {
             Event::Fresh => self.fresh(a),
+            Event::TakenOff => self.said.taken_off = true,
+            Event::CantOpen(_) => {
+                let until = Some(a.now + 20.0);
+                let pc = a.os.pc();
+                let note = a.toast(t!("Some of your rooms and chats can’t be opened"));
+                note.more = t!("They come from another version of Warble, and are still on this {pc}.", pc = pc);
+                (note.bad, note.until) = (true, until);
+            }
+            Event::CantSave(yes) => {
+                if let Some(id) = self.said.cant_save.take() {
+                    a.untoast(id);
+                }
+                if yes {
+                    let (text, more) = if os::is_full(&self.dir) {
+                        (t!("This disk is full"), t!("New messages and files come once there is space again."))
+                    } else {
+                        let folder = os::nice(&self.dir);
+                        let more = t!(
+                            "Check that it may write to {folder}. Until then, new messages and files don’t come.",
+                            folder = folder
+                        );
+                        (t!("Warble can’t save anything"), more)
+                    };
+                    let note = a.toast(text);
+                    (note.more, note.icon, note.bad, note.until) = (more, Some("circle-alert"), true, None);
+                    self.said.cant_save = Some(note.id);
+                }
+            }
             Event::Me(v) => {
                 self.on_me(a, &v);
+                self.system.look_nearby();
                 self.said.note = (a.me.note.clone(), a.me.clear.clone());
-                if v.bot.is_none() {
-                    self.system.stay(a, true);
-                }
+                self.follow_login(a);
             }
             Event::Person(v) => self.on_person(a, &v),
             Event::Room(v) => self.on_room(a, &v),
             Event::RoomGone(h) => self.on_room_gone(a, &h),
+            Event::Renewed { old, new } => self.on_renewed(a, &old, &new),
             Event::Direct { who, voice } => self.on_direct(a, &who, voice),
             Event::Online(yes) => {
+                if !yes && a.net != Net::Off && (a.voice.is_some() || a.call.is_some()) {
+                    self.play(Sound::Lost);
+                }
                 a.net = if yes { Net::Ok } else { Net::Off };
             }
             Event::Chat(v) => self.on_chat(a, *v),
             Event::Requests(l) => self.on_requests(a, l),
-            Event::Words(w) => a.seed = w.into_iter().map(str::to_owned).collect(),
+            Event::Words(w) => {
+                a.seed = w.into_iter().map(str::to_owned).collect();
+                if std::mem::take(&mut self.renewing) {
+                    a.toast(t!("Your identity was reset")).icon = Some("shield-check");
+                    a.wishes.push(act(|a, c| a.ask(c, Dlg::recovery(None))));
+                }
+            }
             Event::Unlocked(yes) => a.wishes.push(act(move |a, c| a.unlocked(c, yes))),
             Event::NeedsLock => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 // The lock closed again in the meantime, so it asks once more and then does the same.
                 self.refused = self.last.take();
                 if let Some(again) = self.refused.take() {
@@ -82,18 +153,47 @@ impl Live {
             }
             Event::DmInfo(r) => self.on_dm_info(a, r),
             Event::Joining(j) => self.on_joining(a, j),
-            Event::InviteLink { room, link, .. } => {
-                let id = self.ids.chat(&room);
-                let at = self.invites.iter().position(|(r, _)| *r == id);
-                let history = at.is_some_and(|i| self.invites.remove(i).1);
-                a.invite_links.insert((id, history), link);
+            Event::InviteLink { room, link, history, .. } => {
+                let key = (self.ids.chat(&room), history);
+                self.invites.remove(&key);
+                a.invite_links.insert(key, link);
             }
             Event::DmLink(l) => a.my_link = l,
-            Event::Sent { chat, msg, text } => self.on_sent(a, chat, msg, &text),
+            Event::Sent { chat, msg, text } => {
+                if let Some(l) = self.said.posts.get_mut(&self.ids.chat(&chat)) {
+                    // Of a very long text, only the start is in the message.
+                    let start = text.trim_end_matches('…').trim();
+                    if let Some(i) = l.iter().position(|(t, _)| t.trim_start().starts_with(start)) {
+                        l.remove(i);
+                    }
+                }
+                self.show_link(a, chat, msg, &text);
+            }
+            Event::Unsaid { chat, text } => {
+                let chat = self.ids.chat(&chat);
+                let posts = self.said.posts.entry(chat.clone()).or_default();
+                if let Some(i) = posts.iter().position(|(t, _)| *t == text) {
+                    let (_, was) = posts.remove(i);
+                    a.chat_mut(&chat).take_back(was);
+                }
+            }
             Event::Told(t) => self.on_told(a, &t),
+            Event::Untold(l) => {
+                let gone: Vec<_> = l.iter().map(Hash::hex).collect();
+                self.system.unsay(&gone);
+                a.on_gone(&gone);
+            }
+            Event::Retold { msg, text } => {
+                if a.prefs.show_text {
+                    self.system.say_anew(&msg.hex(), crate::format::plain(&text));
+                }
+            }
             Event::Found { text, chat, hits } => {
                 let asked = match &a.dlg {
-                    Some(Dlg::Search(s)) => s.text == text && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat,
+                    Some(Dlg::Search(s)) => {
+                        crate::view::search::words(&s.text) == text
+                            && s.one.as_ref().and_then(|c| self.ids.hash(c)) == chat
+                    }
                     _ => false,
                 };
                 if asked {
@@ -115,7 +215,9 @@ impl Live {
                 self.on_ring(a, &who, on);
                 let u = self.ids.person(&who);
                 if on && a.ringing.as_ref() == Some(&u) {
-                    let away = a.hidden || !self.focused.contains("main");
+                    let away = a.hidden || !self.in_front();
+                    // Windows only keeps its own in a list there, and everywhere else they come up.
+                    a.over_game = cfg!(windows) && away && os::is_game_in_front();
                     self.system.call(a, &u, away);
                 } else if !on {
                     self.system.call(a, &u, false);
@@ -131,6 +233,7 @@ impl Live {
                 if want.is_none() || want == Some(h) {
                     self.said.in_call = Some(h);
                 }
+                self.forget_other_call(a);
             }
             Event::InCall(None) => {
                 // While a new call is on its way, this is still about the one before.
@@ -141,12 +244,22 @@ impl Live {
                     self.gone_from_call(a);
                 }
             }
+            Event::InCallOn(d) => {
+                let id = d.hex();
+                let text = match a.devices.iter().find(|x| *x.id == *id) {
+                    Some(x) => t!("You’re now in voice on {device}", device = x.name),
+                    None => t!("You’re now in voice on another device"),
+                };
+                // Whoever is at the other device sees it once they are back at this one.
+                self.forget_other_call(a);
+                let t = a.toast(text);
+                (t.icon, t.until) = (Some("volume-2"), None);
+                self.said.call_on = Some(t.id);
+            }
             Event::Missed { who, out } => self.on_missed(a, &who, out),
-            Event::ClockOff(ms) => {
-                a.clock_off = (ms.abs() >= 60_000).then(|| {
-                    let by = when::lasted(ms.unsigned_abs() as f64 / 1000.0);
-                    if ms > 0 { t!("{time} ahead of", time = by) } else { t!("{time} behind", time = by) }
-                });
+            Event::ClockOff { ms, sure } => {
+                let by = when::whole_days(ms.unsigned_abs());
+                a.clock_off = (ms != 0).then_some(ClockOff { by, ahead: ms > 0, sure });
             }
             Event::NewerSeen { from, list } => {
                 let who = a.name(&self.ids.person(&from));
@@ -154,10 +267,21 @@ impl Live {
             }
             Event::Notice(text) => self.system.notice(text, false),
             Event::Weighed(n) => a.history_size = n,
-            Event::Exported(true) => a.toast(t!("Backup saved")).icon = Some("circle-check"),
-            Event::Exported(false) => a.toast(t!("The backup couldn’t be saved")).icon = Some("circle-alert"),
-            Event::Restored(r) => self.on_restored(a, r),
+            Event::Exported(yes) => {
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
+                let (text, icon) = if yes {
+                    (t!("Backup saved"), "circle-check")
+                } else {
+                    (t!("The backup couldn’t be saved"), "circle-alert")
+                };
+                a.toast(text).icon = Some(icon);
+            }
+            Event::Restored(r) => {
+                a.opening = false;
+                self.on_restored(a, r);
+            }
             Event::RelayWorks(yes) => {
+                a.testing = false;
                 if yes {
                     a.toast(t!("Your relay works")).icon = Some("circle-check");
                 } else {
@@ -168,17 +292,38 @@ impl Live {
                 a.safety.insert(self.ids.person(&who), number);
             }
             Event::Bots(t) => self.on_bots(a, t),
+            Event::Offered(yes) => a.offered(yes),
+            Event::CantStart => {
+                (a.view, a.step) = (View::Setup, Step::Shut);
+                (a.dlg, a.menu) = (None, None);
+                a.filled.wrong = Some(if os::is_full(&self.dir) {
+                    t!("Nothing was deleted, but this disk is full. Free some space, then try again.")
+                } else {
+                    let folder = os::nice(&self.dir);
+                    t!("Nothing was deleted. Check that Warble may write to {folder}, then try again.", folder = folder)
+                });
+                // Started with the computer, it would seem to run.
+                self.show_main(a);
+            }
             Event::Refused(why) => {
+                self.renewing = false;
+                a.toasts.retain(|t| t.icon != Some("hard-drive"));
                 log::warn!("refused: {why}");
-                a.toast(plain(&why)).icon = Some("circle-alert");
+                a.didnt_work(plain(&why));
             }
             Event::Stopped => {}
         }
     }
 
+    fn forget_other_call(&mut self, a: &mut App) {
+        if let Some(id) = self.said.call_on.take() {
+            a.untoast(id);
+        }
+    }
+
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let left = a.view == View::App;
+        let left = std::mem::take(&mut self.kept.linked) || a.view == View::App;
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -186,6 +331,7 @@ impl Live {
         self.people.clear();
         self.strangers.clear();
         self.kept.order.clear();
+        self.kept.last.clear();
         let step = a.step;
         *a = App {
             os: a.os,
@@ -201,22 +347,36 @@ impl Live {
             speakers: std::mem::take(&mut a.speakers),
             talk_commands: a.talk_commands,
             no_stream_sound: a.no_stream_sound,
+            desk_keys: a.desk_keys.clone(),
+            spelled: std::mem::take(&mut a.spelled),
             helper: a.helper,
+            admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
             filled: a.filled.clone(),
-            step: if matches!(step, Step::Running) { Step::Back } else { step },
+            step: match step {
+                Step::Running => Step::Back,
+                Step::Opening => Step::Start,
+                _ => step,
+            },
             hidden: a.hidden,
             ..App::default()
         };
         if left {
             a.step = Step::Start;
         }
+        if std::mem::take(&mut self.said.taken_off) {
+            let t = a.toast(t!("This {pc} was signed out", pc = a.os.pc()));
+            (t.icon, t.until) = (Some("log-out"), None);
+            t.more = t!("Another of your devices removed it.");
+        }
     }
 
     fn on_room_gone(&mut self, a: &mut App, h: &Hash) {
         let id = self.ids.chat(h);
+        self.going.remove(h);
         self.ids.rooms.remove(h);
+        self.count_rooms(a);
         self.views.rooms.remove(h);
         self.views.chats.remove(&id);
         self.said.drafts.remove(&id);
@@ -233,6 +393,28 @@ impl Live {
         }
     }
 
+    /// The chat with someone goes on under their new identity, also if it is open.
+    fn on_renewed(&mut self, a: &mut App, old: &Hash, new: &Hash) {
+        let (was, now) = (self.ids.person(old), self.ids.person(new));
+        let (from, to) = (crate::app::dm(&was), crate::app::dm(&now));
+        if let Some(d) = self.said.drafts.remove(&from) {
+            self.said.drafts.insert(to.clone(), d);
+        }
+        if let Some(c) = a.chats.remove(&from) {
+            a.chats.insert(to.clone(), c);
+        }
+        if let Some(v) = self.views.chats.remove(&from) {
+            self.views.chats.insert(to.clone(), v);
+        }
+        a.dms.retain(|u| *u != now);
+        for u in a.dms.iter_mut().filter(|u| **u == was) {
+            u.clone_from(&now);
+        }
+        if a.cur == from {
+            a.cur = to;
+        }
+    }
+
     fn on_requests(&mut self, a: &mut App, l: Vec<api::RequestView>) {
         a.requests = l.iter().map(|r| self.ids.person(&r.who)).collect();
         a.dms.retain(|u| !a.requests.contains(u));
@@ -244,7 +426,6 @@ impl Live {
                 p.name = r.name;
                 color.clone_into(&mut p.color);
             }
-            p.on = true;
             p.detail = t!("Until you accept");
             let id: Id = format!("request {u}").into();
             let m = Msg { id, who: u.clone(), at: r.at, text: r.text, ..Msg::default() };
@@ -268,9 +449,11 @@ impl Live {
                     a.asks.push(Ask::Focus("first".into(), false));
                 }
             }
+            // It may have been stopped just now.
+            Linking::Show(_) if !a.filled.asking => {}
             Linking::Show(d) => {
                 a.filled.digits = d;
-                a.filled.wrong = None;
+                a.filled.asking = false;
                 a.step = Step::Digits;
             }
             Linking::Done(name) => {
@@ -291,15 +474,24 @@ impl Live {
                     a.step = Step::Words;
                 }
             }
-            Linking::Failed if setup => {
+            Linking::Failed | Linking::Unlike if setup => {
                 a.filled.asking = false;
-                a.filled.wrong = Some(t!("Your other device can’t be reached. Get a new code and try again."));
+                a.filled.wrong = Some(if matches!(l, Linking::Unlike) {
+                    t!("Those digits don’t match. Get a new code and try again.")
+                } else if a.step == Step::Words {
+                    t!("Your other device can’t be found. Check the words, or get a new code there.")
+                } else {
+                    t!("Your other device can’t be reached. Get a new code and try again.")
+                });
                 if a.step == Step::Digits {
                     a.step = Step::Words;
                 }
+                if a.step == Step::Words {
+                    a.asks.push(Ask::Focus("first".into(), true));
+                }
             }
             Linking::Wrong => dlg!(a, Dlg::LinkDevice { step, .. } => *step = 2),
-            Linking::Failed => {
+            Linking::Failed | Linking::Unlike => {
                 if matches!(a.dlg, Some(Dlg::LinkDevice { .. })) {
                     a.shut();
                     a.toast(t!("The other device went away")).icon = Some("circle-alert");
@@ -325,12 +517,12 @@ impl Live {
                     t.button = Some((t!("See your devices"), act(|a, _| a.settings("devices"))));
                 }
             }
-            Err("person" | "damaged") if dialog => {
+            Err(why @ ("person" | "damaged" | "old")) if dialog => {
                 a.shut();
-                let text = if r == Err("person") {
-                    t!("That backup belongs to someone else")
-                } else {
-                    t!("That backup is damaged")
+                let text = match why {
+                    "person" => t!("That backup belongs to someone else"),
+                    "old" => t!("That backup is from an older test version, and this version can’t open it"),
+                    _ => t!("That backup is damaged"),
                 };
                 a.toast(text).icon = Some("circle-alert");
             }
@@ -339,7 +531,11 @@ impl Live {
                     *bad = true;
                     a.asks.push(Ask::Focus("first".into(), true));
                 } else {
-                    a.filled.wrong = Some(t!("Those words don’t open this file."));
+                    a.filled.wrong = Some(if r == Err("old") {
+                        t!("This backup is from an older test version, and this version can’t open it.")
+                    } else {
+                        t!("Those words don’t open this file.")
+                    });
                 }
             }
         }
@@ -350,13 +546,10 @@ impl Live {
     fn on_dm_info(&mut self, a: &mut App, r: Result<api::DmInfo, &'static str>) {
         let i = match r {
             Ok(i) => i,
+            Err("own") => return a.bad_invite(t!("That’s your own link. Send it to someone else.")),
             Err(_) => return a.bad_invite(t!("That link doesn’t work any more.")),
         };
         let u = self.ids.person(&i.who);
-        if &*u == ME {
-            a.toast(t!("That’s your own link"));
-            return;
-        }
         if i.known {
             self.send(Do::Direct(i.who));
         } else {
@@ -368,7 +561,6 @@ impl Live {
                 color.clone_into(&mut p.color);
             }
             p.asked = true;
-            p.on = true;
         }
         a.shut();
         a.dm(&u);
@@ -377,8 +569,8 @@ impl Live {
 
     fn on_joining(&mut self, a: &mut App, j: Joining) {
         let info = self.join.as_ref().and_then(|j| j.info.clone());
-        let name = info.as_ref().map(|i| i.name.clone()).unwrap_or_default();
-        let by = info.as_ref().map(|i| i.by.clone()).filter(|b| !b.is_empty());
+        // After a restart, only the core still knows what the room is called.
+        let name = info.as_ref().map(|i| &i.name).or(a.waiting.as_ref().map(|w| &w.room)).cloned().unwrap_or_default();
         let here = matches!(a.dlg, Some(Dlg::JoinAs { step: 1, .. } | Dlg::Waiting { .. }));
         let failed = |a: &mut App, why: String| {
             a.waiting = None;
@@ -389,20 +581,60 @@ impl Live {
             (t.icon, t.until) = (Some("link"), None);
         };
         match j {
-            Joining::Looking => {
-                a.waiting = Some(Waiting { room: name, art: Art::Letter, names: vec![], admin: false, long: false });
+            Joining::Looking { name: room, asked } => {
+                a.waiting = Some(Waiting {
+                    room: if name.is_empty() { room } else { name },
+                    art: Art::Letter,
+                    names: vec![],
+                    admin: false,
+                    since: None,
+                    strange: false,
+                    late: if asked { f64::INFINITY } else { a.now + Waiting::PATIENCE },
+                    got: None,
+                });
             }
-            Joining::Waiting => {
-                let names: Vec<String> = by.into_iter().collect();
-                a.waiting = Some(Waiting { room: name.clone(), art: Art::Letter, names, admin: true, long: false });
+            Joining::Getting(percent) => {
+                if let Some(w) = &mut a.waiting {
+                    (w.got, w.late, w.strange) = (Some(percent), f64::INFINITY, false);
+                }
+            }
+            Joining::Strange => {
+                if let Some(w) = &mut a.waiting {
+                    w.strange = true;
+                }
+            }
+            Joining::Waiting { names, since } => {
+                a.waiting = Some(Waiting {
+                    room: name.clone(),
+                    art: Art::Letter,
+                    names,
+                    admin: true,
+                    since: Some(since),
+                    strange: false,
+                    late: f64::INFINITY,
+                    got: None,
+                });
                 if here {
                     a.wishes.push(act(App::ask_waiting));
                 }
             }
             Joining::In(room) => {
                 a.waiting = None;
-                self.goto = Some(room);
-                if let Some((name, face)) = self.join.take().and_then(|j| j.nick) {
+                let id = self.ids.chat(&room);
+                // After a restart only the room itself knows what it is called.
+                let name = if name.is_empty() { a.room(&id).map(|r| r.name.clone()).unwrap_or_default() } else { name };
+                if here {
+                    // The dialog stays until the room can be opened, so that nobody uses the old one by mistake.
+                    self.goto = Some(room);
+                } else if !self.making && !name.is_empty() {
+                    // Whoever let you in took a while, and you are doing something else by now.
+                    let t = a.toast(t!("You’re in {room} now", room = name));
+                    t.icon = Some("circle-check");
+                    t.button = Some((t!("Open"), act(move |a, _| a.go(&id))));
+                }
+                // The name for this room alone is set already.
+                let nick = self.join.take().and_then(|j| j.nick).filter(|(_, f)| !matches!(f, Picked::Same));
+                if let Some((name, face)) = nick {
                     self.away(
                         {
                             let opener = self.pictures.opener.clone();
@@ -411,20 +643,17 @@ impl Live {
                         move |l, _, face| l.send(Do::Nick { room, name, face }),
                     );
                 }
-                let what = match a.prefs.notify {
-                    Notify::All => Some(api::Tell::All),
-                    Notify::Nothing => Some(api::Tell::Nothing),
-                    Notify::Mentions => None,
-                };
-                if let Some(what) = what {
-                    self.send(Do::Notify { room, what });
+                if here && self.ids.rooms.contains(&room) {
+                    self.goto = None;
+                    a.shut();
+                    a.go(&self.ids.chat(&room));
                 }
+            }
+            Joining::Left => {
+                self.join = None;
+                a.waiting = None;
                 if here {
                     a.shut();
-                }
-                if self.ids.rooms.contains(&room) {
-                    self.goto = None;
-                    a.go(&self.ids.chat(&room));
                 }
             }
             Joining::Off => {
@@ -435,6 +664,7 @@ impl Live {
                     failed(a, t!("The invite to {room} was turned off", room = name));
                 }
             }
+            Joining::Refused => failed(a, t!("You weren’t let in to {room}", room = name)),
             Joining::Expired => failed(a, t!("The invite to {room} has expired. Ask for a new one.", room = name)),
             Joining::Full => failed(a, t!("{room} is full", room = name)),
             Joining::Fake => failed(a, t!("That invite doesn’t lead to the room it names, so Warble didn’t join.")),
@@ -446,11 +676,11 @@ impl Live {
     fn on_told(&mut self, a: &mut App, t: &api::Told) {
         let chat = self.ids.chat(&t.chat);
         let u = self.ids.person(&t.who);
-        let front = self.focused.contains("main") && !a.hidden;
+        let front = self.in_front() && !a.hidden;
         if front && a.cur == chat && a.view == View::App {
             return;
         }
-        if a.prefs.quiet_in_games && !front && os::is_game_in_front() {
+        if self.is_quiet(a) {
             return;
         }
         if a.prefs.notify_sound {
@@ -465,22 +695,52 @@ impl Live {
             None => who,
         };
         let text = if a.prefs.show_text { crate::format::plain(&t.text) } else { t!("New message") };
-        let face = a.person(&u).art.clone();
+        let face = Look::of(a, &u, &chat);
         self.system.note(Note { id: chat.to_string(), title, text, chat: Some(chat), msg: Some(t.msg.hex()), face });
     }
 
+    /// Whether something is in front that nobody wants to be called away from.
+    fn is_quiet(&self, a: &App) -> bool {
+        a.prefs.quiet_in_games && (a.hidden || !self.in_front()) && os::is_game_in_front()
+    }
+
+    /// Someone waits until you let them into a room.
+    pub fn tell_knock(&mut self, a: &App, room: &Id, who: &Id) {
+        let front = self.in_front() && !a.hidden;
+        let Some(r) = a.room(room).filter(|r| !front && r.notify != Notify::Nothing) else { return };
+        if self.is_quiet(a) {
+            return;
+        }
+        if a.prefs.notify_sound {
+            self.play(Sound::Message);
+        }
+        self.system.note(Note {
+            id: format!("knock {room}"),
+            title: r.name.clone(),
+            text: t!("{name} would like to join", name = a.name_in(who, room)),
+            chat: Some(room.clone()),
+            msg: None,
+            face: Look::of(a, who, room),
+        });
+    }
+
     pub fn tell_missed(&mut self, a: &App, u: &Id) {
+        // Whoever looks at the chat sees it there.
+        if a.cur == dm(u) && a.view == View::App && !a.hidden && self.in_front() {
+            return;
+        }
         self.system.note(Note {
             id: format!("missed {u}"),
             title: a.name(u),
             text: t!("Missed call"),
             chat: Some(dm(u)),
             msg: None,
-            face: a.person(u).art.clone(),
+            face: Look::of(a, u, &dm(u)),
         });
     }
 
-    fn on_sent(&mut self, a: &App, chat: Hash, msg: Hash, text: &str) {
+    /// Puts a preview of the first link into a message of yours.
+    pub fn show_link(&mut self, a: &App, chat: Hash, msg: Hash, text: &str) {
         if !a.prefs.previews {
             return;
         }
@@ -505,22 +765,29 @@ impl Live {
     // ---- files ----
 
     pub fn count_space(&mut self, a: &mut App) {
-        let mut parts: [BTreeMap<Id, u64>; 3] = Default::default();
+        let mut parts: [BTreeMap<Id, Used>; 3] = Default::default();
         let mut total = 0;
         for f in &self.used {
             total += f.file.size;
             for (by, p) in parts.iter_mut().enumerate() {
-                *p.entry(self.part(by, f)).or_default() += f.file.size;
+                let u = p.entry(self.part(by, f)).or_default();
+                u.all += f.file.size;
+                u.others += if self.is_mine(f) { 0 } else { f.file.size };
             }
         }
-        let sorted = |p: BTreeMap<Id, u64>| {
+        let sorted = |p: BTreeMap<Id, Used>| {
             let mut l: Vec<_> = p.into_iter().collect();
-            l.sort_by_key(|x| std::cmp::Reverse(x.1));
+            l.sort_by_key(|x| std::cmp::Reverse(x.1.all));
             l
         };
         a.usage.total = total;
         a.usage.free = os::free_space(self.core.dir());
         a.usage.parts = parts.map(sorted);
+    }
+
+    /// Whether this person sent it. The others may still want to get it from here.
+    pub fn is_mine(&self, f: &api::FileUse) -> bool {
+        self.ids.me == Some(f.by)
     }
 
     /// Which line of the list a file belongs to: the chat, the person or the kind.
@@ -573,13 +840,18 @@ impl Live {
                         host: b.host,
                         rooms: b.rooms.iter().map(|r| self.ids.chat(r)).collect(),
                         fresh: b.fresh,
-                        broken: b.broken,
+                        broken: b.broken.as_deref().map(trouble),
                         log: b.log.into_iter().map(|(at, text)| (when::clock(at), text)).collect(),
                         id,
                     });
                 }
             }
             Tell::Made { .. } => {}
+            Tell::Started(folder) => {
+                if let Some((id, _)) = self.bots.iter().find(|(_, f)| **f == folder) {
+                    a.started(&id.clone());
+                }
+            }
             Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
             Tell::Asks { machine } => {
                 let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));
@@ -590,7 +862,7 @@ impl Live {
                     self.send(Do::Bots(warble_core::bots::Do::Allow(false)));
                 }
             }
-            Tell::Waiting => a.filled.asking = true,
+            Tell::Waiting => (a.filled.asking, a.filled.found) = (true, true),
             Tell::Suggest { bot, command, param, text, options } => {
                 let bot = self.ids.person(&bot);
                 let Some(f) = a.form.as_mut().filter(|f| f.bot == bot && f.command.name == command) else { return };
@@ -613,10 +885,45 @@ impl Live {
 
     // ---- the system ----
 
+    /// Someone picked a line of the menu bar, or pressed its keys.
+    #[cfg(target_os = "macos")]
+    fn on_menu(&mut self, a: &mut App, l: os::menu::Line) {
+        use os::menu::Line;
+        match l {
+            Line::Press(k, shift) => {
+                return a.asks.push(Ask::Press(warble_ui::Press {
+                    key: warble_ui::Key::Char(k.to_string()),
+                    plain: Some(k),
+                    mods: warble_ui::Mods::only_main(shift),
+                    repeat: false,
+                    text: None,
+                }));
+            }
+            Line::Quit => return self.on_system(a, os::News::Quit),
+            Line::Report => {
+                return a.asks.push(Ask::Open("https://github.com/pjs/warble/issues/new/choose".into()));
+            }
+            _ => self.show_main(a),
+        }
+        if a.view == View::Setup {
+            return;
+        }
+        a.shut();
+        match l {
+            Line::NewRoom => a.wishes.push(act(|a, c| a.ask(c, Dlg::new_room()))),
+            Line::Join => a.wishes.push(act(|a, c| a.ask(c, Dlg::join_room()))),
+            Line::Keys => a.settings("keys"),
+            Line::About => a.settings("about"),
+            _ => a.settings("profile"),
+        }
+    }
+
     pub fn on_system(&mut self, a: &mut App, n: os::News) {
         match n {
             os::News::Key(name, down) => self.on_key(a, name, down),
             os::News::Open => self.show_main(a),
+            #[cfg(target_os = "linux")]
+            os::News::Token(t) => a.token = Some(t),
             os::News::Mute => a.toggle_mute(),
             os::News::Deafen => a.toggle_deaf(),
             os::News::StopSharing => a.stop_share(),
@@ -634,6 +941,12 @@ impl Live {
                 }
                 self.show_main(a);
                 a.wishes.push(act(|a, c| a.ask(c, Dlg::Quit)));
+            }
+            #[cfg(target_os = "macos")]
+            os::News::Menu(l) => self.on_menu(a, l),
+            os::News::End => {
+                a.leave();
+                a.quit = true;
             }
             os::News::Leave => a.leave(),
             os::News::Chat(id, msg) => {
@@ -667,25 +980,29 @@ impl Live {
                 }
             }
             os::News::NoKeys => a.talk_commands = true,
+            os::News::Given(keys, opens) => a.given_keys(keys, opens),
             os::News::Talk(on) => {
                 let on = on.unwrap_or(!self.commanded);
                 self.commanded = on;
                 self.on_key(a, "Push to talk", on);
             }
-            os::News::NoCamera => a.camera_blocked = true,
+            os::News::NoCamera(why) => a.no_camera = Some(why),
             os::News::Scanned(text) => a.wishes.push(act(move |a, c| a.scanned(c, &text))),
             os::News::Link(l) => {
                 self.show_main(a);
                 if l.ends_with(crate::links::NOTICE) {
                     self.open_notice(a, l.into());
-                } else if a.view != View::Setup && !l.is_empty() {
-                    a.wishes.push(act(move |a, c| a.open_link(c, &l)));
+                } else if !l.is_empty() {
+                    self.link = Some(l);
                 }
             }
             os::News::Answer(u, yes) => {
                 if a.ringing.as_ref() == Some(&u) {
                     if yes {
-                        self.show_main(a);
+                        // A game stays in front.
+                        if !os::is_game_in_front() {
+                            self.show_main(a);
+                        }
                         a.answer(&u);
                     } else {
                         a.decline(&u);
@@ -699,12 +1016,41 @@ impl Live {
                     a.pending = None;
                 }
             },
-            os::News::Hidden(game) => a.wishes.push(act(move |a, c| {
-                if a.dlg.is_none() {
-                    a.ask(c, Dlg::TalkHelper { game: game.clone() });
+            os::News::Hidden(game, program) => a.wishes.push(act(move |a, c| {
+                if a.dlg.is_none() && !a.prefs.no_helper.contains(&program) {
+                    a.ask(c, Dlg::TalkHelper { game: Some((game.clone(), program.clone())) });
                 }
             })),
-            os::News::Helper(yes) => a.helper = yes,
+            os::News::Helper(is) => {
+                let asked = std::mem::replace(&mut a.helper, is) == Help::Asking;
+                if is != Help::Asking {
+                    self.system.helper_changed();
+                    let was = self.helper_was.replace(is);
+                    match (was, is) {
+                        // The first word about it says how things are. After that, someone has done something.
+                        (None, _) if !asked => {}
+                        (None | Some(Help::No | Help::Old), Help::There) => {
+                            a.toast(t!("Your shortcuts work in every game now")).icon = Some("circle-check");
+                        }
+                        (Some(Help::There | Help::Old), Help::No) => {
+                            a.toast(t!("Helper removed"));
+                        }
+                        (_, Help::No | Help::Old) if asked => {
+                            let t = a.toast(t!("Windows didn’t get a yes, so nothing has changed"));
+                            (t.icon, t.bad) = (Some("circle-alert"), true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            os::News::Dark(yes) => a.dark_system = yes,
+            #[cfg(target_os = "linux")]
+            os::News::Buttons(b) => a.buttons = b,
+            #[cfg(target_os = "macos")]
+            os::News::Nearby(yes) => a.lan_blocked = !yes,
+            #[cfg(target_os = "macos")]
+            os::News::Notes(yes) => a.notes_blocked = !yes,
             os::News::Notice(new) => {
                 let (text, icon) = match new {
                     Some(true) => (t!("Warble follows this notice from now on"), "circle-check"),
@@ -716,7 +1062,10 @@ impl Live {
             os::News::Update(u) => {
                 let was = a.update.checking;
                 a.update = u;
-                if was && !a.update.checking && a.update.ready.is_none() && !a.update.stale {
+                let done = was && !a.update.checking && a.update.ready.is_none();
+                if done && a.update.failed {
+                    a.toast(t!("Warble couldn’t check for updates")).icon = Some("circle-alert");
+                } else if done && !a.update.stale && a.update.newer.is_none() {
                     a.toast(t!("You have the latest version")).icon = Some("circle-check");
                 }
             }
@@ -772,10 +1121,6 @@ impl Live {
             if let Some(x) = a.people.get_mut(&u).filter(|_| p.seen > 0) {
                 x.seen = when::ago(p.seen, a.clock);
             }
-        }
-        if let Some(w) = &mut a.waiting {
-            // The clock of the wait isn't kept, so a day is counted from the start of the app.
-            w.long |= a.now > 86_400.0;
         }
     }
 }

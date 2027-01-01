@@ -16,7 +16,7 @@ Linux)
         libasound2-dev libdbus-1-dev libpipewire-0.3-dev libudev-dev libwayland-dev
     ;;
 macOS)
-    # Homebrew builds everything from its source on a Mac with an Intel chip, so it only gets what isn't there.
+    # Some of it is there already, and Homebrew takes its time.
     for tool in nasm zstd; do command -v "$tool" || HOMEBREW_NO_AUTO_UPDATE=1 brew install "$tool"; done
     ;;
 Windows)

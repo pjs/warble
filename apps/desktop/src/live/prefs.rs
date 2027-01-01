@@ -28,6 +28,8 @@ pub struct Kept {
     pub prefs: Prefs,
     /// The rooms, in the order they are listed.
     pub order: Vec<String>,
+    /// The chat that was open last.
+    pub last: String,
     /// The windows by name.
     pub spots: BTreeMap<String, Spot>,
     pub often: Vec<String>,
@@ -35,6 +37,9 @@ pub struct Kept {
     pub panel: f32,
     /// Your own stream is shown to you.
     pub mirror: bool,
+    /// Whoever was muted when Warble ended still is when it starts, so that nobody is heard who doesn't expect it.
+    pub mute: bool,
+    pub deaf: bool,
     /// How see-through a pop-out is, in percent.
     pub opacity: u32,
     /// How loud the streams of people are.
@@ -45,6 +50,10 @@ pub struct Kept {
     pub bots: Option<PathBuf>,
     /// The app has said once that it keeps running after its window closes.
     pub said_hidden: bool,
+    /// Warble has put itself among the programs that start with the computer.
+    pub starts: bool,
+    /// It was linked to other devices, and nobody has said yet whether it starts with the computer.
+    pub linked: bool,
     /// The room and side room to go back to after an update, and when that was.
     pub rejoin: Option<(String, String, i64)>,
     pub talk_commands: bool,

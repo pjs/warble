@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use warble_screen::{Kind, Line, Packet, Player, Quality, Share, What, find};
+use warble_screen::{Asked, Kind, Line, Packet, Player, Quality, Share, What, find};
 use warble_voice::{From, Kind as Sound, Level};
 
 struct Loop {
@@ -20,8 +20,9 @@ struct Loop {
 }
 
 impl Line for Loop {
-    fn watched(&self) -> [(bool, bool); 3] {
-        [(true, self.asked.swap(0, Relaxed) == 1), (false, false), (true, false)]
+    fn watched(&self) -> [Asked; 3] {
+        let asked = |on, key| Asked { on, key, plays: self.player.plays(), less: 0 };
+        [asked(true, self.asked.swap(0, Relaxed) == 1), asked(false, false), asked(true, false)]
     }
     fn send(&self, p: Packet) {
         self.bytes.fetch_add(p.data.len() as u64, Relaxed);
@@ -58,7 +59,7 @@ fn main() -> Result<(), String> {
         sounds: AtomicU64::new(0),
     });
     let (tx, rx) = mpsc::channel();
-    let what = What { id: &id, kind: Kind::Window, quality: Quality::Smooth, sound: true };
+    let what = What { id: &id, kind: Kind::Window, quality: Quality::Smooth, sound: true, cursor: true };
     let share = Share::start(what, line.clone(), line.clone(), tx)?;
     let look = line.player.look();
     for _ in 0..5 {

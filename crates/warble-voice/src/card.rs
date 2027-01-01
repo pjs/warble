@@ -74,11 +74,10 @@ fn hurry() {
 
 /// The part of the system that has the sound cards.
 pub fn host() -> cpal::Host {
-    // PipeWire speaks PulseAudio's language too, and that way it also lists microphones that other apps make.
     #[cfg(target_os = "linux")]
-    for id in [cpal::HostId::PulseAudio, cpal::HostId::PipeWire] {
+    for id in [BEST, cpal::HostId::PipeWire] {
         if let Ok(h) = cpal::host_from_id(id)
-            && h.default_output_device().or_else(|| h.default_input_device()).is_some()
+            && works(&h)
         {
             return h;
         }
@@ -86,8 +85,43 @@ pub fn host() -> cpal::Host {
     cpal::default_host()
 }
 
+/// PipeWire speaks PulseAudio's language too, and that way it also lists microphones that other apps make.
+#[cfg(target_os = "linux")]
+const BEST: cpal::HostId = cpal::HostId::PulseAudio;
+
+/// The best part of the system for it, if another one had to do until now.
+#[cfg(target_os = "linux")]
+pub fn better(than: &cpal::Host) -> Option<cpal::Host> {
+    (than.id() != BEST).then(|| cpal::host_from_id(BEST).ok()).flatten().filter(works)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn better(_: &cpal::Host) -> Option<cpal::Host> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn works(h: &cpal::Host) -> bool {
+    h.default_output_device().or_else(|| h.default_input_device()).is_some()
+}
+
 pub fn name(d: &cpal::Device) -> String {
     d.description().map(|d| d.name().to_owned()).unwrap_or_default()
+}
+
+/// What Linux plays to when there is nothing to hear it with. Nobody has speakers of that name.
+pub fn is_nothing(d: &cpal::Device) -> bool {
+    cfg!(target_os = "linux") && d.id().is_ok_and(|i| i.id() == "auto_null")
+}
+
+/// What an app gets by listening to the speakers is no microphone, though Linux lists it as one.
+fn is_echo(d: &cpal::Device) -> bool {
+    let id = d.id().map(|i| i.id().to_owned()).unwrap_or_default();
+    echoes(&id) || echoes(&name(d))
+}
+
+fn echoes(name: &str) -> bool {
+    cfg!(target_os = "linux") && (name.ends_with(".monitor") || name.starts_with("Monitor of "))
 }
 
 /// The names of all microphones, and of all speakers.
@@ -98,9 +132,7 @@ pub fn all(h: &cpal::Host) -> (Vec<String>, Vec<String>) {
         let mut names: Vec<String> = vec![];
         for d in l.unwrap_or_default() {
             let n = name(&d);
-            // What an app would get by listening to the speakers is no microphone.
-            let echo = input && (n.starts_with("Monitor of ") || n.ends_with(".monitor"));
-            if !n.is_empty() && !echo && !names.contains(&n) {
+            if !n.is_empty() && !(input && is_echo(&d)) && !is_nothing(&d) && !names.contains(&n) {
                 names.push(n);
             }
         }
@@ -117,7 +149,31 @@ pub fn find(h: &cpal::Host, want: &str, input: bool) -> Option<cpal::Device> {
         (false, false) => h.output_devices().ok().map(Iterator::collect),
     };
     let named = all.into_iter().flatten().find(|d| name(d) == want);
-    named.or_else(|| if input { h.default_input_device() } else { h.default_output_device() })
+    if !input {
+        return named.or_else(|| h.default_output_device());
+    }
+    // Without a microphone, Linux may pick what the speakers play, and everybody would hear themselves.
+    let usual = || h.default_input_device().filter(|d| !is_echo(d));
+    named.or_else(usual).or_else(|| h.input_devices().ok()?.find(|d| !is_echo(d)))
+}
+
+/// The device itself that the system would pick. Windows also has a stand-in for whichever that is, which [`find`] gives
+/// because it follows along when the choice changes. But at times it can't be opened though the device can.
+#[cfg(windows)]
+pub fn itself(h: &cpal::Host, input: bool) -> Option<cpal::Device> {
+    let usual = if input { h.default_input_device() } else { h.default_output_device() }?.id().ok()?;
+    let is = |d: &cpal::Device| d.id().is_ok_and(|i| i == usual);
+    if input { h.input_devices().ok()?.find(is) } else { h.output_devices().ok()?.find(is) }
+}
+
+#[cfg(not(windows))]
+pub fn itself(_: &cpal::Host, _: bool) -> Option<cpal::Device> {
+    None
+}
+
+/// Whether the system doesn't let the app have the device. Windows has a switch for that, and says so only by a number.
+pub fn denied(e: &cpal::Error) -> bool {
+    e.kind() == cpal::ErrorKind::PermissionDenied || cfg!(windows) && e.to_string().contains("-2147024891")
 }
 
 /// The way of running a device that needs the least work.
@@ -160,7 +216,7 @@ pub fn play(
     let (c, format) = pick(d.supported_output_configs()?).ok_or_else(none)?;
     let ch = usize::from(c.channels);
     let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(c.sample_rate as usize / 4 * ch);
-    // The most that the device has taken at once.
+    // The most that the device takes at once.
     let most = Arc::new(AtomicUsize::new(BUFFER as usize));
     let asked = most.clone();
     let all = tx.slots();
@@ -172,7 +228,7 @@ pub fn play(
             let filled = (all - tx.slots()) / ch;
             let one = BIT * c.sample_rate as usize / RATE as usize;
             if filled >= asked.load(Ordering::Relaxed) + one / 2 {
-                std::thread::park_timeout(Duration::from_millis(3));
+                std::thread::park_timeout(Duration::from_millis(20));
                 continue;
             }
             mix(&mut bit);
@@ -196,7 +252,7 @@ pub fn play(
     })
     .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?;
     let thread = run.thread();
-    let feed = Feeder { rx, most, thread, ch };
+    let feed = Feeder { rx, most, takes: Takes::new(BUFFER as usize), thread, ch };
     let stream = match format {
         SampleFormat::F32 => output::<f32>(d, c, feed, trouble),
         SampleFormat::I32 => output::<i32>(d, c, feed, trouble),
@@ -210,8 +266,39 @@ pub fn play(
 struct Feeder {
     rx: rtrb::Consumer<f32>,
     most: Arc<AtomicUsize>,
+    takes: Takes,
     thread: std::thread::Thread,
     ch: usize,
+}
+
+/// How much a device takes at once. Some take far more the first time than they ever do again, and all that is kept
+/// ready for that would only be a delay.
+struct Takes {
+    least: usize,
+    most: usize,
+    /// The most since the last look back, how many times it took something since then, and after how many to look back.
+    lately: usize,
+    times: u32,
+    look: u32,
+}
+
+impl Takes {
+    fn new(least: usize) -> Self {
+        Self { least, most: least, lately: 0, times: 0, look: 100 }
+    }
+
+    /// The device takes `n`. Returns what to keep ready for the next time.
+    fn takes(&mut self, n: usize) -> usize {
+        self.lately = self.lately.max(n);
+        self.times += 1;
+        if n > self.most {
+            // It was too soon to expect less, so it waits longer from now on.
+            (self.most, self.lately, self.times, self.look) = (n, 0, 0, self.look.saturating_mul(2));
+        } else if self.times >= self.look {
+            (self.most, self.lately, self.times) = (self.lately.max(self.least), 0, 0);
+        }
+        self.most
+    }
 }
 
 fn output<T: SizedSample + FromSample<f32>>(
@@ -221,7 +308,7 @@ fn output<T: SizedSample + FromSample<f32>>(
     trouble: Trouble,
 ) -> Result<cpal::Stream, cpal::Error> {
     let fill = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-        f.most.fetch_max(out.len() / f.ch, Ordering::Relaxed);
+        f.most.store(f.takes.takes(out.len() / f.ch), Ordering::Relaxed);
         for o in out {
             *o = T::from_sample(f.rx.pop().unwrap_or(0.0));
         }
@@ -301,4 +388,28 @@ where
         thread.unpark();
     };
     d.build_input_stream(c, take, trouble, Some(Duration::from_secs(3)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_the_speakers_play_is_no_microphone() {
+        assert!(echoes("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") && echoes("Monitor of Built-in Audio"));
+        assert!(!echoes("alsa_input.usb-Mic-00.mono") && !echoes("Studio Monitor Mic"));
+    }
+
+    #[test]
+    fn a_first_gulp_is_forgotten() {
+        let mut t = Takes::new(240);
+        assert_eq!(t.takes(1056), 1056);
+        let later: Vec<_> = (0..200).map(|_| t.takes(480)).collect();
+        assert_eq!((later[0], later[199]), (1056, 480));
+        // One that comes back is kept ready for longer.
+        assert_eq!(t.takes(960), 960);
+        assert!((0..399).all(|_| t.takes(100) == 960));
+        assert_eq!(t.takes(100), 240);
+    }
 }

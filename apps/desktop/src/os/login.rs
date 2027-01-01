@@ -3,13 +3,27 @@
 
 //! Starting together with the computer, and opening Warble's own links.
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 /// Tells a start with the computer from one by hand. The window stays closed then.
 pub const QUIET: &str = "--quiet";
 
-/// The program to start. An `AppImage` runs from a temporary place, so its own file is what counts.
-fn exe() -> Option<std::path::PathBuf> {
-    let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
-    image.or_else(|| std::env::current_exe().ok())
+/// The program to start. An `AppImage` runs from a temporary place, so its own file is what counts. It is asked for once,
+/// as Warble starts, because the system gives another name for a program that was replaced since, as by an update.
+pub fn exe() -> Option<PathBuf> {
+    static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let ask = || {
+        let image = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(Into::into);
+        image.or_else(|| std::env::current_exe().ok())
+    };
+    EXE.get_or_init(ask).clone()
+}
+
+/// Whether macOS runs a copy of the app from a temporary place, because it was opened where it was downloaded. That place is
+/// gone after a restart, so nothing may lead there, and nothing can be replaced there.
+pub fn is_in_passing() -> bool {
+    cfg!(target_os = "macos") && exe().is_some_and(|e| e.components().any(|c| c.as_os_str() == "AppTranslocation"))
 }
 
 /// Whether the app runs from where it was built, or from a folder that a test made. Then it leaves the system alone.
@@ -18,12 +32,16 @@ fn is_trial() -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub use sys::release;
+
+#[cfg(target_os = "windows")]
 mod sys {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
+        RegSetKeyValueW,
     };
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, w};
 
     use super::{QUIET, exe};
     use crate::os::{NAME, SCHEME};
@@ -43,21 +61,78 @@ mod sys {
         }
     }
 
+    /// The half year that this Windows is from, such as `25H2`.
+    pub fn release() -> String {
+        let mut v = [0u16; 16];
+        let mut size = size_of_val(&v) as u32;
+        // SAFETY: the buffer lives until the call returns, and the size counts its bytes.
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+                w!("DisplayVersion"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(v.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        let end = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+        if r == ERROR_SUCCESS { String::from_utf16_lossy(&v[..end]) } else { String::new() }
+    }
+
     pub fn is_on() -> bool {
         let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
         // SAFETY: it only asks whether the value is there.
         unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
     }
 
+    fn entry() -> Option<String> {
+        Some(format!("\"{}\" {QUIET}", exe()?.display()))
+    }
+
+    pub fn is_right() -> bool {
+        entry().is_none_or(|e| read(RUN, Some(NAME)) == e)
+    }
+
     pub fn set(on: bool) {
         if on {
-            if let Some(e) = exe() {
-                write(RUN, Some(NAME), &format!("\"{}\" {QUIET}", e.display()));
+            if let Some(e) = entry() {
+                write(RUN, Some(NAME), &e);
             }
         } else {
             let (key, name) = (HSTRING::from(RUN), HSTRING::from(NAME));
             // SAFETY: both strings live until the call returns.
             let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) };
+        }
+    }
+
+    /// A text in the part of the registry that belongs to this user, or nothing if there is none.
+    fn read(key: &str, name: Option<&str>) -> String {
+        let mut v = [0u16; 1024];
+        let mut size = size_of_val(&v) as u32;
+        let (key, name) = (HSTRING::from(key), name.map(HSTRING::from));
+        let name = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+        let to = Some(v.as_mut_ptr().cast());
+        // SAFETY: the buffers live until the call returns, and the size counts their bytes.
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, name, RRF_RT_REG_SZ, None, to, Some(&mut size)) };
+        let end = v.iter().position(|c| *c == 0).unwrap_or(v.len());
+        if r == ERROR_SUCCESS { String::from_utf16_lossy(&v[..end]) } else { String::new() }
+    }
+
+    /// Takes back what [`set`] and [`links`] wrote, before this copy is uninstalled. What belongs to another one stays.
+    pub fn forget() {
+        let Some(e) = exe().map(|e| e.display().to_string().to_lowercase()) else { return };
+        let ours = |v: String| v.to_lowercase().contains(&e);
+        if ours(read(RUN, Some(NAME))) {
+            set(false);
+        }
+        let k = format!(r"Software\Classes\{SCHEME}");
+        if ours(read(&format!(r"{k}\shell\open\command"), None)) {
+            for k in [k, format!(r"Software\Classes\AppUserModelId\{}", crate::os::APP_ID)] {
+                // SAFETY: the string lives until the call returns.
+                let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(k)) };
+            }
         }
     }
 
@@ -71,9 +146,11 @@ mod sys {
         // Notifications go by this name, and show it.
         let id = format!(r"Software\Classes\AppUserModelId\{}", crate::os::APP_ID);
         write(&id, Some("DisplayName"), NAME);
-        let icon = crate::os::data_dir().join("warble.png");
+        // Windows shows it 16 points wide, and a large picture made that small can't be made out any more.
+        let icon = crate::os::data_dir().join("small.png");
         if !icon.exists() {
-            let _ = std::fs::write(&icon, crate::os::ICON);
+            let _ = std::fs::write(&icon, crate::os::SMALL_ICON);
+            let _ = std::fs::remove_file(icon.with_file_name("warble.png"));
         }
         write(&id, Some("IconUri"), &icon.display().to_string());
     }
@@ -81,6 +158,7 @@ mod sys {
 
 #[cfg(target_os = "macos")]
 mod sys {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
 
     use super::{QUIET, exe};
@@ -94,12 +172,10 @@ mod sys {
         file().exists()
     }
 
-    pub fn set(on: bool) {
-        let r = if on {
-            let Some(e) = exe() else { return };
-            let e = e.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
-            let text = format!(
-                r#"<?xml version="1.0" encoding="UTF-8"?>
+    fn entry() -> Option<String> {
+        let e = exe()?.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
+        Some(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>{APP_ID}</string>
@@ -108,12 +184,22 @@ mod sys {
 <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 "#
-            );
+        ))
+    }
+
+    pub fn is_right() -> bool {
+        entry().is_none_or(|e| std::fs::read_to_string(file()).is_ok_and(|t| t == e))
+    }
+
+    pub fn set(on: bool) {
+        let r = if on {
+            let Some(text) = entry() else { return };
             std::fs::create_dir_all(home().join("Library/LaunchAgents")).and_then(|()| std::fs::write(file(), text))
         } else {
             std::fs::remove_file(file())
         };
-        if let Err(e) = r {
+        // Nothing to take away is fine, too.
+        if let Err(e) = r.or_else(|e| if e.kind() == ErrorKind::NotFound && !on { Ok(()) } else { Err(e) }) {
             log::warn!("starting with the computer can't be changed: {e}");
         }
     }
@@ -124,6 +210,7 @@ mod sys {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod sys {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
 
     use super::{QUIET, exe};
@@ -148,8 +235,23 @@ mod sys {
         format!("[Desktop Entry]\nType=Application\nName={NAME}\nExec={exec}\nIcon={SCHEME}\nTerminal=false\n{more}")
     }
 
+    /// Some desktops leave the file there and only write into it that it is off.
     pub fn is_on() -> bool {
-        file().exists()
+        std::fs::read_to_string(file()).is_ok_and(|t| !is_off(&t))
+    }
+
+    pub fn is_off(entry: &str) -> bool {
+        let is = |l: &str, name: &str, value: &str| {
+            l.split_once('=').is_some_and(|(n, v)| n.trim() == name && v.trim().eq_ignore_ascii_case(value))
+        };
+        entry.lines().any(|l| is(l, "Hidden", "true") || is(l, "X-GNOME-Autostart-enabled", "false"))
+    }
+
+    /// The desktop may have added something of its own, so only what it starts counts.
+    pub fn is_right() -> bool {
+        let Some(e) = exe() else { return true };
+        let line = format!("Exec={} {QUIET}", quoted(&e));
+        std::fs::read_to_string(file()).is_ok_and(|t| t.lines().any(|l| l == line))
     }
 
     pub fn set(on: bool) {
@@ -160,7 +262,8 @@ mod sys {
         } else {
             std::fs::remove_file(file())
         };
-        if let Err(e) = r {
+        // Nothing to take away is fine, too.
+        if let Err(e) = r.or_else(|e| if e.kind() == ErrorKind::NotFound && !on { Ok(()) } else { Err(e) }) {
             log::warn!("starting with the computer can't be changed: {e}");
         }
     }
@@ -175,7 +278,7 @@ mod sys {
         let data = data.unwrap_or_else(|| home().join(".local/share"));
         let more = format!(
             "Comment=Voice and text chat for groups\nCategories=Network;InstantMessaging;AudioVideo;\n\
-             MimeType=x-scheme-handler/{SCHEME};\nStartupWMClass={SCHEME}\n"
+             MimeType=x-scheme-handler/{SCHEME};\nStartupNotify=true\nStartupWMClass={SCHEME}\n"
         );
         let text = entry(&format!("{} %u", quoted(&e)), &more);
         let (apps, icons) = (data.join("applications"), data.join("icons/hicolor/256x256/apps"));
@@ -201,14 +304,45 @@ pub fn is_on() -> bool {
 }
 
 pub fn set(on: bool) {
-    if !is_trial() {
+    if !is_trial() && !(on && is_in_passing()) {
         sys::set(on);
     }
 }
 
-/// Lets other programs open Warble's links with Warble.
+/// Whether what starts with the computer is this copy, and where it is now. It may have been moved since.
+pub fn is_right() -> bool {
+    is_trial() || sys::is_right()
+}
+
+/// Leaves nothing behind that leads to a program that is gone. What people said and who they are stays where it is.
+#[cfg(target_os = "windows")]
+pub fn before_uninstall() {
+    sys::forget();
+    // Only an administrator can take this one away, so Windows asks. Warble goes either way.
+    if warble_keys::helper::is_there()
+        && let Err(e) = warble_keys::helper::ask_to_remove()
+    {
+        log::warn!("the talk key helper stays: {e}");
+    }
+}
+
+/// Lets other programs open Warble's links with Warble. This runs as Warble starts, so it also asks what was started.
 pub fn links() {
+    exe();
     if !is_trial() {
         sys::links();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_desktop_may_turn_it_off_in_the_file() {
+        use super::sys::is_off;
+        let on = "[Desktop Entry]\nExec=\"/usr/bin/warble\" --quiet\nHidden=false\n";
+        assert!(!is_off(on));
+        assert!(is_off(&on.replace("false", "true")));
+        assert!(is_off(&format!("{on}X-GNOME-Autostart-enabled = False\n")));
     }
 }

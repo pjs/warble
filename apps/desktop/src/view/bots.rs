@@ -9,7 +9,8 @@ use warble_ui::{El, Key, On};
 
 use super::art::{face, ic, ic_w, room_face, still};
 use super::dialogs::{Foot, copy, dialog, enter};
-use super::parts::{btn, btn_i, ib, pick, pick_named, seg, with_key};
+use super::parts::{btn, btn_i, ib, pick_named, seg, with_key};
+use super::setup::Step;
 use super::tags::{button, div, input, label, p as para, span};
 use crate::app::{App, Choose, Form, Item, Os};
 use crate::cmd::Cmd;
@@ -79,10 +80,10 @@ pub fn fill(f: &Param, v: &str) -> Filled {
 }
 
 /// How a value reads in a message.
-pub fn said(a: &App, v: &Filled) -> String {
+pub fn said(a: &App, chat: &str, v: &Filled) -> String {
     match v {
         Filled::Text(s) => s.clone(),
-        Filled::Person(p) => a.name(p),
+        Filled::Person(p) => a.name_in(p, chat),
         Filled::File(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         Filled::Time(t) => when::moment(*t, when::now()),
     }
@@ -94,8 +95,8 @@ fn people(a: &App, chat: &str) -> Vec<(String, String)> {
         Some(u) => vec![ME.into(), u],
         None => a.room(chat).map(|r| r.members.iter().map(|(u, _)| u.clone()).collect()).unwrap_or_default(),
     };
-    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name(&u))).collect();
-    all.sort_by_key(|x| x.1.to_lowercase());
+    let mut all: Vec<(String, String)> = all.into_iter().map(|u| (u.to_string(), a.name_in(&u, chat))).collect();
+    all.sort_by_cached_key(|x| warble_core::by_name(&x.1));
     all
 }
 
@@ -105,18 +106,24 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     let bad = wrong(f, v);
     let s = set.clone();
     let control = match f.kind {
-        Kind::Pick => pick(v, &f.options, &f.name, move |a, v| s(a, v.to_owned())),
+        Kind::Pick => {
+            // What may be left out can also be taken back.
+            let none = (f.optional && f.start.is_empty()).then(|| (String::new(), t!("None")));
+            let all = none.into_iter().chain(f.options.iter().map(|o| (o.clone(), o.clone())));
+            pick_named(v, all.collect(), v, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
+        }
         Kind::Switch => {
             let l = vec![("yes".to_owned(), t!("Yes"), None), ("no".to_owned(), t!("No"), None)];
-            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v))
+            seg(&v.to_owned(), l, f.name.clone(), move |a, v| s(a, v)).attr("id", id)
         }
         Kind::Person => {
             let hint = if f.hint.is_empty() { t!("Choose") } else { f.hint.clone() };
-            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned()))
+            pick_named(v, people(a, chat), &hint, &f.name, move |a, v| s(a, v.to_owned())).attr("id", id)
         }
         Kind::File => {
             let name = std::path::Path::new(v).file_name().map(|n| n.to_string_lossy().into_owned());
             button("pick")
+                .attr("id", id)
                 .kid(span("el").kid(name.unwrap_or_else(|| t!("Choose file"))))
                 .kid(ic("paperclip", 14.0))
                 .click(move |a, _| {
@@ -147,9 +154,19 @@ fn field(a: &App, chat: &str, f: &Param, v: &str, id: String, set: impl Fn(&mut 
     };
     div("bf")
         .cls_if(matches!(f.kind, Kind::Number { .. }), "nm")
+        .cls_if(matches!(f.kind, Kind::When), "wh")
         .kid(label("lab").kid(f.name.clone()).kid(f.optional.then(|| span("t3").kid(format!(", {}", t!("optional"))))))
         .kid(control)
         .kid(limits)
+}
+
+/// The beginning of a long answer. All of it is there again when someone changes it.
+fn short(s: &str) -> String {
+    const MOST: usize = 300;
+    match s.char_indices().nth(MOST) {
+        Some((i, _)) => format!("{}…", s[..i].trim_end()),
+        None => s.to_owned(),
+    }
 }
 
 /// Changes a question in place.
@@ -162,13 +179,13 @@ fn change(a: &mut App, chat: &str, msg: &str, n: usize, f: impl FnOnce(&mut Ques
 /// It only asks. Nobody joins or opens anything until they press the button themselves.
 pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> {
     let own = a.person(&m.who).bot.as_ref().map(|b| a.name(&b.owner)).unwrap_or_default();
-    let shut = q.closed.is_some();
+    // Nobody hears an answer once the bot isn't here any more, or you aren't.
+    let gone = a.is_closed(chat) || own.is_empty();
+    let shut = q.closed.is_some() || gone;
     let at = (chat.clone(), m.id.clone());
-    let mut b = div("bqb").kid(
-        div("")
-            .kid(div("b6").kid(q.title.clone()))
-            .kid((!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(q.text.clone()))),
-    );
+    let mut b = div("bqb").kid(div("").kid(div("b6").kid(q.title.clone())).kid(
+        (!q.text.is_empty()).then(|| div("t2").css("margin-top:1px").kid(super::chat::text(a, &q.text, false, chat))),
+    ));
     if !q.choices.is_empty() {
         b = b.kid(div("col").css("gap:6px").kids(q.choices.iter().enumerate().map(|(i, o)| {
             let on = o.who.iter().any(|u| &**u == ME);
@@ -219,7 +236,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             filled(&q.fields, &q.draft)
         };
         let (c, m) = at.clone();
-        let send = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| {
+        let send = Rc::new(move |a: &mut App| {
             let mut values = Vec::new();
             change(a, &c, &m, n, |q| {
                 if q.draft.is_empty() {
@@ -227,24 +244,33 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
                 }
                 values = q.fields.iter().zip(&q.draft).map(|(f, v)| fill(f, v)).collect();
             });
-            let sent = values.iter().map(|v| said(a, v)).collect();
-            change(a, &c, &m, n, |q| q.sent = Some(sent));
+            let sent = values.iter().map(|v| said(a, &c, v)).collect();
+            change(a, &c, &m, n, |q| (q.sent, q.was) = (Some(sent), None));
             a.send(Cmd::Answer { chat: c.clone(), msg: m.clone(), values });
         });
-        b = b.kid(div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(send)));
+        let go = send.clone();
+        let done = btn("s p", t!("Send answer")).disabled(!ready || shut).click(move |a, _| go(a));
+        let all = div("col").css("gap:12px").kids(fields).kid(div("row").kid(span("f1")).kid(done));
+        b = b.kid(all.on(On::Key, move |a, c| {
+            if c.typing && ready && !shut && c.key() == Some(&Key::Enter) {
+                send(a);
+            } else {
+                c.pass();
+            }
+        }));
     }
     if let Some(s) = &q.sent {
         let (c, m) = at.clone();
         let said: Vec<&str> = s.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
-        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said.join(", "))).kid(
-            btn("s g", t!("Change")).click(move |a, _| {
-                change(a, &c, &m, n, |q| q.sent = None);
-            }),
-        ));
+        let said = short(&said.join(", "));
+        let again = btn("s g", t!("Change")).click(move |a, _| change(a, &c, &m, n, |q| q.was = q.sent.take()));
+        b = b.kid(div("bqs").kid(ic("check", 16.0)).kid(span("f1").kid(said)).kid((!shut).then_some(again)));
     }
     let (icon, about) = match &q.closed {
         Some(why) => ("lock", why.clone()),
+        None if gone => ("lock", t!("Closed")),
         None if q.only => ("eye-off", t!("Only you see this. Your answer goes to {name}’s bot.", name = own)),
+        None if !q.open => ("eye-off", t!("Your answer goes to {name}’s bot. Nobody else sees it.", name = own)),
         None => ("eye", t!("Everyone here sees the answers.")),
     };
     let voice = q.voice.clone().filter(|_| !shut).map(|r| {
@@ -261,6 +287,9 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
             btn_i("s", "play", t!("Watch")).click(move |a, c| a.start_stream(&u, c.now))
         }
     });
+    // Whoever answers hears who sees it before they do.
+    let heard = [&*q.text, &about].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    b = b.role("group").label(heard);
     b = b.kid(div("row t3 bqf").css("gap:7px").kid(ic(icon, 14.0)).kid(span("f1").kid(about)).kid(voice).kid(stream));
     div("bq")
         .kid(q.picture.as_ref().map(|p| div("").css("position:relative;height:132px").kid(still(p, "scene"))))
@@ -271,7 +300,7 @@ pub fn question(a: &App, m: &Msg, chat: &Id, n: usize, q: &Question) -> El<App> 
 
 /// What a command's field offers while someone types in it.
 pub fn suggestions(f: &Form) -> Vec<String> {
-    let Some(i) = f.focus else { return Vec::new() };
+    let Some(i) = f.focus.filter(|_| !f.done) else { return Vec::new() };
     let (Some(p), Some(v)) = (f.command.params.get(i), f.values.get(i)) else { return Vec::new() };
     if p.kind == Kind::Pick {
         return Vec::new();
@@ -299,7 +328,7 @@ fn take(a: &mut App, x: &str) {
         if let Some(i) = f.focus {
             x.clone_into(&mut f.values[i]);
         }
-        f.hi = 0;
+        (f.hi, f.done) = (0, true);
     }
 }
 
@@ -336,7 +365,7 @@ pub fn form(a: &App) -> El<App> {
         let e = field(a, &f.chat, p, &f.values[i], format!("form {i}"), move |a, v| {
             let Some(f) = &mut a.form else { return };
             f.values[i].clone_from(&v);
-            f.hi = 0;
+            (f.hi, f.done) = (0, false);
             let p = &f.command.params[i];
             let what = p.suggests.then(|| Cmd::Typing {
                 chat: f.chat.clone(),
@@ -350,8 +379,8 @@ pub fn form(a: &App) -> El<App> {
             }
         });
         div("").css("display:contents").key(p.name.clone()).kid(e).on(On::Focus, move |a, c| {
-            if let Some(f) = &mut a.form {
-                f.focus = Some(i);
+            if let Some(f) = a.form.as_mut().filter(|f| f.focus != Some(i)) {
+                (f.focus, f.done) = (Some(i), false);
             }
             c.pass();
         })
@@ -393,7 +422,13 @@ pub fn form(a: &App) -> El<App> {
                 Some(Key::Down) if n > 0 => turn(a, 1),
                 Some(Key::Up) if n > 0 => turn(a, n - 1),
                 Some(Key::Enter) if n > 0 => take(a, &list[hi % n]),
-                Some(Key::Enter) => run(a, c),
+                // On a button, it presses that.
+                Some(Key::Enter) if c.typing => run(a, c),
+                Some(Key::Escape) if n > 0 => {
+                    if let Some(f) = &mut a.form {
+                        f.done = true;
+                    }
+                }
                 Some(Key::Escape) => quit(a, c),
                 _ => return,
             }
@@ -445,6 +480,9 @@ fn rooms_of(d: &mut Option<Dlg>) -> Option<&mut Vec<Id>> {
 /// The rooms a bot may be in.
 fn room_list(a: &App, picked: &[Id]) -> El<App> {
     let all = a.rooms.iter().filter(|(_, r)| r.out.is_none());
+    if all.clone().next().is_none() {
+        return para("t2").kid(t!("You aren’t in a room yet."));
+    }
     div("lbt").kid(span("lab").kid(t!("Rooms"))).kid(div("sc bqr").kids(all.map(|(id, r)| {
         let on = picked.contains(id);
         let i = id.clone();
@@ -616,9 +654,7 @@ pub fn turn_on(a: &App, id: &Id, picked: &[Id]) -> El<App> {
         a.lock(c, t!("Warble wants to turn on {name}.", name = a.name(&i)), move |a, _| {
             let rooms = rooms_of(&mut a.dlg).cloned().unwrap_or_default();
             a.shut();
-            a.bot_rooms(&i, rooms);
-            a.set_bot(&i, true);
-            a.toast(t!("{name} is online", name = a.name(&i))).icon = Some("circle-check");
+            a.start_bot(&i, rooms);
         });
     })
 }
@@ -659,19 +695,32 @@ pub fn log(a: &App, id: &Id) -> El<App> {
     let lines = bot(a, id).map(|b| b.log.as_slice()).unwrap_or_default();
     let all = lines.iter().map(|(w, t)| format!("{w}  {t}")).collect::<Vec<_>>().join("\n");
     dialog(t!("{name}’s log", name = a.name(id)), 560.0)
-        .kid(div("box mono sc blog").attr("tabindex", "0").attr("id", "log").kids(lines.iter().enumerate().map(
-            |(i, (when, what))| {
+        .kid(div("box mono sc blog").attr("tabindex", "0").attr("id", "log").stick().kids(
+            lines.iter().enumerate().map(|(i, (when, what))| {
                 div("row")
                     .key(i.to_string())
                     .css("gap:16px;align-items:flex-start")
                     .kid(span("t3").css("flex:none;width:62px").kid(when.clone()))
                     .kid(span("f1").kid(what.clone()))
-            },
-        )))
+            }),
+        ))
         .foot(span("f1"))
         .foot(copy(all, t!("Copy"), ""))
         .foot(btn("p", t!("Done")).click(|a, _| a.shut()))
         .show()
+}
+
+/// This computer signs the bot out and is nobody's again.
+pub fn stop_being(a: &App) -> El<App> {
+    let name = a.filled.running.as_ref().map(|(id, _)| a.name(id)).unwrap_or_default();
+    let pc = a.os.pc();
+    let d = dialog(t!("Stop running {name} here?", name = name), 440.0)
+        .sub(t!("It goes offline. To run it on this {pc} again, you need a new code from your own {pc}.", pc = pc));
+    Foot::new().danger().ok(d, t!("Stop it"), |a, c| {
+        a.shut();
+        a.send(Cmd::StopBeingBot);
+        a.setup_step(c, Step::Back);
+    })
 }
 
 pub fn gone(a: &App, id: &Id) -> El<App> {
@@ -692,8 +741,12 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
         a.lock(c, t!("Warble wants to remove {name}.", name = a.name(&i)), move |a, _| {
             let name = a.name(&i);
             a.shut();
+            let here = a.bots.iter().any(|b| b.id == i && b.host.is_empty());
             a.remove_bot(&i);
-            a.toast(t!("{name} removed", name = name));
+            let t = a.toast(t!("{name} removed", name = name));
+            if here {
+                t.more = t!("Its folder is still in your bots folder.");
+            }
         });
     })
 }
@@ -701,7 +754,14 @@ pub fn gone(a: &App, id: &Id) -> El<App> {
 /// Makes this computer run a bot, for a spare one that stays on.
 pub fn run_as(a: &App) -> El<App> {
     let pc = a.os.pc();
-    if !a.code_saved {
+    if !a.code_here && !a.code_saved && a.devices.len() < 2 {
+        let d = dialog(t!("You couldn’t get back in"), 440.0).sub(t!(
+            "Nobody has your recovery code, and this {pc} is your only device. Link another one first.",
+            pc = pc
+        ));
+        return d.foot(span("f1")).foot(btn("p", t!("Close")).click(|a, _| a.shut())).show();
+    }
+    if a.code_here {
         let d = dialog(t!("Save your recovery code first"), 440.0).sub(t!(
             "Turning this {pc} into a bot deletes your identity from it. The code is how you get back in.",
             pc = pc

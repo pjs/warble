@@ -7,11 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nokhwa::utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
+use nokhwa::utils::{
+    ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+};
 use warble_ui::el::{Frame, Video};
 use warble_ui::window::Waker;
 
-use super::{News, tell};
+use super::{News, NoCamera, tell};
 use crate::live::Wake;
 
 /// The newest picture.
@@ -45,7 +47,8 @@ impl Camera {
         let _ = std::thread::Builder::new().name("camera".into()).spawn(move || {
             if let Err(e) = run(&end, &to, &wake) {
                 log::info!("no camera: {e}");
-                tell(&wake, News::NoCamera);
+                let missing = e.downcast_ref::<NotThere>().is_some();
+                tell(&wake, News::NoCamera(if missing { NoCamera::Missing } else { NoCamera::Blocked }));
             }
         });
         Self { stop, seen }
@@ -64,6 +67,18 @@ impl Drop for Camera {
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// This computer has no camera.
+#[derive(Debug)]
+struct NotThere;
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("there is none")
+    }
+}
+
+impl std::error::Error for NotThere {}
+
 /// macOS asks for leave the first time.
 fn may() -> bool {
     if !cfg!(target_os = "macos") || nokhwa::nokhwa_check() {
@@ -79,6 +94,13 @@ fn may() -> bool {
 fn run(end: &AtomicBool, seen: &Seen, wake: &Waker<Wake>) -> Result<(), Error> {
     if !may() {
         return Err("it isn't allowed".into());
+    }
+    #[cfg(windows)]
+    if !warble_screen::has_media_foundation() {
+        return Err("this Windows has no Media Foundation".into());
+    }
+    if nokhwa::query(ApiBackend::Auto).is_ok_and(|l| l.is_empty()) {
+        return Err(NotThere.into());
     }
     let near = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);
     let formats = &[FrameFormat::YUYV, FrameFormat::NV12, FrameFormat::MJPEG, FrameFormat::GRAY];

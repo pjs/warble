@@ -5,7 +5,7 @@
 # Warble without a window, for bots on a machine that stays on. Build it from the top folder:
 #   docker build -f docker/Dockerfile -t warble .
 
-FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
+FROM rust:1.101-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ make perl
 WORKDIR /src
 COPY . .
@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     && install -D -s /target/release/warble-headless /out/$TARGETARCH/warble-headless
 
 # Bots are most often written in Python or JavaScript, so both are here.
-FROM node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6
+FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 LABEL org.opencontainers.image.title="Warble" \
       org.opencontainers.image.description="Runs your Warble bot. No web page needed. You manage it from Warble on your PC." \
       org.opencontainers.image.source="https://github.com/pjs/warble" \

@@ -22,7 +22,8 @@ name = "Dice"
 description = "Rolls dice"      # A few words for the bot's profile.
 icon = "dices"                  # A name from the list at the end, or a picture in this folder (PNG, JPEG or GIF).
 run = "python bot.py"           # The command that starts the bot, run in this folder.
-hears_bots = false              # Set it to true if the bot should also hear what other bots say.
+hears_bots = false              # Set it to true if the bot should also hear what other bots say. Two bots that answer
+                                # each other never stop, so answer only what is meant for this one.
 ```
 
 `python` finds a virtual environment in `.venv` by itself. For a program with spaces in its name, `run` can be a list:
@@ -37,6 +38,8 @@ warble bot logs                       Shows the end of the bot's log.
 warble bot restart                    Starts the bot again.
 warble bot new "Dice" --rust          Makes a new bot, in Python unless told otherwise (--javascript, --rust).
 ```
+
+`check` and `test` end with exit code 1 if something went wrong, also in one of the bot's own functions.
 
 They work on the folder they are run in, or on the one given with `--in`.
 
@@ -153,6 +156,9 @@ Every action is a struct of the same name for `bot.act(…)`. `bot` can be clone
   bot, which doesn't stop it.
 - Text can have `**bold**`, `*italic*`, `` `code` ``, code blocks, `> quotes` and links. `@Name` mentions someone.
   Everything after 4,000 characters goes along as a file.
+- A room shows at most ten messages in ten seconds from everyone who writes, and from a bot as well. What comes faster
+  isn't lost but shows later, so put what belongs together into one message and edit it when something changes. When a
+  hundred of a bot's messages wait, `say` fails until some of them show.
 - What people fill in has been checked already: numbers are within their limits and nothing that is needed is missing. A
   field without a default that is optional can be empty: `None`, `null`, or missing.
 - A time is the number of milliseconds since 1970, in UTC.
@@ -247,15 +253,16 @@ Functions for `bot.on` get one of these.
 | `name` | text | Which one. |
 | `values` | values by name | What they filled in. A person is a `Person`, a file is a `File`, and a time is a number. |
 
-**`answer`** Someone answered a question of the bot, or changed their answer.
+**`answer`** Someone answered a question of the bot, changed their answer, or took it back.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
 | `room` | room | Where. |
 | `question` | text | Which one. |
 | `by` | Person | Who. |
-| `button` | number, or nothing | The button they pressed, counted from 0, or nothing if they took it back. |
+| `button` | number, or nothing | The button they pressed, counted from 0, or nothing if they pressed none. |
 | `values` | values by name | What they filled in. |
+| `on` | yes or no | They took their answer back if this is false. |
 
 **`typing`** Someone fills in a field that suggests something. Answer with `suggest`.
 
@@ -312,7 +319,7 @@ Functions for `bot.on` get one of these.
 | `room` | room | Where. |
 | `person` | Person | Who. |
 
-**`call`** Someone calls the bot. Pick up by joining voice in their chat, or `decline`.
+**`call`** Someone calls the bot back after it called them. Pick up by joining voice in their chat, or `decline`.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -381,7 +388,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `emoji` | text | With what. |
 | `on` | yes or no, `yes` by default | False takes it back. |
 
-**`ask`** Posts a question that people answer with buttons or fields. Gives its id.
+**`ask`** Posts a question that people answer with buttons or fields. With both, each answer holds the button and the fields as they are by then. Gives its id.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -469,7 +476,7 @@ Those with a `room` belong to a room, as in `room.say`. The others belong to `bo
 | `person` | text | Whose. |
 | `on` | yes or no, `yes` by default | Whether to watch. |
 
-**`status`** Sets the note below the bot's name.
+**`status`** Sets the note on the bot's card.
 
 | Name | Kind | What it is |
 | --- | --- | --- |
@@ -552,19 +559,19 @@ What events and actions are made of.
 ### Icons
 
 `app-window`, `arrow-down`, `arrow-left`, `arrow-right`, `arrow-up`, `arrow-up-down`, `at-sign`, `audio-lines`, `ban`,
-`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-right`,
-`chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
+`bell`, `bell-off`, `bold`, `bot`, `calendar-check`, `camera`, `chart-column`, `check`, `chevron-down`, `chevron-left`,
+`chevron-right`, `chevron-up`, `circle`, `circle-alert`, `circle-check`, `clock`, `code`, `copy`, `corner-down-left`,
 `corner-down-right`, `crown`, `dices`, `download`, `ellipsis`, `eraser`, `external-link`, `eye`, `eye-off`, `file`,
 `file-archive`, `file-text`, `fingerprint`, `flame`, `folder-open`, `gamepad-2`, `globe`, `grip`, `hammer`, `hand`,
-`hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `info`, `italic`, `key-round`,
-`keyboard`, `laptop`, `layout-grid`, `link`, `lock`, `log-in`, `log-out`, `maximize`, `maximize-2`, `message-circle`,
-`message-square`, `message-square-plus`, `mic`, `mic-off`, `minimize`, `minimize-2`, `minus`, `monitor`, `monitor-off`,
-`monitor-play`, `monitor-up`, `monitor-x`, `moon`, `moon-star`, `mouse-pointer-click`, `move-right`, `music`, `network`,
-`palette`, `panel-left`, `paperclip`, `pause`, `pencil`, `phone`, `phone-incoming`, `phone-missed`, `phone-off`,
-`picture-in-picture-2`, `pin`, `play`, `plus`, `power`, `qr-code`, `quote`, `refresh-cw`, `reply`, `scan-face`,
-`scroll-text`, `search`, `server`, `settings`, `shield`, `shield-alert`, `shield-check`, `signal`, `sliders-horizontal`,
-`smartphone`, `smile`, `sparkles`, `square`, `square-code`, `strikethrough`, `sun`, `terminal`, `text-cursor`,
-`trash-2`, `triangle-alert`, `type`, `undo-2`, `upload`, `user`, `user-minus`, `user-plus`, `user-x`, `users`,
-`volume-1`, `volume-2`, `volume-x`, `waves`, `wifi`, `wifi-off`, `x`
+`hard-drive`, `hash`, `headphone-off`, `headphones`, `history`, `house`, `image`, `image-plus`, `info`, `italic`,
+`key-round`, `keyboard`, `laptop`, `layout-grid`, `link`, `lock`, `log-in`, `log-out`, `maximize`, `maximize-2`,
+`message-circle`, `message-square`, `message-square-plus`, `mic`, `mic-off`, `minimize`, `minimize-2`, `minus`,
+`monitor`, `monitor-off`, `monitor-play`, `monitor-up`, `monitor-x`, `moon`, `moon-star`, `mouse-pointer-click`,
+`move-right`, `music`, `network`, `palette`, `panel-left`, `paperclip`, `pause`, `pencil`, `phone`, `phone-incoming`,
+`phone-missed`, `phone-off`, `picture-in-picture-2`, `pin`, `play`, `plus`, `power`, `qr-code`, `quote`, `refresh-cw`,
+`reply`, `scan-face`, `scroll-text`, `search`, `server`, `settings`, `shield`, `shield-alert`, `shield-check`, `signal`,
+`sliders-horizontal`, `smartphone`, `smile`, `sparkles`, `square`, `square-code`, `strikethrough`, `sun`, `terminal`,
+`text-cursor`, `trash-2`, `triangle-alert`, `type`, `undo-2`, `upload`, `user`, `user-minus`, `user-plus`, `user-x`,
+`users`, `volume-1`, `volume-2`, `volume-x`, `waves`, `wifi`, `wifi-off`, `x`
 
 <!-- end of the generated part -->

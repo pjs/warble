@@ -58,6 +58,16 @@ impl Calc {
         }
     }
 
+    /// Whether it depends on how large the element around it is.
+    pub fn has_share(&self) -> bool {
+        match self {
+            Calc::Pct(_) => true,
+            Calc::Px(_) | Calc::Num(_) | Calc::Cq(..) | Calc::View(..) => false,
+            Calc::Add(v) | Calc::Min(v) | Calc::Max(v) => v.iter().any(Calc::has_share),
+            Calc::Mul(c, _) | Calc::Round(c, _) => c.has_share(),
+        }
+    }
+
     fn simple(self) -> Len {
         match self {
             Calc::Px(v) | Calc::Num(v) => Len::Px(v),
@@ -237,6 +247,8 @@ pub enum Cursor {
     NeswResize,
     Grab,
     NotAllowed,
+    /// There is none to see.
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -641,6 +653,7 @@ impl Style {
                     Some("nesw-resize") => Cursor::NeswResize,
                     Some("grab") => Cursor::Grab,
                     Some("not-allowed") => Cursor::NotAllowed,
+                    Some("none") => Cursor::None,
                     _ => Cursor::Default,
                 }
             }
@@ -739,7 +752,8 @@ impl Style {
                     self.shrink = plain.get(1).copied().unwrap_or(1.0);
                     self.basis = match v.get(2) {
                         Some(t) => length(t, em).unwrap_or(Len::ZERO),
-                        None => Len::ZERO,
+                        // Not just nothing: where the box around it fits what is in it, this counts what is in here.
+                        None => Len::Pct(0.0),
                     };
                 }
             }
