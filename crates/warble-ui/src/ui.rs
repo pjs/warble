@@ -1743,6 +1743,11 @@ impl<S> Ui<S> {
         self.tree.nodes[i].is_field().then_some(i)
     }
 
+    /// The `id` of the field that has the keyboard.
+    pub fn field_id(&self) -> Option<String> {
+        self.tree.nodes[self.field()?].attr("id").map(str::to_owned)
+    }
+
     /// What an input method has begun to write in the field that has the keyboard.
     fn pending(&self) -> Option<&str> {
         let n = &self.tree.nodes[self.field()?];

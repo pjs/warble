@@ -246,7 +246,7 @@ mod sys {
 
         fn files_dropped(&mut self, _: &str, _: Vec<PathBuf>) {}
 
-        fn pasted(&mut self, _: &str, _: Pasted) {}
+        fn pasted(&mut self, _: &str, _: &str, _: Pasted) {}
 
         fn moved(&mut self, _: &str, _: (f32, f32), _: (f32, f32), _: bool) {}
 

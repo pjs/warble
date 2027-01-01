@@ -6,7 +6,7 @@
 use warble_sync::log::TEXT;
 use warble_ui::{Ask, Cx, Key};
 
-use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, dm};
+use crate::app::{App, Choose, EmojiFor, Form, Net, SHOWN, View, dm};
 use crate::cmd::Cmd;
 use crate::dialog::{Dlg, Search};
 use crate::model::{Att, Chat, Command, File, Filled, Have, Id, ME, Msg, Param, Pending, Unsent, Wait};
@@ -361,6 +361,13 @@ impl App {
         c.ask(Ask::ScrollEnd("messages".into()));
     }
 
+    /// Whether files that are dropped on a window can go into the message box. It isn't always there, and nothing goes
+    /// into it while a dialog is in front.
+    pub fn takes_files(&self, window: &str) -> bool {
+        let form = self.form.as_ref().is_some_and(|f| f.chat == self.cur);
+        window == "main" && self.view == View::App && self.dlg.is_none() && !form && !self.is_closed(&self.cur)
+    }
+
     /// Adds files to the message box.
     pub fn attach(&mut self, id: &Id, files: Vec<Pending>) {
         if self.chat(id).is_some() || self.room(id).is_some() {
@@ -537,7 +544,7 @@ impl App {
 
     /// Opens a chat at one message and lights it up for a moment.
     pub fn jump(&mut self, c: &mut Cx, chat: &Id, msg: &Id) {
-        if self.cur != *chat || self.view != crate::app::View::App {
+        if self.cur != *chat || self.view != View::App {
             self.go(chat);
         }
         let known = self.chat(chat).and_then(|x| x.msgs.iter().rev().position(|m| m.id == *msg));

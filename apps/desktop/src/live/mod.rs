@@ -881,17 +881,21 @@ impl Program for App {
     }
 
     fn files_over(&mut self, window: &str, files: &[PathBuf]) {
-        self.files_over = window == "main" && !files.is_empty() && self.view == View::App;
+        self.files_over = !files.is_empty() && self.takes_files(window);
     }
 
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>) {
         self.files_over = false;
-        if window == "main" && self.view == View::App {
+        if self.takes_files(window) {
             live!(self, l => l.add_files(self, files));
         }
     }
 
-    fn pasted(&mut self, _: &str, what: Pasted) {
+    fn pasted(&mut self, _: &str, field: &str, what: Pasted) {
+        // A picture that is pasted into the name of a room, or into a passphrase, doesn't belong in the chat behind it.
+        if field != "composer" {
+            return;
+        }
         live!(self, l => match what {
             Pasted::Files(f) => l.add_files(self, f),
             Pasted::Image { width, height, rgba } => l.add_image(self, width, height, rgba),

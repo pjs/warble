@@ -187,7 +187,8 @@ pub trait Program: Sized + 'static {
     /// Files are held over a window. An empty list means they left again.
     fn files_over(&mut self, window: &str, files: &[PathBuf]);
     fn files_dropped(&mut self, window: &str, files: Vec<PathBuf>);
-    fn pasted(&mut self, window: &str, what: Pasted);
+    /// Something that isn't text was pasted into the field with this `id`.
+    fn pasted(&mut self, window: &str, field: &str, what: Pasted);
     /// A window is somewhere else, or as large as this. `maximized` says that it fills the screen for now.
     fn moved(&mut self, window: &str, at: (f32, f32), size: (f32, f32), maximized: bool);
     fn focused(&mut self, window: &str, on: bool);
@@ -2478,7 +2479,10 @@ impl<P: Program> Runner<P> {
                     p.ui.type_text(&t, &mut self.program, now);
                 }
             }
-            Got::Other(o) => self.program.pasted(&w.window, o),
+            Got::Other(o) => {
+                let field = self.panes.get(&w.window).and_then(|p| p.ui.field_id()).unwrap_or_default();
+                self.program.pasted(&w.window, &field, o);
+            }
             Got::Nothing => {}
         }
         self.asks(&w.window);

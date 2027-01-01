@@ -280,6 +280,24 @@ fn copies_a_message_from_top_to_bottom() {
     assert_eq!(pick(&mut s, "quote", "after"), "quote\nafter");
 }
 
+/// A file goes into the message box only while that is there and nothing is in front of it.
+#[test]
+fn takes_files_only_in_the_message_box() {
+    use crate::dialog::Dlg;
+    let mut s = fresh();
+    assert_eq!(s.stage.ui.field_id().as_deref(), Some("composer"));
+    assert!(s.app.takes_files("main"));
+    assert!(!s.app.takes_files("pop bob"));
+    s.app.ask(&mut warble_ui::Cx::default(), Dlg::new_room());
+    s.show();
+    assert!(!s.app.takes_files("main"));
+    assert!(s.click("[id=first]"));
+    assert_eq!(s.stage.ui.field_id().as_deref(), Some("first"));
+    s.app.shut();
+    s.app.settings("general");
+    assert!(!s.app.takes_files("main"));
+}
+
 #[test]
 fn takes_recovery_words_with_numbers() {
     use crate::dialog::Dlg;
