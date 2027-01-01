@@ -6,6 +6,9 @@
 # building anything again. At first nobody is offered them: the version that people have updates to them on every system,
 # from where everyone will get them. If that works, the release becomes the latest, and the website names it to Warble.
 #
+# If that fails, the release stays on GitHub as a prerelease that no Warble is offered. Run the failed jobs again if GitHub
+# was to blame. If the release is broken, delete it, so that nobody loads it by hand, and fix it in a new version.
+#
 # A job only runs if all that it needs went well. Where a mistake would reach people, this is also asked for by name.
 name: Release
 
@@ -66,7 +69,8 @@ jobs:
               last=
             else
               cat why
-              echo "::error::It isn't clear which release was the last"
+              echo "::error::It isn't clear which release was the last. If one was published and never became the latest," \
+                "run its failed jobs again, or delete it together with its tag. Otherwise run this again later"
               exit 1
             fi
           fi
@@ -268,7 +272,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - run: gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+      # A job of an old release can be run again for weeks, and a newer one may be out by then.
+      - run: |
+          if last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>why); then
+            if [ "$(printf '%s\n' "$last" "v$VERSION" | sort --version-sort | tail -n 1)" != "v$VERSION" ]; then
+              echo "::error::$last is out already, so $VERSION doesn't become the latest"
+              exit 1
+            fi
+          elif ! grep -q 'HTTP 404' why; then
+            cat why
+            echo "::error::It isn't clear which release is the latest. Run this again later"
+            exit 1
+          fi
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.version }}
@@ -281,6 +297,13 @@ jobs:
     timeout-minutes: 30
     environment: release
     steps:
+      - name: It is still the latest
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -307,11 +330,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      contents: read
       packages: write
     env:
       IMAGE: docker://ghcr.io/${{ github.repository }}
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
+      - name: It is still the latest
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: image
@@ -332,7 +363,7 @@ jobs:
 
   website:
     name: Publish the website
-    needs: offer
+    needs: [plan, offer]
     if: needs.offer.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -342,8 +373,16 @@ jobs:
       name: github-pages
       url: ${{ steps.pages.outputs.page_url }}
     permissions:
+      contents: read
       pages: write
       id-token: write
     steps:
+      - name: It is still the latest
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [ "$last" = "v$VERSION" ] || { echo "::error::$last is the latest, so nothing of $VERSION goes out" && exit 1; }
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
       - id: pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
