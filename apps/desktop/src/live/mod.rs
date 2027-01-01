@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::RawWindowHandle;
@@ -58,7 +58,8 @@ type Picking = Box<dyn FnOnce(&mut Live, &mut App, os::Chosen)>;
 
 /// What wakes the windows.
 pub enum Wake {
-    Core(Event),
+    /// The core said something, which waits in [`Live::heard`].
+    Core,
     /// The helper has opened a picture, or couldn't.
     /// Without a reason why it failed, its file isn't here.
     Picture(Key, Result<Vec<Image>, Option<Fail>>, f32),
@@ -71,6 +72,9 @@ pub enum Wake {
     Tube(warble_embed::News),
     Do(Job),
 }
+
+/// What the core said, in its order, until the windows get to it.
+type Heard = Arc<Mutex<VecDeque<Event>>>;
 
 /// How long after an update Warble goes back to the voice it was in, in milliseconds.
 const REJOIN: i64 = 3 * 60_000;
@@ -168,6 +172,7 @@ struct Join {
 
 pub struct Live {
     wake: Waker<Wake>,
+    heard: Heard,
     core: Core,
     voice: Option<Arc<Voice>>,
     phone: Option<Arc<Phone>>,
@@ -277,9 +282,12 @@ impl App {
     pub fn start(up: Start, wake: Waker<Wake>) -> Self {
         let Start { dir, core, mut events, mut kept, system, exe, tries, no_pictures, quiet } = up;
         let to = wake.clone();
+        let heard = Heard::default();
+        let list = heard.clone();
         let _ = std::thread::Builder::new().name("events".into()).spawn(move || {
             while let Some(e) = events.blocking_recv() {
-                to.wake(Wake::Core(e));
+                list.lock().unwrap_or_else(PoisonError::into_inner).push_back(e);
+                to.wake(Wake::Core);
             }
         });
         let opener = warble_media::Opener::new(exe, vec![warble_media::HELPER.into()]);
@@ -323,6 +331,7 @@ impl App {
         let saved = kept.saved.iter().filter_map(|(k, p)| Some((ids::unhex(k)?, p.clone()))).collect();
         let mut l = Live {
             wake: wake.clone(),
+            heard,
             voice: None,
             phone: None,
             system,
@@ -512,6 +521,13 @@ impl Live {
     fn tick(&mut self, a: &mut App, c: &mut Cx) -> Due {
         let late = a.waiting.as_ref().map_or(f64::INFINITY, |w| w.late);
         let mut changed = (self.now..a.now).contains(&late);
+        // While the first window opens, a lot piles up. It belongs into the first picture, and not one by one after it.
+        while !a.told
+            && let Some(e) = self.next_heard()
+        {
+            self.heard(a, e);
+            changed = true;
+        }
         self.now = a.now;
         if a.typed.as_ref().and_then(|t| t.save).is_some_and(|t| t <= a.now) {
             a.save_typed();
@@ -641,7 +657,12 @@ impl Live {
 
     fn woken(&mut self, a: &mut App, w: Wake) {
         match w {
-            Wake::Core(e) => self.heard(a, e),
+            Wake::Core => {
+                // Nothing is left if it was needed for the first picture already.
+                if let Some(e) = self.next_heard() {
+                    self.heard(a, e);
+                }
+            }
             Wake::Picture(k, r, fine) => {
                 if self.pictures.done(k.clone(), r, fine) {
                     self.fresh_picture(a, &k);
@@ -657,6 +678,11 @@ impl Live {
             Wake::Spelled(w) => a.spelled.extend(w.into_iter().map(|w| (w.word, w.wrong))),
             Wake::Do(f) => f(self, a),
         }
+    }
+
+    /// What the core said and nobody has looked at yet.
+    fn next_heard(&self) -> Option<Event> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner).pop_front()
     }
 
     /// Puts a picture that has just been opened wherever it belongs.
