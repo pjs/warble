@@ -112,16 +112,33 @@ pub fn key(data: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
             let b: [u8; 32] = b[..].try_into().map_err(io::Error::other)?;
             Ok(Zeroizing::new(b))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let key = Zeroizing::new(warble_crypto::random::<32>());
-            let mut f = std::fs::File::create_new(&path)?;
-            hide(&path, 0o600);
-            f.write_all(data_encoding::HEXLOWER.encode(&key[..]).as_bytes())?;
-            f.sync_all()?;
-            Ok(key)
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => write_key(&path),
         Err(e) => Err(e),
     }
+}
+
+/// Puts another key in its place, for a database that begins anew. It returns the one that is there afterwards.
+pub fn new_key(data: &Path) -> warble_core::NewKey {
+    let data = data.to_owned();
+    std::sync::Arc::new(move || {
+        let temp = data.join("key.new");
+        let _ = std::fs::remove_file(&temp);
+        match write_key(&temp).and_then(|_| std::fs::rename(&temp, data.join("key"))) {
+            Ok(()) => warble_core::settle(&data),
+            Err(e) => crate::say(&format!("The old key stays, because a new one can't be written: {e}")),
+        }
+        // Whatever happened, the next start gets this one.
+        if data.join("key").exists() { key(&data).ok().map(|k| *k) } else { None }
+    })
+}
+
+fn write_key(path: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let key = Zeroizing::new(warble_crypto::random::<32>());
+    let mut f = std::fs::File::create_new(path)?;
+    hide(path, 0o600);
+    f.write_all(Zeroizing::new(data_encoding::HEXLOWER.encode(&key[..])).as_bytes())?;
+    f.sync_all()?;
+    Ok(key)
 }
 
 /// Holds the folder for as long as the file is open.
@@ -141,6 +158,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let k = key(&dir).unwrap();
         assert_eq!(k, key(&dir).unwrap());
+        let new = new_key(&dir)().unwrap();
+        assert!(new != *k && *key(&dir).unwrap() == new);
         std::fs::write(dir.join("key"), "abc").unwrap();
         assert!(key(&dir).is_err());
         let first = lock(&dir);

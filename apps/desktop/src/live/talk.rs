@@ -459,6 +459,13 @@ impl Live {
             }
             self.send(Do::Look(look));
         }
+        if a.cur != self.said.open {
+            self.said.open = a.cur.clone();
+            // The pictures are only opened for this one. Whoever looks at it gets it anew by that.
+            if look.is_none() {
+                self.show_chat(a, &a.cur.clone());
+            }
+        }
         for (id, c) in &a.chats {
             let known = self.said.drafts.get(id);
             if known.is_some_and(|k| k.0 == c.draft && k.1 == c.reply)

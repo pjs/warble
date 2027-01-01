@@ -169,10 +169,13 @@ impl Node {
             self.set_status(String::new(), None)?;
         }
         self.check_clock();
-        // A minute without a sign from a device takes it out of voice, too.
+        // A minute without a sign from a device takes it out of voice, too. But when this device's own line is gone, they
+        // are all still there as far as it knows.
+        let call = self.calls.room();
+        let cut: Vec<Hash> = call.iter().flat_map(|r| self.cut_from(r)).map(|(d, _)| d).collect();
         for (id, p) in &mut self.places {
             let n = p.beats.len();
-            p.beats.retain(|_, (_, t)| t.elapsed() < AROUND);
+            p.beats.retain(|d, (_, t)| t.elapsed() < AROUND || call == Some(*id) && cut.contains(d));
             // Whoever seems to be in voice may turn out to be gone without a word from anyone.
             if p.beats.len() != n || p.beats.values().any(|(b, _)| b.voice.is_some()) {
                 self.dirty.rooms.insert(*id);
@@ -381,7 +384,12 @@ impl Node {
         }
         for (d, _) in self.known.iter().filter(|(_, k)| k.person == *who) {
             if let Some(l) = self.net.link(d) {
-                v.reach = Reach::Linked(l.way(), (l.rtt().as_millis() as u32).max(1));
+                let ms = (l.rtt().as_millis() as u32).max(1);
+                if !l.is_silent() {
+                    v.reach = Reach::Linked(l.way(), ms);
+                } else if v.reach == Reach::Not {
+                    v.reach = Reach::Lost;
+                }
             } else if matches!(v.reach, Reach::Not | Reach::Lost) && v.online {
                 let lost = if self.heard.get(d).is_some_and(|h| h.lost.is_some()) { Reach::Lost } else { Reach::Not };
                 v.reach = self.via(d).map_or(lost, |(who, ms)| Reach::Via(who, ms));

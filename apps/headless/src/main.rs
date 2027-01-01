@@ -95,6 +95,7 @@ fn start() -> i32 {
     let config = Config {
         dir: s.data.clone(),
         key: *key,
+        new_key: Some(settings::new_key(&s.data)),
         machine: warble_core::Machine { name: s.name.clone(), system: std::env::consts::OS.into() },
         bots: s.bots.clone(),
         outside: std::env::var_os("WARBLE_INSIDE").is_none(),
@@ -107,7 +108,7 @@ fn start() -> i32 {
         Ok(c) => c,
         Err(e) => {
             say(&format!("Warble can't open its data in {}: {e}", s.data.display()));
-            if matches!(e, Fail::Old) {
+            if matches!(e, Fail::Old | Fail::Broken) {
                 say("Nothing was changed there. To start fresh, move that data away, or use another folder.");
             }
             return 1;

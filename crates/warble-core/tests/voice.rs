@@ -564,10 +564,23 @@ fn a_cut() {
     let ears = all.each_ref().map(ear);
     let [a, b, c] = all.each_ref().map(device);
     [a, b].iter().for_each(|d| set_cut(*d, c, true));
+    // For Carol, it is her own line. The others don't seem to have left, also once the links are given up.
+    let lost = |p: &Pc| {
+        let here = p.rooms[&room].voice.iter().flat_map(|(_, l)| l);
+        here.filter(|t| t.quiet).count() == 2
+            && ids[..2].iter().all(|w| matches!(p.people[w].reach, Reach::Lost | Reach::Not))
+    };
+    all[2].until("she reaches nobody", lost);
     all[..2].iter_mut().for_each(|p| in_voice(p, room, "", &ids[..2]));
-    in_voice(&mut all[2], room, "", &ids[2..]);
+    // What others said before counts for 65 seconds otherwise.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(70) {
+        std::thread::sleep(Duration::from_millis(100));
+        all[2].until("they are still there", lost);
+    }
     [a, b].iter().for_each(|d| set_cut(*d, c, false));
     all.iter_mut().for_each(|p| in_voice(p, room, "", &ids));
+    all[2].until("she hears them again", |p| p.rooms[&room].voice.iter().flat_map(|(_, l)| l).all(|t| !t.quiet));
     std::thread::sleep(Duration::from_secs(1));
     let heard = speak(&all[2], Kind::Voice, &[&ears[0], &ears[1]]);
     assert!(heard.iter().all(|n| *n > 90), "{heard:?} of 100");

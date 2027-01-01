@@ -962,11 +962,26 @@ impl Node {
         out
     }
 
+    /// Everyone in the call who didn't say goodbye, if this device doesn't reach any of them. Then it is most likely its
+    /// own line that is gone. They drop out of the call here after a while, but they don't seem to have left.
+    pub fn cut_from(&self, room: &Hash) -> Vec<(Hash, InVoice)> {
+        let Some(m) = self.calls.mine.as_ref().filter(|m| m.room == *room && m.call.is_in()) else { return vec![] };
+        let Some(p) = self.places.get(room) else { return vec![] };
+        // What they said last counts here however long ago it was. They will tell if they left since.
+        let there = |d: &Hash, b: &Beat| *d != self.me.device && !b.bye && p.room.list().device(d).is_some();
+        let all = p.beats.iter().filter(|(d, (b, _))| there(d, b));
+        let all = all.filter_map(|(d, (b, _))| b.voice.as_ref().map(|v| (*d, v.clone())));
+        let all: Vec<_> = all.filter(|(_, v)| v.call == m.call.id).collect();
+        if all.iter().all(|(d, _)| self.is_lost(d)) { all } else { vec![] }
+    }
+
     pub fn voice_view(&self, room: &Hash) -> Vec<(String, Vec<Talker>)> {
         let mut out: Vec<(String, Vec<Talker>)> = vec![(String::new(), vec![])];
         let mut all = self.talkers(room);
         let ghosts = self.ghosts(room);
         all.retain(|(d, _)| !ghosts.contains(d));
+        let cut = self.cut_from(room);
+        all.extend(cut.iter().filter(|(d, _)| !all.iter().any(|(x, _)| x == d)).cloned().collect::<Vec<_>>());
         all.extend(self.my_voice(room).map(|v| (self.me.device, v)));
         all.sort_by_key(|(d, v)| (v.since, *d));
         let mine = self.calls.mine.as_ref().filter(|m| m.room == *room);
@@ -976,7 +991,8 @@ impl Node {
                 who,
                 mute: v.mute,
                 deaf: v.deaf,
-                quiet: mine.is_some_and(|m| m.call.is_quiet(&d, clock())),
+                quiet: d != self.me.device
+                    && (cut.iter().any(|(x, _)| *x == d) || mine.is_some_and(|m| m.call.is_quiet(&d, clock()))),
                 far: v.shows.is_some() && d != self.me.device && self.is_far(room, &d),
                 shows: v.shows,
                 watches: v.watches.into_keys().collect(),

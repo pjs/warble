@@ -192,6 +192,7 @@ pub const ALL: &[&str] = &[
     "import",
     "first",
     "shut",
+    "shutbroken",
     "name",
     "mic",
     "stay",
@@ -1021,6 +1022,12 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "shut" => {
             setup(a, Step::Shut);
             let why = "Nothing was deleted. Check that Warble may write to ~/.local/share/warble, then try again.";
+            a.filled.wrong = Some(why.into());
+        }
+        "shutbroken" => {
+            setup(a, Step::Shut);
+            a.filled.broken = true;
+            let why = "It’s damaged. Nothing was deleted, and after a restart Warble shows what you can do.";
             a.filled.wrong = Some(why.into());
         }
         "name" => {

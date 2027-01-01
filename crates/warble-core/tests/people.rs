@@ -4,8 +4,8 @@
 mod common;
 
 use common::{Pc, link};
-use warble_core::api::{Attach, Linking, Notice, Opens, Safe, Showing};
-use warble_core::{Cmd, Event};
+use warble_core::api::{Attach, Linking, Notice, Opens, Pick, Safe, Showing};
+use warble_core::{Cmd, Event, Fail};
 use warble_crypto::Hash;
 use warble_sync::log::{FileKind, Moment, What};
 use warble_sync::store::{Op, OpKind, Store};
@@ -273,13 +273,24 @@ fn a_second_device() {
     alice.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
     alice.say(room, "without the laptop");
     bob.reads(room, "without the laptop");
-    let (_, dir) = laptop.off();
-    let store = Store::open(&dir.join("warble.db"), &[7; 32]).unwrap();
+    // What may be left of its data somewhere can't be opened any more, and it goes on with a new key.
+    let opens = |k: &[u8; 32]| warble_core::look::changes(&laptop.dir, k);
+    assert!(matches!(opens(&[7; 32]), Err(Fail::Key)));
+    assert!(opens(&common::key(&laptop.dir)).is_ok());
+    let (name, dir) = laptop.off();
+    let store = Store::open(&dir.join("warble.db"), &common::key(&dir)).unwrap();
     // The first one says how the search works, and is written whenever a database is opened.
     assert_eq!(store.names().unwrap(), ["plain words", "port"]);
     assert!(store.drafts().unwrap().is_empty() && store.rooms().unwrap().is_empty());
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
+    let mut laptop = Pc::at(&name, dir);
+    laptop.until("nobody is here", |p| p.fresh);
+    laptop.send(Cmd::Finish { name: "Dora".into(), face: Pick::Letter });
+    laptop.until("there is someone new", |p| p.me.as_ref().is_some_and(|m| m.name == "Dora"));
+    let dora = laptop.id();
+    let mut laptop = laptop.again();
+    laptop.until("she is still there", |p| p.me.is_some());
+    assert_eq!(laptop.id(), dora);
 }
 
 /// Whoever can't read what was said before they came gets the names from the one who let them in. A second device gets

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -57,11 +58,21 @@ pub fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// The key of a folder, which changes when its device is signed out.
+pub fn key(dir: &Path) -> [u8; 32] {
+    std::fs::read(dir.join("key")).map_or([7; 32], |k| k.try_into().unwrap())
+}
+
 pub fn config(dir: PathBuf, name: &str) -> Config {
+    let place = dir.join("key");
     Config {
         bots: dir.join("bots-here"),
+        key: key(&dir),
+        new_key: Some(Arc::new(move || {
+            let k = warble_crypto::random::<32>();
+            std::fs::write(&place, k).ok().map(|()| k)
+        })),
         dir,
-        key: [7; 32],
         machine: Machine { name: format!("{name}'s PC"), system: "Linux".into() },
         outside: false,
         crowd: warble_core::CROWD,
