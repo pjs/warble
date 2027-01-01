@@ -1933,6 +1933,8 @@ fn a_name_that_is_added_later() {
     bob.send(Cmd::Look(None));
     edit(&mut alice, "read this", "@Bob, read this");
     bob.reads(room, "@Bob, read this");
+    // More than ten things within ten seconds would be too much at once to call him again.
+    std::thread::sleep(std::time::Duration::from_secs(10));
     alice.say(room, "`@Bob` is code");
     alice.say(room, "@Bob, the end");
     let texts = |p: &Pc| -> Vec<String> {

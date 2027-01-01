@@ -1191,6 +1191,13 @@ fn friends_keep_the_copy_they_have() {
     assert!(held(bob).0 > second, "she blocked someone");
 }
 
+/// The number of the newest copy of someone's lists that a friend holds.
+fn number_held(dir: &std::path::Path, who: &Hash) -> u64 {
+    type Sealed = (Vec<u8>, Vec<u8>, Vec<u8>);
+    type Held = (Hash, u64, Signed<DeviceCard>, Signature, Sealed);
+    open(dir).get::<Held>(&format!("copy {} new", who.hex())).unwrap().map_or(0, |c| c.1)
+}
+
 /// The first friend to answer was away for long and holds an old copy. The newer one still counts when it comes, even if
 /// the key for a person's devices is another one by then.
 #[test]
@@ -1202,7 +1209,7 @@ fn a_newer_copy_comes_after_an_old_one() {
         p.join(&alice.invite(room, true));
     }
     let (words, id) = (words(&mut alice), alice.id());
-    let (friend, other, blocked) = (bob.id(), carol.id(), dave.id());
+    let (friend, blocked) = (bob.id(), dave.id());
     let laptop = link(&mut alice, "Laptop");
     let device = laptop.me.as_ref().unwrap().device;
     drop(laptop.off());
@@ -1211,14 +1218,17 @@ fn a_newer_copy_comes_after_an_old_one() {
     std::thread::sleep(std::time::Duration::from_secs(5));
     let bob = bob.off();
 
+    // A copy has its date as a number. This one may have to wait for half a minute after the one before.
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let removed = now();
     alice.send(Cmd::RemoveDevice(device));
     alice.until("only one is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    alice.within(60, "she holds a copy with the new key", |_| number_held(&carol.dir, &id) > removed);
+    let before = now();
     alice.send(Cmd::Block { who: blocked, yes: true });
     alice.until("he is blocked", |p| p.people.get(&blocked).is_some_and(|c| c.blocked));
-    std::thread::sleep(std::time::Duration::from_secs(3));
     let mut alice = alice.again();
-    alice.until("she is there", |p| p.people.get(&other).is_some_and(|b| b.online));
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    alice.until("she holds the newest copy", |_| number_held(&carol.dir, &id) > before);
     drop(alice.off());
     let carol = carol.off();
 
