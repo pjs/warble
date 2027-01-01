@@ -334,7 +334,7 @@ pub fn before_uninstall(dir: &std::path::Path) {
     if std::mem::take(&mut kept.starts) {
         kept.save(dir);
     }
-    // Only an administrator can take this one away, so Windows asks. Warble goes either way.
+    // It takes itself away. One of an older version can't, so Windows asks about that. Warble goes either way.
     if warble_keys::helper::is_there()
         && let Err(e) = warble_keys::helper::ask_to_remove()
     {

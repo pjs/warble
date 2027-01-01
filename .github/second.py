@@ -4,6 +4,7 @@
 
 """Puts what updates need at their second address, where Warble looks if GitHub doesn't answer any more.
 
+    second.py check                        fails if a release couldn't be put there
     second.py release <folder> <version>   the signed list of a release and the packages on it
     second.py news <folder>                the news, and the notice if there is one
 
@@ -15,6 +16,7 @@ Nothing here has to be kept from being changed on the way, because Warble checks
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -68,6 +70,18 @@ def put(file, to):
 
 
 def main():
+    if sys.argv[1:] == ["check"]:
+        # The address is built into every copy, so a release without it can't be helped later.
+        if not address():
+            sys.exit("crates/warble-update/src/book.rs has no second address yet")
+        if not os.environ.get("SECOND_TOKEN"):
+            sys.exit("SECOND_TOKEN is missing")
+        # What is in it changes each time, so this also shows that a file can be replaced there.
+        with tempfile.TemporaryDirectory() as aside:
+            file = Path(aside, "check.txt")
+            file.write_text(f"{time.time()}\n")
+            put(file, f"{address()}/check/1")
+        return
     match sys.argv[1:]:
         case ["release", folder, version]:
             files = [f for p in PACKAGES for f in sorted(Path(folder).glob(p))]

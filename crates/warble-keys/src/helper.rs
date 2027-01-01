@@ -25,7 +25,9 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
+use windows::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, PIPE_ACCESS_OUTBOUND,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_WAIT, SetNamedPipeHandleState,
@@ -51,6 +53,8 @@ const FOLDER: &str = if DEV { "Warble Dev Talk Key" } else { "Warble Talk Key" }
 const PROGRAM: &str = "warble-keys.exe";
 const LIST: &str = "shortcuts.txt";
 const TASK: &str = if DEV { "Warble Dev talk key" } else { "Warble talk key" };
+/// Takes the helper away again. It is set up together with it, so that Windows doesn't have to ask a second time.
+const LEAVE: &str = if DEV { "Warble Dev talk key removal" } else { "Warble talk key removal" };
 /// Doesn't open a console window.
 const NO_WINDOW: u32 = 0x0800_0000;
 /// Sent every second, so that each side notices when the other one is gone.
@@ -147,7 +151,17 @@ pub fn ask_to_install(want: &[Combo]) -> Result<(), Error> {
     as_admin(&format!("install {} {}", user()?, all.join(" ")))
 }
 
+/// Takes the helper away. Windows only asks about it if the helper can't do that by itself.
 pub fn ask_to_remove() -> Result<(), Error> {
+    if schtasks(&["/run", "/tn", LEAVE]).is_ok() {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if !is_there() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     as_admin("remove")
 }
 
@@ -237,6 +251,7 @@ pub fn main(args: &[String]) -> Result<(), Error> {
     match args {
         [what, user, keys @ ..] if what == "install" => install(user, keys),
         [what] if what == "remove" => remove(),
+        [what] if what == "leave" => leave(),
         [what] if what == "run" => run(),
         _ => Err("This belongs to Warble, which starts it by itself.".into()),
     }
@@ -247,14 +262,14 @@ fn schtasks(args: &[&str]) -> Result<(), Error> {
     if r.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&r.stderr).trim().into()) }
 }
 
-/// The task that starts the helper. It has no schedule.
-fn task(user: &str, exe: &str) -> String {
+/// A task that starts the helper. It has no schedule.
+fn task(user: &str, exe: &str, to: &str, about: &str) -> String {
     let exe = exe.replace('&', "&amp;").replace('<', "&lt;");
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Sees Warble's shortcuts in games that run as administrator. Warble starts it while you are in voice.</Description>
+    <Description>{about}</Description>
   </RegistrationInfo>
   <Principals>
     <Principal id="User">
@@ -274,7 +289,7 @@ fn task(user: &str, exe: &str) -> String {
   <Actions Context="User">
     <Exec>
       <Command>{exe}</Command>
-      <Arguments>run</Arguments>
+      <Arguments>{to}</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -310,17 +325,51 @@ fn install(user: &str, keys: &[String]) -> Result<(), Error> {
     }
     std::fs::write(dir.join(LIST), keys.join("\n"))?;
     let xml = dir.join("task.xml");
-    let text = task(user, &exe.display().to_string());
-    let wide: Vec<u8> = [0xfeffu16].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-    std::fs::write(&xml, wide)?;
-    let r = schtasks(&["/create", "/f", "/tn", TASK, "/xml", &xml.display().to_string()]);
-    let _ = std::fs::remove_file(&xml);
-    r
+    let run = "Sees Warble's shortcuts in games that run as administrator. Warble starts it while you are in voice.";
+    let leave = "Takes Warble's talk key helper away. Warble starts it when you remove the helper or uninstall Warble.";
+    for (name, to, about) in [(LEAVE, "leave", leave), (TASK, "run", run)] {
+        let text = task(user, &exe.display().to_string(), to, about);
+        let wide: Vec<u8> = [0xfeffu16].into_iter().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&xml, wide)?;
+        let r = schtasks(&["/create", "/f", "/tn", name, "/xml", &xml.display().to_string()]);
+        let _ = std::fs::remove_file(&xml);
+        r?;
+    }
+    Ok(())
+}
+
+/// Nothing starts the helper any more.
+fn forget() {
+    let _ = schtasks(&["/end", "/tn", TASK]);
+    for name in [TASK, LEAVE] {
+        let _ = schtasks(&["/delete", "/f", "/tn", name]);
+    }
+}
+
+/// Takes the helper away from within. A program can't delete itself while it runs, so Windows does that at the next start
+/// of the computer. It gets another name first, because the helper may have been set up again until then.
+fn leave() -> Result<(), Error> {
+    let exe = std::env::current_exe()?;
+    let dir = folder()?;
+    if exe.parent() != Some(&dir) {
+        return Err("This isn't the helper that was set up.".into());
+    }
+    let at = std::time::UNIX_EPOCH.elapsed()?.as_millis();
+    let old = dir.join(format!("old-{at}.exe"));
+    std::fs::rename(&exe, &old)?;
+    let _ = std::fs::remove_file(dir.join(LIST));
+    for p in [&old, &dir] {
+        let p = HSTRING::from(p.as_os_str());
+        // SAFETY: the string lives until the call returns.
+        unsafe { MoveFileExW(&p, None, MOVEFILE_DELAY_UNTIL_REBOOT)? };
+    }
+    // This comes last, because it is the only way back here without a question.
+    forget();
+    Ok(())
 }
 
 fn remove() -> Result<(), Error> {
-    let _ = schtasks(&["/end", "/tn", TASK]);
-    let _ = schtasks(&["/delete", "/f", "/tn", TASK]);
+    forget();
     let dir = folder()?;
     let until = Instant::now() + Duration::from_secs(5);
     while let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -422,8 +471,15 @@ mod tests {
         assert_eq!(unhex("x0a"), None);
         assert_eq!(unhex("4d"), None);
         assert!(install("somebody & more", &[]).is_err());
-        let t = task("S-1-5-21-1", r"C:\Program Files\Warble Talk Key\warble-keys.exe");
-        assert!(t.contains("HighestAvailable") && t.contains("S-1-5-21-1") && !t.contains("Trigger"));
+        // Only the one in its own folder takes anything away.
+        assert!(leave().is_err() && std::env::current_exe().unwrap().exists());
+        let t = task("S-1-5-21-1", r"C:\Program Files\Warble Talk Key\warble-keys.exe", "run", "about");
+        assert!(
+            t.contains("<Arguments>run</Arguments>")
+                && t.contains("HighestAvailable")
+                && t.contains("S-1-5-21-1")
+                && !t.contains("Trigger")
+        );
     }
 
     #[test]
