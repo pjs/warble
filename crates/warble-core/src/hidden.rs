@@ -88,11 +88,20 @@ pub fn bytes_without(b: &[u8]) -> Vec<u8> {
     if done.is_ok() { out } else { b.to_vec() }
 }
 
+/// Most files keep their length, and nothing may be read beyond what is there.
+#[cfg(fuzzing)]
+pub fn junk(b: &[u8]) {
+    let (mut c, size) = without(Cursor::new(b), b.len() as u64).expect("it is all there");
+    let mut out = vec![];
+    c.read_to_end(&mut out).expect("it is all there");
+    assert_eq!(out.len() as u64, size);
+}
+
 fn parts(from: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Part>> {
     let mut f = Src { from: BufReader::new(from), len, at: 0 };
     let head = f.some(0, 32)?;
     let head = |r: Range<usize>| head.get(r).unwrap_or_default();
-    if head(0..3) == [0xff, 0xd8, 0xff] {
+    if head(0..2) == [0xff, 0xd8] {
         return jpeg(&mut f);
     } else if head(0..8) == b"\x89PNG\r\n\x1a\n" {
         return png(&mut f);
@@ -105,9 +114,12 @@ fn parts(from: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Part>> {
     }
     let mut over = vec![];
     if head(0..4) == EBML {
-        matroska(&mut f, &mut over)?;
-    } else if head(0..4) == b"RIFF" && head(8..12) == b"AVI " {
-        avi(&mut f, 0..len, 0, &mut over)?;
+        if !matroska(&mut f, &mut over)? {
+            let plays = clusters(&mut f)?;
+            search(&mut f, &plays, &mut over, element_at)?;
+        }
+    } else if head(0..4) == b"RIFF" && head(8..12) == b"AVI " && !avi(&mut f, 0..len, 0, &mut over)? {
+        search(&mut f, &[], &mut over, piece_at)?;
     }
     if matches!(head(0..2), b"II" | b"MM") {
         tiff(&mut f, 0, len, &mut over)?;
@@ -115,6 +127,113 @@ fn parts(from: &mut (impl Read + Seek), len: u64) -> io::Result<Vec<Part>> {
         film(&mut f, 0..len, head(8..12), &mut over)?;
     }
     Ok(written_over(over, len))
+}
+
+/// Looks through a damaged video for notes, wherever they are, as its lists don't lead to all of them any more. `skip`
+/// has the places of pictures and sound, in order. `is_note` gets what begins somewhere, and where that is, up to the end
+/// of the gap, and gives the place of a note there. It has to be quick, as it is asked at every byte.
+fn search<R: Read + Seek>(
+    f: &mut Src<R>,
+    skip: &[(u64, u64)],
+    over: &mut Vec<(u64, Part)>,
+    mut is_note: impl FnMut(&[u8], Range<u64>) -> Option<Range<u64>>,
+) -> io::Result<()> {
+    const STEP: u64 = 1 << 20;
+    // The most that has to be looked at around one place.
+    const AROUND: u64 = 256 << 10;
+    let (mut free, mut from) = (vec![], 0);
+    for &(a, b) in skip {
+        if a > from {
+            free.push(from..a);
+        }
+        from = from.max(b);
+    }
+    free.push(from..f.len.max(from));
+    let (mut found, mut text_end): (Vec<Range<u64>>, u64) = (vec![], 0);
+    for gap in free {
+        let mut at = gap.start;
+        while at < gap.end {
+            let before = at.saturating_sub(AROUND).max(gap.start);
+            let b = f.some(before, gap.end.min(at + STEP + AROUND) - before)?;
+            let first = (at - before) as usize;
+            for i in first..b.len().min(first + STEP as usize) {
+                let here = before + i as u64;
+                found.extend(is_note(&b[i..], here..gap.end));
+                if here >= text_end
+                    && let Some(text) = text_at(&b, i)
+                {
+                    text_end = before + text.end as u64;
+                    found.push(before + text.start as u64..text_end);
+                }
+            }
+            at += STEP;
+        }
+    }
+    // Only what isn't written over yet, as of two in the same place only the first counts.
+    let mut done: Vec<(u64, u64)> = over.iter().map(|(at, p)| (*at, at.saturating_add(p.len()))).collect();
+    done.sort_unstable();
+    let mut last = 0;
+    done.retain(|d| {
+        let counts = d.0 >= last && d.1 <= f.len;
+        if counts {
+            last = d.1;
+        }
+        counts
+    });
+    found.sort_by_key(|r| r.start);
+    let (mut until, mut next) = (0, 0);
+    for r in found {
+        until = r.start.max(until);
+        while until < r.end {
+            while done.get(next).is_some_and(|d| d.1 <= until) {
+                next += 1;
+            }
+            let (from, to) = done.get(next).copied().unwrap_or((u64::MAX, u64::MAX));
+            if from > until {
+                let end = from.min(r.end);
+                over.push((until, Part::Fill(0, end - until)));
+                until = end;
+            } else {
+                until = to;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The text around a place, if it is one that says where something was taken, or what some program or camera knew.
+fn text_at(b: &[u8], i: usize) -> Option<Range<usize>> {
+    const MARKS: [&[u8]; 9] =
+        [b"gps(", b"gps:", b"gps (", b"home(", b"latitude", b"<?xml", b"<x:xmpmeta", b"<?xpacket", b"srtcnt"];
+    let first = b[i];
+    if !matches!(first, b'+' | b'-' | b'<' | b'G' | b'g' | b'H' | b'h' | b'L' | b'l' | b'S' | b's') {
+        return None;
+    }
+    let here = &b[i..];
+    let is = |m: &&[u8]| here.len() >= m.len() && here[..m.len()].eq_ignore_ascii_case(m);
+    let mark = MARKS.iter().find(|m| is(m));
+    // The short ones are also there by chance, but not with a number after them.
+    let is_number = |c: &u8| matches!(c, b'0'..=b'9' | b'-' | b'+' | b'.' | b' ');
+    let is_log = |m: &[u8]| !matches!(m.last(), Some(b'(' | b':')) || here.get(m.len()).is_some_and(is_number);
+    if !mark.is_some_and(|m| is_log(m)) && !is_place(here) {
+        return None;
+    }
+    let plain = |c: &&u8| matches!(**c, b' '..=b'~' | b'\n' | b'\r' | b'\t');
+    let before = b[..i].iter().rev().take_while(plain).count();
+    // What an XML text holds can be in any language.
+    let any = |c: &&u8| plain(c) || first == b'<' && **c >= 0x80;
+    Some(i - before..i + here.iter().take_while(any).count())
+}
+
+/// A place in the way that phones write it into videos, such as +48.8582+002.2945/.
+fn is_place(b: &[u8]) -> bool {
+    let number = |b: &[u8], whole: usize| {
+        let sign = matches!(b.first(), Some(b'+' | b'-'));
+        let n = b.iter().skip(1).take_while(|c| c.is_ascii_digit()).count();
+        let more = b.iter().skip(2 + n).take_while(|c| c.is_ascii_digit()).count();
+        (sign && n == whole && b.get(1 + n) == Some(&b'.') && more > 1).then_some(2 + n + more)
+    };
+    number(b, 2).is_some_and(|n| number(&b[n..], 3).is_some())
 }
 
 /// The parts of a file that keeps its length, with something else in some places.
@@ -210,14 +329,23 @@ fn jpeg<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<Part>> {
     let (mut at, mut turned) = (2, false);
     loop {
         let start = at;
-        let Some([0xff, mut mark]) = f.get(at)? else {
+        let Some([first, mut mark]) = f.get(at)? else {
             keep(&mut out, at..f.len);
             return Ok(out);
         };
+        // The part before was wrong about its length. Notes can be in what is left of it.
+        if first != 0xff || matches!(mark, 0x00 | 0x02..=0xbf) {
+            at = after_scan(f, at + 1)?;
+            continue;
+        }
         while mark == 0xff {
             at += 1;
             let Some([m]) = f.get(at + 1)? else { return Ok(out) };
             mark = m;
+        }
+        if matches!(mark, 0x00 | 0x02..=0xbf) {
+            at = after_scan(f, at + 1)?;
+            continue;
         }
         if mark == 0xd9 {
             // Cameras put more pictures and even videos after the end, with everything that those hide.
@@ -229,7 +357,9 @@ fn jpeg<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<Part>> {
             keep(&mut out, start..at);
             continue;
         }
-        let extra = matches!(mark, 0xe0..=0xef | 0xfe);
+        // Notes are notes, even if their mark is wrong.
+        let starts = f.some(at + 4, 5)?;
+        let extra = matches!(mark, 0xe0..=0xef | 0xfe) || matches!(&*starts, b"Exif\0" | b"http:" | b"Photo");
         let end = match f.get(at + 2)? {
             Some(n) => at + 2 + u64::from(u16::from_be_bytes(n)).max(2),
             None => u64::MAX,
@@ -291,12 +421,12 @@ fn png<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<Part>> {
     let mut at = 8;
     while let Some([a, b, c, d, name @ ..]) = f.get::<8>(at)? {
         let end = at + 12 + u64::from(u32::from_be_bytes([a, b, c, d]));
-        // A capital letter first means that nobody can do without it.
+        // A capital letter first means that nobody can do without it, and there are only these.
         let looks = [
             b"acTL", b"fcTL", b"fdAT", b"tRNS", b"cHRM", b"gAMA", b"iCCP", b"sBIT", b"sRGB", b"cICP", b"mDCV", b"cLLI",
             b"bKGD", b"pHYs", b"sPLT", b"hIST",
         ];
-        let stays = name[0].is_ascii_uppercase() || looks.contains(&&name);
+        let stays = matches!(&name, b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"CgBI") || looks.contains(&&name);
         if end > f.len {
             keep(&mut out, at..if stays { f.len } else { at });
             break;
@@ -349,8 +479,9 @@ fn gif<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<Part>> {
                 keep(&mut out, at..at + 1);
                 return Ok(out);
             }
+            // Nothing that reads it gets any further either.
             _ => {
-                keep(&mut out, at..f.len);
+                out.push(Part::New(vec![0x3b]));
                 return Ok(out);
             }
         };
@@ -374,12 +505,19 @@ fn webp<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<Part>> {
         let end = (at + 8 + size + size % 2).min(f.len);
         match &name {
             b"VP8X" => {
+                // It always has the same length.
+                let end = (at + 18).min(f.len);
                 let mut b = f.all(at..end)?;
                 // Whether there is anything from the camera, or notes.
                 if let Some(flags) = b.get_mut(8) {
                     *flags &= !0x0c;
                 }
+                if let Some(len) = b.get_mut(4..8) {
+                    len.copy_from_slice(&[10, 0, 0, 0]);
+                }
                 out.push(Part::New(b));
+                at = end;
+                continue;
             }
             b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => keep(&mut out, at..end),
             b"EXIF" => {
@@ -493,8 +631,9 @@ fn tiff<R: Read + Seek>(f: &mut Src<R>, base: u64, end: u64, over: &mut Vec<(u64
             continue;
         }
         for e in out {
-            if let Some(r) = e.far(base).filter(|r| r.end <= end) {
-                over.push((r.start, Part::Fill(0, r.end - r.start)));
+            // The last one of a file that broke off is longer than what is there.
+            if let Some(r) = e.far(base).filter(|r| r.start < end) {
+                over.push((r.start, Part::Fill(0, r.end.min(end) - r.start)));
             }
         }
         let bytes = |n: u64, len: usize| {
@@ -562,6 +701,236 @@ fn blank(b: &Box4, over: &mut Vec<(u64, Part)>) {
     over.push((b.inside, Part::Fill(0, b.end - b.inside)));
 }
 
+/// Where the pictures and the sound of a film are. Some files are wrong about how long their boxes are, and players go
+/// only by this, so nothing that lies there may be written over as if it were a note.
+#[derive(Default)]
+struct Plays {
+    /// In order, and none of them touch.
+    at: Vec<(u64, u64)>,
+    /// The same without the film's own lists.
+    pieces: Vec<(u64, u64)>,
+    /// Some of it is somewhere else, or nobody can tell where.
+    unsure: bool,
+}
+
+impl Plays {
+    fn of<R: Read + Seek>(f: &mut Src<R>, moov: &Box4) -> io::Result<Self> {
+        let mut all = Self { at: vec![(moov.start, moov.end)], ..Self::default() };
+        for b in boxes(f, moov.inside..moov.end)? {
+            // A film in fragments has most of its lists in between.
+            all.unsure |= b.name == *b"mvex";
+            if b.name != *b"trak" {
+                continue;
+            }
+            for m in boxes(f, b.inside..b.end)?.iter().filter(|m| m.name == *b"mdia") {
+                let m = boxes(f, m.inside..m.end)?;
+                let kind = m.iter().find(|b| b.name == *b"hdlr").map(|h| f.get::<4>(h.inside + 8)).transpose()?;
+                if !matches!(kind.flatten().as_ref(), Some(b"vide" | b"soun")) {
+                    continue;
+                }
+                for i in m.iter().filter(|b| b.name == *b"minf") {
+                    for s in boxes(f, i.inside..i.end)?.iter().filter(|s| s.name == *b"stbl") {
+                        let here = samples(f, s)?;
+                        all.unsure |= here.is_empty();
+                        all.at.extend(here.into_iter().map(|(at, n)| (at, at.saturating_add(n))));
+                    }
+                }
+            }
+        }
+        all.pieces = all.at[1..].to_vec();
+        for l in [&mut all.at, &mut all.pieces] {
+            l.sort_unstable();
+            l.dedup_by(|b, a| {
+                let touch = b.0 <= a.1;
+                if touch {
+                    a.1 = a.1.max(b.1);
+                }
+                touch
+            });
+        }
+        Ok(all)
+    }
+
+    fn touches(&self, r: &Range<u64>) -> bool {
+        let i = self.at.partition_point(|p| p.0 < r.end);
+        i > 0 && self.at[i - 1].1 > r.start
+    }
+}
+
+/// Whether the boxes of a film fill each other up to the end, so that none was missed.
+fn fits<R: Read + Seek>(f: &mut Src<R>, all: &[Box4], of: &[u8; 4]) -> io::Result<bool> {
+    for b in all {
+        // One that isn't where it belongs is there because the one around it ends too early.
+        let astray = match &b.name {
+            b"mvhd" | b"trak" => of != b"moov",
+            b"tkhd" | b"mdia" | b"edts" => of != b"trak",
+            b"mdhd" | b"minf" => of != b"mdia",
+            b"stbl" => of != b"minf",
+            b"stsd" | b"stts" | b"stsc" | b"stsz" | b"stco" | b"co64" => of != b"stbl",
+            b"titl" | b"auth" | b"perf" | b"dscp" | b"loci" | b"ilst" | b"data" | b"xml " => {
+                of == b"moov" || of == b"trak"
+            }
+            [0xa9, ..] => of != b"udta",
+            _ => false,
+        };
+        if astray {
+            return Ok(false);
+        }
+        let mut from = b.inside;
+        match &b.name {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {}
+            // Most have a version first.
+            b"meta" if f.get(b.inside)? == Some([0; 4]) => from += 4,
+            b"meta" => {}
+            _ => continue,
+        }
+        let inside = boxes(f, from..b.end)?;
+        // Some end with an empty length.
+        let end = inside.last().map_or(from, |i| i.end);
+        if b.end.abs_diff(end) > 4 || !fits(f, &inside, &b.name)? {
+            return Ok(false);
+        }
+    }
+    // One that goes on to the end can have swallowed others.
+    Ok(match all.last() {
+        Some(last) => f.get(last.start)? != Some([0; 4]),
+        None => true,
+    })
+}
+
+/// Where the pictures and the sound can be in a damaged film, and where the lists in between are if it is one in
+/// fragments. Each place goes up to the next part of the film, or as far as it says if something known follows there.
+#[allow(clippy::type_complexity)]
+fn media<R: Read + Seek>(f: &mut Src<R>) -> io::Result<(Vec<(u64, u64)>, Option<Vec<(u64, u64)>>)> {
+    let (mut out, mut lists, mut in_fragments): (Vec<(u64, u64)>, Vec<(u64, u64)>, bool) = (vec![], vec![], false);
+    let mut list = None;
+    // Where the one that is being looked at begins, and up to where nothing else counts.
+    let (mut open, mut sure, mut at) = (None, 0, 0);
+    while at + 16 <= f.len {
+        let b = f.some(at, 1 << 20)?;
+        for (i, w) in b.windows(16).enumerate() {
+            let here = at + i as u64;
+            if w[4] != b'm' || here < sure {
+                continue;
+            }
+            // A name alone is also there by chance.
+            let is_part = match &w[4..8] {
+                b"mdat" if open.is_none() => {
+                    lists.extend(list.take().map(|from| (from, here)));
+                    let end = match num(&w[..4], true) {
+                        0 => 0,
+                        1 => here.saturating_add(num(&w[8..], true)),
+                        n => here + n,
+                    };
+                    let name = if end > here + 8 { f.get::<4>(end.saturating_add(4))? } else { None };
+                    if end == f.len || name.is_some_and(|n| OUTER.contains(&&n)) {
+                        out.push((here, end));
+                        sure = end;
+                    } else {
+                        open = Some(here);
+                    }
+                    continue;
+                }
+                b"moof" => w[12..] == *b"mfhd",
+                b"moov" => matches!(&w[12..], b"mvhd" | b"trak" | b"udta" | b"iods" | b"meta"),
+                b"mfra" => w[12..] == *b"tfra",
+                b"mvex" => matches!(&w[12..], b"mehd" | b"trex"),
+                _ => false,
+            };
+            if is_part {
+                in_fragments |= w[4..8] != *b"moov";
+                out.extend(open.take().map(|from| (from, here)));
+                lists.extend(list.take().map(|from| (from, here)));
+                if w[4..8] == *b"moof" {
+                    list = Some(here);
+                }
+            }
+        }
+        at += b.len() as u64 - 15;
+    }
+    out.extend(open.map(|from| (from, f.len)));
+    lists.extend(list.map(|from| (from, f.len)));
+    Ok((out, in_fragments.then_some(lists)))
+}
+
+/// The note that begins here in a damaged film, if it is one. `goes_on` remembers from where it was last looked for the
+/// next part of the film, and where that is. In `media`, pictures and sound can be anywhere.
+fn box_at(b: &[u8], r: Range<u64>, media: &[(u64, u64)], goes_on: &mut Range<u64>) -> Option<Range<u64>> {
+    let (len, name) = (b.get(..4)?, b.get(4..8)?);
+    let long = num(len, true);
+    // Any name is also there by chance in a long recording, but hardly with a length that makes sense before it.
+    let makes_sense = || {
+        let i = media.partition_point(|m| m.0 <= r.start);
+        (9..64 << 10).contains(&long) && long <= r.end - r.start || i == 0 || media[i - 1].1 <= r.start
+    };
+    let some = |from: u64, to: u64| (to <= long && from < to).then(|| r.start + from..(r.start + to).min(r.end));
+    match name {
+        // When it was made, what made the track, and what made the pictures.
+        b"mvhd" | b"tkhd" | b"mdhd" => {
+            let to = r.start + if b.get(8) == Some(&1) { 28 } else { 20 };
+            return (to <= r.end && makes_sense()).then(|| r.start + 12..to);
+        }
+        b"hdlr" if long < 1000 => return some(32, long),
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"mp4v" => {
+            return some(50, 82).filter(|_| makes_sense());
+        }
+        _ => {}
+    }
+    let is_text = name[0] == 0xa9 && name[1..].iter().all(u8::is_ascii_alphanumeric);
+    let is_note = matches!(name, b"udta" | b"meta" | b"ilst" | b"data" | b"uuid" | b"xml " | b"bxml" | b"loci");
+    // The ones that phones used before.
+    let is_old = matches!(name, b"titl" | b"auth" | b"perf" | b"dscp" | b"cprt" | b"gnre" | b"albm" | b"kywd");
+    if !is_text && !is_note && !is_old {
+        return None;
+    }
+    // These few letters are found too often.
+    if !is_note && !(9..64 << 10).contains(&long) || !makes_sense() {
+        return None;
+    }
+    let len = Some(long).filter(|n| *n > 8).unwrap_or(u64::MAX).min(r.end - r.start) as usize;
+    // If its length is wrong, too, it ends where the film goes on.
+    let inside = r.start + 8;
+    if !goes_on.contains(&inside) {
+        let is_part =
+            |w: &[u8]| matches!(w, b"trak" | b"moov" | b"mdat" | b"moof" | b"mvhd" | b"mdia" | b"stbl" | b"mvex");
+        let n = b[8..].windows(4).position(is_part).unwrap_or(b.len() - 8);
+        *goes_on = inside..inside + n as u64;
+    }
+    let n = (len.min(b.len()) as u64 - 8).min((goes_on.end - inside).saturating_sub(4));
+    Some(inside..inside + n)
+}
+
+/// What a camera wrote down that begins here, up to the last thing that belongs to it.
+fn camera_at(b: &[u8], r: Range<u64>) -> Option<Range<u64>> {
+    if !b.starts_with(b"II*\0\x08\0\0\0") && !b.starts_with(b"MM\0*\0\0\0\x08") {
+        return None;
+    }
+    let b = &b[..b.len().min(usize::try_from(r.end - r.start).unwrap_or(usize::MAX))];
+    let big = b[0] == b'M';
+    let mut f = Src { from: BufReader::new(Cursor::new(b)), len: b.len() as u64, at: 0 };
+    let (mut lists, mut seen, mut to) = (vec![8], vec![], 8);
+    while let Some(at) = lists.pop() {
+        if at == 0 || seen.contains(&at) || seen.len() > 64 {
+            continue;
+        }
+        seen.push(at);
+        let Ok((all, next)) = entries(&mut f, at, big) else { continue };
+        to = to.max(at + 6 + all.len() as u64 * 12);
+        lists.push(next);
+        let small = |tag| all.iter().find(|e| e.tag == tag).map_or(0, |e| e.value);
+        // The small copy of the picture.
+        to = to.max(small(0x0201).saturating_add(small(0x0202)));
+        for e in &all {
+            let far = e.far(0).filter(|r| r.start < b.len() as u64);
+            to = to.max(far.map_or(0, |r| r.end.min(b.len() as u64)));
+            if matches!(e.tag, 0x8769 | 0x8825 | 0xa005) {
+                lists.push(e.value);
+            }
+        }
+    }
+    Some(r.start..(r.start + to).min(r.end))
+}
+
 /// Everything that a player may want to know from the outermost boxes. Nobody has to understand any other.
 const OUTER: [&[u8; 4]; 19] = [
     b"ftyp", b"styp", b"etyp", b"moov", b"mdat", b"imda", b"moof", b"mfra", b"meta", b"mini", b"mpvd", b"free",
@@ -578,6 +947,14 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
     const CANON: [u8; 16] = *b"\x85\xc0\xb6\x87\x82\x0f\x11\xe0\x81\x11\xf4\xce\x46\x2b\x6a\x48";
     let raw = brand == b"crx ";
     let all = boxes(f, r.clone())?;
+    let mut plays = vec![];
+    for b in all.iter().filter(|b| b.name == *b"moov") {
+        plays.push(Plays::of(f, b)?);
+    }
+    let end = all.last().map_or(r.start, |b| b.end);
+    // Without the lists, boxes that fill the file to its end are a sign that all of them are as long as they say.
+    let sure = end == r.end || !plays.iter().any(|p| p.unsure);
+    let is_free = |r: Range<u64>| sure && !plays.iter().any(|p| p.touches(&r));
     for b in &all {
         match &b.name {
             b"meta" => items(f, b, over)?,
@@ -609,14 +986,15 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
                     }
                 }
             }
-            name if !raw && !OUTER.contains(&name) => blank(b, over),
+            // The list of a film that says it is empty. Some players take what it should hold from here.
+            b"mvhd" | b"trak" => {}
+            name if !raw && !OUTER.contains(&name) && is_free(b.start..b.end) => blank(b, over),
             _ => {}
         }
     }
     // Some cameras put a list of everything they know after the last box. What looks like one that was cut off stays.
-    let end = all.last().map_or(r.start, |b| b.end);
     let name = f.get::<8>(end)?.map_or([0; 4], |b| [b[4], b[5], b[6], b[7]]);
-    if all.iter().any(|b| b.name == *b"moov") && end + 8 <= r.end && !OUTER.contains(&&name) {
+    if !plays.is_empty() && end + 8 <= r.end && !OUTER.contains(&&name) && is_free(end..r.end) {
         let len = r.end - end;
         let head = match u32::try_from(len) {
             Ok(n) => [&n.to_be_bytes()[..], b"free"].concat(),
@@ -625,6 +1003,31 @@ fn film<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, brand: &[u8], over: &mut 
         let n = head.len() as u64;
         over.push((end, Part::New(head)));
         over.push((end + n, Part::Fill(0, len - n)));
+    }
+    // The list of what is in a picture can be wrong, and then notes look like a part of it.
+    if plays.is_empty() && !raw {
+        let mut left = 20;
+        search(f, &[], over, |b, r| {
+            let found = (left > 0).then(|| camera_at(b, r)).flatten();
+            left -= i32::from(found.is_some());
+            found
+        })?;
+    }
+    let has_lists = all.iter().any(|b| matches!(&b.name, b"moov" | b"meta"));
+    if !raw && !(end == r.end && has_lists && fits(f, &all, b"file")?) {
+        // Without its list nobody can play it, but someone may know how to repair it.
+        let is_film = !plays.is_empty() || all.iter().all(|b| b.name != *b"meta");
+        let (mut media, lists) = media(f)?;
+        let mut pieces: Vec<(u64, u64)> = plays.iter().flat_map(|p| p.pieces.iter().copied()).collect();
+        // A recording in fragments plays up to where it broke off, and its lists don't say early where anything is.
+        if let Some(lists) = lists {
+            pieces.extend(&media);
+            media.extend(lists);
+            media.sort_unstable();
+        }
+        pieces.sort_unstable();
+        let mut goes_on = 0..0;
+        search(f, &pieces, over, |b, r| if is_film { box_at(b, r, &media, &mut goes_on) } else { None })?;
     }
     Ok(())
 }
@@ -639,11 +1042,12 @@ fn nothing(len: u64) -> Part {
 
 fn movie<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
     cut_off(f, moov, over)?;
+    let plays = Plays::of(f, moov)?;
     for b in boxes(f, moov.inside..moov.end)? {
         match &b.name {
             b"udta" | b"meta" => blank(&b, over),
             b"mvhd" => no_time(f, &b, over)?,
-            b"trak" => track(f, &b, over)?,
+            b"trak" => track(f, &b, &plays, over)?,
             _ => {}
         }
     }
@@ -659,7 +1063,7 @@ fn cut_off<R: Read + Seek>(f: &mut Src<R>, moov: &Box4, over: &mut Vec<(u64, Par
     }
     let Some(head) = inside.iter().find(|b| b.name == *b"mvhd") else { return Ok(()) };
     let film = unit(f, head)?;
-    let (mut out, mut stays) = (vec![], vec![]);
+    let (mut out, mut stays) = (vec![], vec![(moov.start, moov.end)]);
     for b in inside.iter().filter(|b| b.name == *b"trak") {
         // Without knowing where everything in it is, something that plays could be hit.
         let Some(all) = pieces(f, b, film)? else { return Ok(()) };
@@ -1014,13 +1418,14 @@ fn stretches(b: &[u8], film: u64, own: u64) -> Option<Vec<(i64, i64)>> {
 /// Writes over when something was made and changed.
 fn no_time<R: Read + Seek>(f: &mut Src<R>, b: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
     let n = if f.get(b.inside)? == Some([1]) { 16 } else { 8 };
-    if b.inside + 4 + n <= b.end {
-        over.push((b.inside + 4, Part::Fill(0, n)));
+    let from = b.inside + 4;
+    if from < b.end {
+        over.push((from, Part::Fill(0, n.min(b.end - from))));
     }
     Ok(())
 }
 
-fn track<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+fn track<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, plays: &Plays, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
     let inside = boxes(f, trak.inside..trak.end)?;
     let mut notes = false;
     for b in &inside {
@@ -1049,7 +1454,10 @@ fn track<R: Read + Seek>(f: &mut Src<R>, trak: &Box4, over: &mut Vec<(u64, Part)
                                 }
                                 // A clock that goes along can show the time of the day. It begins at 0 then.
                                 if notes || kind == *b"tmcd" {
-                                    over.extend(samples(f, s)?.into_iter().map(|(at, n)| (at, Part::Fill(0, n))));
+                                    let all = samples(f, s)?
+                                        .into_iter()
+                                        .filter(|(at, n)| !plays.touches(&(*at..at.saturating_add(*n))));
+                                    over.extend(all.map(|(at, n)| (at, Part::Fill(0, n))));
                                 }
                             }
                         }
@@ -1094,20 +1502,19 @@ fn is_log<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4) -> io::Result<bool> {
 /// Where everything in a track is, and how long.
 fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4) -> io::Result<Vec<(u64, u64)>> {
     let (mut sizes, mut groups, mut places) = (vec![], vec![], vec![]);
+    let (mut same, mut left) = (0, 0u64);
     for b in boxes(f, stbl.inside..stbl.end)? {
         let all = f.all(b.inside..b.end)?;
         let list = |from: usize, n: usize| -> Vec<u64> {
             all.get(from..).unwrap_or_default().chunks_exact(n).map(|b| num(b, true)).collect()
         };
         match &b.name {
-            b"stsz" => {
-                let head = list(4, 4);
-                sizes = match head[..] {
-                    [0, _, ref each @ ..] => each.to_vec(),
-                    [each, n, ..] => vec![each; n.min(1 << 20) as usize],
-                    _ => vec![],
-                };
-            }
+            b"stsz" => match list(4, 4)[..] {
+                [0, _, ref each @ ..] => sizes = each.to_vec(),
+                // Uncompressed sound has millions of them.
+                [each, n, ..] => (same, left) = (each, n),
+                _ => {}
+            },
             b"stsc" => {
                 groups = list(8, 12).into_iter().zip(list(8, 4).chunks_exact(3)).map(|(_, g)| [g[0], g[1]]).collect()
             }
@@ -1123,7 +1530,8 @@ fn samples<R: Read + Seek>(f: &mut Src<R>, stbl: &Box4) -> io::Result<Vec<(u64, 
             group += 1;
         }
         let n = groups.get(group).map_or(0, |g| g[1]);
-        let len: u64 = sizes.by_ref().take(n as usize).sum();
+        let len = if same > 0 { n.min(left) * same } else { sizes.by_ref().take(n as usize).sum() };
+        left = left.saturating_sub(n);
         if len > 0 {
             out.push((at, len));
         }
@@ -1140,7 +1548,7 @@ fn items<R: Read + Seek>(f: &mut Src<R>, meta: &Box4, over: &mut Vec<(u64, Part)
     let find = |name: &[u8; 4]| inside.iter().find(|b| b.name == *name);
     let (Some(list), Some(places)) = (find(b"iinf"), find(b"iloc")) else { return Ok(()) };
     let count = if f.get(list.inside)? == Some([0]) { 2 } else { 4 };
-    let mut notes = vec![];
+    let (mut notes, mut shown) = (vec![], vec![]);
     for i in boxes(f, list.inside + 4 + count..list.end)? {
         let b = f.all(i.inside..i.end)?;
         let id = if b.first() == Some(&2) { 2 } else { 4 };
@@ -1149,19 +1557,35 @@ fn items<R: Read + Seek>(f: &mut Src<R>, meta: &Box4, over: &mut Vec<(u64, Part)
         match kind {
             b"Exif" => notes.push((num(n, true), true)),
             b"mime" if xml(&b[10 + id..]) => notes.push((num(n, true), false)),
-            _ => {}
+            _ => shown.push(num(n, true)),
         }
     }
     let b = f.all(places.inside..places.end)?;
     let own = find(b"idat").map(|b| b.inside..b.end);
-    let _ = item_places(&b, |id, inner, at, len| {
-        let Some((_, exif)) = notes.iter().find(|n| n.0 == id) else { return };
+    // Where something is, for real.
+    let place = |inner: bool, at: u64, len: u64| {
         let (at, end) = match &own {
-            Some(own) if inner => (own.start + at, own.end),
-            _ if inner => return,
+            Some(own) if inner => (own.start.saturating_add(at), own.end),
+            _ if inner => return None,
             _ => (at, f.len),
         };
-        let len = if len == 0 { end.saturating_sub(at) } else { len };
+        // The last one of a file that broke off is longer than what is there.
+        let rest = end.saturating_sub(at);
+        Some((at, if len == 0 { rest } else { len.min(rest) }))
+    };
+    // A damaged list can say that the picture itself is a note, or that both are at the same place, or that a note is
+    // where the lists are.
+    let lists = inside.iter().filter(|b| b.name != *b"idat").map(|b| (b.start, b.end - b.start));
+    let mut kept: Vec<(u64, u64)> = lists.chain([(0, 16)]).collect();
+    let _ = item_places(&b, |id, inner, at, len| {
+        kept.extend(place(inner, at, len).filter(|_| shown.contains(&id)));
+    });
+    let _ = item_places(&b, |id, inner, at, len| {
+        let Some((_, exif)) = notes.iter().find(|n| n.0 == id) else { return };
+        let Some((at, len)) = place(inner, at, len) else { return };
+        if kept.iter().any(|k| k.0 < at.saturating_add(len) && at < k.0.saturating_add(k.1)) {
+            return;
+        }
         let mut part = Part::Fill(b' ', len);
         if *exif && let Part::New(mut b) = nothing(len.saturating_sub(4)) {
             b.splice(0..0, [0; 4]);
@@ -1208,6 +1632,18 @@ fn item_places(b: &[u8], mut tell: impl FnMut(u64, bool, u64, u64)) -> Option<()
 
 /// How each Matroska file begins.
 const EBML: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+const CLUSTER: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
+/// The names of everything that a Matroska file is made of.
+const PARTS: [[u8; 4]; 8] = [
+    CLUSTER,
+    [0x11, 0x4d, 0x9b, 0x74],
+    [0x15, 0x49, 0xa9, 0x66],
+    [0x16, 0x54, 0xae, 0x6b],
+    [0x10, 0x43, 0xa7, 0x70],
+    [0x1c, 0x53, 0xbb, 0x6b],
+    [0x19, 0x41, 0xa4, 0x69],
+    [0x12, 0x54, 0xc3, 0x67],
+];
 
 /// A piece of a Matroska file.
 struct Element {
@@ -1251,31 +1687,84 @@ fn void(r: Range<u64>, over: &mut Vec<(u64, Part)>) {
 }
 
 /// Videos of the kinds MKV and WebM.
-fn matroska<R: Read + Seek>(f: &mut Src<R>, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
-    let mut at = 0;
+fn matroska<R: Read + Seek>(f: &mut Src<R>, over: &mut Vec<(u64, Part)>) -> io::Result<bool> {
+    let (mut at, mut fits) = (0, true);
     while let Some(e) = element(f, at, f.len)? {
         at = match (e.name, e.end) {
+            (0x1254_c367 | 0x1549_a966 | 0x1654_ae6b | 0x1941_a469, Some(end)) if has_cluster(f, e.inside..end)? => {
+                return Ok(false);
+            }
             // The segment, which holds everything else, and a cluster of pictures and sound whose end isn't known.
             (0x1853_8067, _) | (0x1f43_b675, None) => e.inside,
-            (_, None) => return Ok(()),
-            // Tags.
+            (_, None) => return Ok(false),
+            // Tags. They stay as an empty list, as some programs find their way in a damaged file by it.
             (0x1254_c367, Some(end)) => {
-                void(e.start..end, over);
+                void(e.inside..end, over);
                 end
             }
             // What it says about all of it, about its tracks and each of them, and the files that are attached.
             (0x1549_a966 | 0x1654_ae6b | 0x1941_a469, Some(end)) => {
-                notes(f, e.inside..end, 0, over)?;
+                fits &= notes(f, e.inside..end, 0, over)?;
                 end
             }
-            (_, Some(end)) => end,
+            (name, Some(end)) => {
+                // Anything else is only found after a wrong length.
+                let known =
+                    u32::try_from(name).is_ok_and(|n| PARTS.contains(&n.to_be_bytes()) || n == 0xec || n == 0xbf);
+                fits &= known || e.start == 0;
+                end
+            }
         };
     }
-    Ok(())
+    Ok(fits && at == f.len)
 }
 
-fn notes<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+/// Where the pictures and the sound are in a damaged file: from the name of each cluster to its end, or to the next part
+/// of the file if its length is wrong.
+fn clusters<R: Read + Seek>(f: &mut Src<R>) -> io::Result<Vec<(u64, u64)>> {
+    // The next name of a part from here, and whether it is a cluster.
+    fn next<R: Read + Seek>(f: &mut Src<R>, mut at: u64) -> io::Result<(u64, bool)> {
+        while at + 4 <= f.len {
+            let b = f.some(at, 1 << 20)?;
+            if let Some(i) = b.windows(4).position(|w| PARTS.iter().any(|p| p == w)) {
+                return Ok((at + i as u64, b[i..i + 4] == CLUSTER));
+            }
+            at += b.len() as u64 - 3;
+        }
+        Ok((f.len, false))
+    }
+    let (mut out, mut at) = (vec![], 0);
+    while at < f.len {
+        let (from, is_cluster) = next(f, at)?;
+        at = from + 4;
+        if !is_cluster {
+            continue;
+        }
+        let end = element(f, from, f.len)?.and_then(|e| e.end).unwrap_or(f.len);
+        let goes_on = end == f.len || f.get(end)?.is_some_and(|b: [u8; 4]| PARTS.contains(&b));
+        let end = if goes_on && end > from { end } else { next(f, at)?.0 };
+        out.push((from, end));
+        at = end.max(at);
+    }
+    Ok(out)
+}
+
+/// Whether pictures and sound lie inside of what should only be notes. Its length is wrong then.
+fn has_cluster<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>) -> io::Result<bool> {
     let mut at = r.start;
+    while at < r.end {
+        // One that begins just before the end counts as well.
+        let b = f.some(at, (r.end + 3 - at).min(1 << 20))?;
+        if b.windows(4).any(|w| w == CLUSTER) {
+            return Ok(true);
+        }
+        at += (1 << 20) - 3;
+    }
+    Ok(false)
+}
+
+fn notes<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<bool> {
+    let (mut at, mut fits) = (r.start, true);
     while let Some(Element { name, start, inside, end: Some(end) }) = element(f, at, r.end)? {
         match name {
             // The programs that made it have to be there.
@@ -1285,7 +1774,7 @@ fn notes<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec
             0x7ba9 | 0x4461 | 0x7384 | 0x73a4 | 0x3c_83ab | 0x3e_83bb | 0x3c_b923 | 0x3e_b923 | 0x536e | 0xbf => {
                 void(start..end, over);
             }
-            0xae if deep == 0 => notes(f, inside..end, 1, over)?,
+            0xae if deep == 0 => fits &= notes(f, inside..end, 1, over)?,
             // An attached file. Subtitles need their fonts.
             0x61a7 => {
                 let (mut at, mut font) = (inside, false);
@@ -1303,26 +1792,80 @@ fn notes<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec
         }
         at = end;
     }
-    Ok(())
+    Ok(fits && at == r.end)
 }
 
-/// Videos of the kind AVI. What goes becomes a piece that is there only to fill the room.
-fn avi<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<()> {
+/// The note that begins here in a damaged Matroska file, if it is one.
+fn element_at(b: &[u8], r: Range<u64>) -> Option<Range<u64>> {
+    // A title, a date, the name of a track, the programs, and in the tags the name and the text of each. These names are
+    // so short that they are also found by chance, so what follows has to look like it as well.
+    let (long, size) = match b.get(..2)? {
+        [0x7b, 0xa9]
+        | [0x53, 0x6e]
+        | [0x4d, 0x80]
+        | [0x57, 0x41]
+        | [0x45, 0xa3]
+        | [0x44, 0x87]
+        | [0x46, 0x7e | 0x6e] => (2, None),
+        [0x44, 0x61] => (2, Some(8)),
+        _ => return None,
+    };
+    let first = *b.get(long).filter(|b| **b != 0)?;
+    let more = first.leading_zeros() as usize + 1;
+    let len = num(b.get(long..long + more)?, true) & ((1 << (7 * more)) - 1);
+    let inside = long + more;
+    let all = b.get(inside..inside + usize::try_from(len).ok().filter(|n| *n <= 64 << 10)?)?;
+    let is_note = match size {
+        Some(n) => len == n,
+        None => std::str::from_utf8(all).is_ok_and(|t| !t.chars().any(|c| c.is_control() && !c.is_whitespace())),
+    };
+    let end = r.start + (inside + all.len()) as u64;
+    (is_note && !all.is_empty() && end <= r.end).then_some(r.start + inside as u64..end)
+}
+
+/// The note that begins here in a damaged AVI, if it is one.
+fn piece_at(b: &[u8], r: Range<u64>) -> Option<Range<u64>> {
+    let (name, len) = (b.get(..4)?, num(b.get(4..8)?, false));
+    let is_note =
+        name[0] == b'I' && name[1..].iter().all(u8::is_ascii_uppercase) || matches!(name, b"strd" | b"strn" | b"JUNK");
+    let end = r.start + 8 + len;
+    (is_note && end <= r.end && len <= 64 << 10).then_some(r.start + 8..end)
+}
+
+/// Videos of the kind AVI. What goes becomes a piece that is there only to fill the room. Says whether the pieces fit
+/// together. If they don't, as in a recording that broke off, everything from there on stays as it is.
+fn avi<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(u64, Part)>) -> io::Result<bool> {
     let mut at = r.start;
+    // How much was found before the pictures. Behind them, it only counts if the pieces fit together up to the end.
+    let mut before = None;
+    let (mut fits, mut lost) = (true, false);
     while at + 8 <= r.end
         && let Some([name @ .., a, b, c, d]) = f.get::<8>(at)?
     {
         let size = u64::from(u32::from_le_bytes([a, b, c, d]));
-        let (inside, end) = (at + 8, (at + 8 + size).min(r.end));
-        let list = f.get::<4>(inside)?.filter(|_| matches!(&name, b"RIFF" | b"LIST") && inside + 4 <= end);
+        let (inside, end) = (at + 8, at + 8 + size);
+        let is_list = matches!(&name, b"RIFF" | b"LIST");
+        // Pictures and sound are named after their track, as 00dc and 01wb. Here, they are where no list has them.
+        let plays = name[..2].iter().all(u8::is_ascii_digit) || name.starts_with(b"ix") || name == *b"rec ";
+        let known = name.iter().all(|c| matches!(c, b' '..=b'~'));
+        // The outermost one is often wrong, as nobody needs it.
+        if deep > 0 && (end > r.end || plays || !known) || is_list && size < 4 && deep > 0 {
+            fits = false;
+            break;
+        }
+        let end = end.min(r.end);
+        let list = f.get::<4>(inside)?.filter(|_| is_list && inside + 4 <= end);
         match list.as_ref() {
             Some(b"AVI " | b"AVIX" | b"hdrl" | b"strl" | b"odml") if deep < 4 => {
-                avi(f, inside + 4..end, deep + 1, over)?
+                if !avi(f, inside + 4..end, deep + 1, over)? {
+                    fits = false;
+                    break;
+                }
             }
-            Some(b"movi") => {}
+            Some(b"movi") => before = before.or(Some(over.len())),
             // What the format itself has: how all of it is, each track, how large it shows, and where everything is.
             _ if matches!(&name, b"avih" | b"strh" | b"strf" | b"vprp" | b"dmlh" | b"idx1" | b"indx") => {}
-            _ if deep == 0 => {}
+            _ if deep == 0 => lost = true,
             _ => {
                 over.push((at, Part::New(b"JUNK".to_vec())));
                 over.push((inside, Part::Fill(0, end - inside)));
@@ -1330,7 +1873,11 @@ fn avi<R: Read + Seek>(f: &mut Src<R>, r: Range<u64>, deep: u8, over: &mut Vec<(
         }
         at = end + size % 2;
     }
-    Ok(())
+    if !fits && let Some(before) = before {
+        over.truncate(before);
+    }
+    // What is left over can be a note, too.
+    Ok(fits && !lost && at >= r.end)
 }
 
 #[cfg(test)]
@@ -1769,6 +2316,164 @@ mod tests {
                 assert_eq!(bytes_without(&b).len(), b.len());
             }
         }
+    }
+
+    #[test]
+    fn a_video_that_is_wrong_about_its_lengths() {
+        let has = |b: &[u8], what: &[u8]| b.windows(what.len()).any(|w| w == what);
+        const FILM: &[u8] = b"PICTURE PICTURE PICTURE PICTURE!";
+        // Players go by the lists, and don't care that the box with the pictures ends too early.
+        let good = with_track(b"vide", FILM, &boxed(b"uuid", b"SECRET"));
+        let at = good.windows(4).position(|w| w == b"mdat").unwrap() - 4;
+        for len in [8u32, 9, 16, 24, 39, 41, 5000] {
+            let mut b = good.clone();
+            b[at..at + 4].copy_from_slice(&len.to_be_bytes());
+            assert!(has(&bytes_without(&b), FILM), "{len}");
+        }
+        assert!(has(&cleaned(&good), FILM));
+        // An AVI whose recording broke off, or that is wrong about some length.
+        let piece = |name: &[u8], len: u32, b: &[u8]| [name, &len.to_le_bytes(), b].concat();
+        let note = piece(b"IDIT", 6, b"SECRET");
+        let head = piece(b"LIST", 30, &[b"hdrl", &piece(b"avih", 4, b"1234")[..], &note].concat());
+        let pictures = piece(b"00dc", FILM.len() as u32, FILM).repeat(2);
+        for riff in [0, 1000, u32::MAX] {
+            for movi in [0, 3, 4, 5, 20, 44, 50, 1000, u32::MAX] {
+                let movi = piece(b"LIST", movi, &[b"movi", &pictures[..]].concat());
+                let b = piece(b"RIFF", riff, &[b"AVI ", &head[..], &movi, &piece(b"idx1", 4, b"1234")].concat());
+                let out = bytes_without(&b);
+                assert_eq!(out.len(), b.len());
+                assert!(out.windows(FILM.len()).filter(|w| *w == FILM).count() == 2, "{riff} {movi:?}");
+                assert!(!has(&out, b"SECRET"), "{riff} {movi:?}");
+            }
+        }
+        // Tags that claim to go on over the pictures.
+        let cluster = [&CLUSTER[..], b"\x93\xe7\x81\0\xa3\x8ePICTURE PICTUR"].concat();
+        let tags = |len: u64| [&b"\x12\x54\xc3\x67"[..], &(1 << 56 | len).to_be_bytes(), b"SECRET"].concat();
+        let file = |len| {
+            [element_of(&EBML, b"\x42\x82\x84webm"), b"\x18\x53\x80\x67\xff".to_vec(), tags(len), cluster.clone()]
+                .concat()
+        };
+        assert!(has(&cleaned(&file(6)), &cluster));
+        for len in [20, 31, 1000] {
+            assert!(has(&bytes_without(&file(len)), &cluster), "{len}");
+        }
+    }
+
+    #[test]
+    fn notes_go_from_damaged_files_too() {
+        let has = |b: &[u8], what: &[u8]| b.windows(what.len()).any(|w| w == what);
+        // Every length in the file is wrong once, in several ways.
+        let check = |file: &[u8], lengths: &[usize], big: bool| {
+            assert!(!has(&bytes_without(file), b"SECRET"));
+            for at in lengths {
+                for len in [0u32, 1, 7, 8, 9, 20, 60, 5000, u32::MAX] {
+                    let mut b = file.to_vec();
+                    b[*at..*at + 4].copy_from_slice(&if big { len.to_be_bytes() } else { len.to_le_bytes() });
+                    let out = bytes_without(&b);
+                    assert!(!has(&out, b"SECRET"), "{at} {len}: {}", String::from_utf8_lossy(&out));
+                }
+            }
+        };
+        let names = |b: &[u8], names: &[&[u8; 4]]| -> Vec<usize> {
+            (4..b.len() - 4).filter(|i| names.iter().any(|n| b[*i..*i + 4] == **n)).collect()
+        };
+        const FILM: &[u8] = b"PICTURE PICTURE PICTURE PICTURE!";
+        let text = boxed(b"\xa9nam", b"\0\x0c\x15\xc7SECRET NAME");
+        let film = with_track(b"vide", FILM, &boxed(b"udta", &[text, boxed(b"titl", b"\0\0\0\0SECRET")].concat()));
+        let at =
+            names(&film, &[b"mdat", b"moov", b"mvhd", b"trak", b"mdia", b"minf", b"stbl", b"stsz", b"udta", b"titl"]);
+        assert!(at.len() > 8);
+        check(&film, &at.iter().map(|i| i - 4).collect::<Vec<_>>(), true);
+        // A place, as phones write it.
+        let note = [&b"SECRET 1 GPS(149.02,-20.25,16) SECRET"[..], b"\0\0\x12+48.8582+002.2945/"].concat();
+        let b = [boxed(b"ftyp", b"isom\0\0\0\0"), boxed(b"mdat", &note)].concat();
+        let out = bytes_without(&b);
+        assert!(!has(&out, b"SECRET") && !has(&out, b"48.85"));
+
+        let piece = |name: &[u8], b: &[u8]| [name, &(b.len() as u32).to_le_bytes(), b].concat();
+        let info = piece(b"LIST", &[b"INFO", &piece(b"INAM", b"SECRET")[..]].concat());
+        let head = piece(b"LIST", &[b"hdrl", &piece(b"avih", b"1234")[..], &piece(b"IDIT", b"SECRET")].concat());
+        let movi = piece(b"LIST", &[b"movi", &piece(b"00dc", FILM)[..]].concat());
+        let avi = piece(b"RIFF", &[b"AVI ", &head[..], &info, &movi].concat());
+        check(
+            &avi,
+            &names(&avi, &[b"RIFF", b"LIST", b"avih"]).iter().map(|i| i + 4).chain([4]).collect::<Vec<_>>(),
+            false,
+        );
+
+        // The lengths in a Matroska file are numbers of another kind, but wrong ones do the same.
+        let cluster = [&CLUSTER[..], b"\x93\xe7\x81\0\xa3\x8ePICTURE PICTUR"].concat();
+        let tag = element_of(b"\x73\x73", &element_of(b"\x67\xc8", &element_of(b"\x44\x87", b"SECRET")));
+        let parts = [
+            element_of(b"\x15\x49\xa9\x66", &element_of(b"\x7b\xa9", b"SECRET")),
+            element_of(b"\x16\x54\xae\x6b", &element_of(b"\xae", &element_of(b"\x53\x6e", b"SECRET"))),
+            cluster.clone(),
+            element_of(b"\x12\x54\xc3\x67", &tag),
+        ];
+        let mkv = [element_of(&EBML, b"\x42\x82\x84webm"), element_of(b"\x18\x53\x80\x67", &parts.concat())].concat();
+        for i in names(&mkv, &[&[0x18, 0x53, 0x80, 0x67], &[0x15, 0x49, 0xa9, 0x66], &[0x16, 0x54, 0xae, 0x6b]]) {
+            for len in [0, 1, 5, 9, 30, 90, 1000] {
+                let mut b = mkv.clone();
+                b[i + 11] = len as u8;
+                b[i + 10] = (len >> 8) as u8;
+                let out = bytes_without(&b);
+                assert!(!has(&out, b"SECRET"), "{i} {len}");
+                assert!(has(&out, &cluster), "{i} {len}");
+            }
+        }
+
+        // A JPEG in which the part before the notes is too short, or whose mark is gone.
+        let lines = [seg(0xdb, &[7; 65]), seg(0xda, &[1, 1, 0, 0, 63, 0]), vec![1, 2, 0xff, 0xd9]].concat();
+        let notes = seg(0xe1, &[b"Exif\0\0".to_vec(), exif(6, true)].concat());
+        let b = [vec![0xff, 0xd8], seg(0xe0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0"), notes, lines.clone()].concat();
+        for (at, with) in [(5, 4), (5, 15), (3, 0x46), (2, 0)] {
+            let mut b = b.clone();
+            b[at] = with;
+            assert!(has(&cleaned(&b), &lines), "{at} {with}");
+        }
+    }
+
+    #[test]
+    fn a_recording_that_broke_off_keeps_its_pictures() {
+        // By chance, pictures have any four letters in them.
+        let mut pictures = vec![0xab_u8; 300_000];
+        for (i, name) in [b"data", b"meta", b"uuid", b"udta", b"mvhd", b"avc1", b"moof", b"mdat"].iter().enumerate() {
+            pictures[20_000 * (i + 1)..][..4].copy_from_slice(*name);
+        }
+        let changed = |b: &[u8]| bytes_without(b).iter().zip(b).filter(|(a, b)| a != b).count();
+        // One in fragments, as from OBS. It plays up to there.
+        let track = with_track(b"vide", b"", b"");
+        let at = track.windows(4).position(|w| w == b"trak").unwrap() - 4;
+        let end = at + num(&track[at..at + 4], true) as usize;
+        let lists = [&track[at..end], &boxed(b"mvex", &boxed(b"trex", &[0; 24]))].concat();
+        let part = [boxed(b"moof", &boxed(b"mfhd", &[0; 8])), boxed(b"mdat", &pictures)].concat();
+        let note = boxed(b"udta", &boxed(b"\xa9nam", b"\0\x06\x15\xc7SECRET"));
+        let film =
+            [boxed(b"ftyp", b"isom\0\0\0\0"), boxed(b"moov", &[lists, note].concat()), part.clone(), part].concat();
+        for cut in [0, 1, 1000, 299_000, 300_010, 300_030] {
+            let b = &film[..film.len() - cut];
+            let out = cleaned(b);
+            let from = b.windows(4).position(|w| w == b"moof").unwrap();
+            assert!(out[from..] == b[from..], "{cut}");
+        }
+        // Any other one has lost its lists then, but can be repaired.
+        let b = [boxed(b"ftyp", b"isom\0\0\0\0"), vec![0, 0x40, 0, 0], b"mdat".to_vec(), pictures].concat();
+        assert_eq!(changed(&b), 0);
+    }
+
+    #[test]
+    fn uncompressed_sound_is_found_whatever_its_length() {
+        let four = |n: u32| n.to_be_bytes();
+        // Three million pieces of four bytes, in three chunks.
+        let table = [
+            boxed(b"stsz", &[four(0), four(4), four(3_000_000)].concat()),
+            boxed(b"stsc", &[four(0), four(1), four(1), four(1_000_000), four(1)].concat()),
+            boxed(b"stco", &[four(0), four(3), four(100), four(5_000_000), four(10_000_000)].concat()),
+        ];
+        let stbl = boxed(b"stbl", &table.concat());
+        let mut f = Src { from: BufReader::new(Cursor::new(&stbl)), len: stbl.len() as u64, at: 0 };
+        let b = &boxes(&mut f, 0..stbl.len() as u64).unwrap()[0];
+        assert_eq!(samples(&mut f, b).unwrap(), [(100, 4_000_000), (5_000_000, 4_000_000), (10_000_000, 4_000_000)]);
     }
 
     fn element_of(name: &[u8], b: &[u8]) -> Vec<u8> {

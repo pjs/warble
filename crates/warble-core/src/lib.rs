@@ -52,6 +52,11 @@ pub mod junk {
         }
     }
 
+    /// A file that is about to be sent.
+    pub fn file(b: &[u8]) {
+        crate::hidden::junk(b);
+    }
+
     pub fn text(s: &str) {
         for text in [s, &format!("warble://room/{s}"), &format!("warble://dm/{s}")] {
             let _ = crate::links::RoomLink::read(text);
