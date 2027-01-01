@@ -66,7 +66,17 @@ impl Turn {
         (self.held, self.tried) = (Some(f), None);
         true
     }
+
+    /// Lets another one have a turn, and looks again in a moment.
+    fn pass(&mut self) {
+        (self.held, self.tried) = (None, Some(Instant::now()));
+    }
 }
+
+/// How long an app that ended while it was turned down may take to come back before others get their turn. After that it is
+/// only looked for now and then. If another one turns it down before it got back what it had, it gets that once the other one
+/// is done.
+const BACK: Duration = Duration::from_secs(10);
 
 /// The same place for every Warble of this user.
 fn shared() -> PathBuf {
@@ -82,6 +92,8 @@ pub struct Others {
     owed: BTreeMap<String, Down>,
     keep: Option<PathBuf>,
     turn: Turn,
+    /// When nobody talked any more.
+    still: Option<Instant>,
     system: Box<dyn System>,
 }
 
@@ -103,7 +115,7 @@ impl Others {
     fn on(keep: Option<PathBuf>, turn: PathBuf, system: Box<dyn System>) -> Self {
         let text = keep.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         let turn = Turn { file: turn, held: None, tried: None };
-        Self { by: None, down: vec![], owed: text.lines().filter_map(read).collect(), keep, turn, system }
+        Self { by: None, down: vec![], owed: text.lines().filter_map(read).collect(), keep, turn, still: None, system }
     }
 
     /// Takes this share off everyone else's loudness, or gives it back.
@@ -123,9 +135,13 @@ impl Others {
                 Some(by) if self.system.is_new() => self.lower(by),
                 _ => {}
             }
+            if by.is_none() && self.still.is_none_or(|t| t.elapsed() > BACK) {
+                self.turn.pass();
+            }
             return;
         }
         self.by = by;
+        self.still = by.is_none().then(Instant::now);
         // Another share starts from what it was before, too.
         self.raise();
         if let Some(by) = by {
@@ -528,6 +544,37 @@ mod tests {
             f.end("music");
             (all[0].turn.tried, all[1].turn.tried) = (None, None);
         }
+        let _ = std::fs::remove_file(turn);
+    }
+
+    /// One of them owes something to an app that was closed. That doesn't keep the other one from its turn for good, and the
+    /// app still gets back what it had.
+    #[test]
+    fn an_app_that_stays_away_blocks_nobody() {
+        let f = Fake::default();
+        let turn = lock("away");
+        let [mut a, mut b] = [0, 1].map(|_| Others::on(None, turn.clone(), Box::new(f.clone())));
+        f.play("clips");
+        a.duck(Some(0.4));
+        f.end("clips");
+        a.duck(None);
+        f.play("music");
+        b.duck(Some(0.5));
+        assert_eq!(f.at("music"), [1.0, 0.8], "it may come back at once");
+        // Much later.
+        a.still = a.still.map(|t| t.checked_sub(BACK * 2).unwrap());
+        a.duck(None);
+        b.turn.tried = None;
+        b.duck(Some(0.5));
+        assert_eq!(f.at("music"), [0.5, 0.4]);
+        f.play("clips");
+        b.duck(Some(0.5));
+        assert_eq!(f.at("clips"), [0.3, 0.24], "it started as quiet as it was left");
+        b.duck(None);
+        assert_eq!(f.at("music"), [1.0, 0.8]);
+        a.turn.tried = None;
+        a.duck(None);
+        assert_eq!(f.at("clips"), [1.0, 0.8]);
         let _ = std::fs::remove_file(turn);
     }
 
