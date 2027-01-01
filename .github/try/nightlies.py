@@ -44,6 +44,15 @@ def asks():
     return [p for p, c in updates.running("SecurityAgent").items() if "SecurityAgent.bundle" in c]
 
 
+def local(hands):
+    """Answers what macOS asks about the local network, which would cover everything else."""
+    for name in ("UserNotificationCenter", "CoreServicesUIAgent"):
+        for p in updates.running(name):
+            if hands("has", pid=p, name="Don’t Allow").get("ok"):
+                return hands("press", pid=p, name="Allow").get("ok")
+    return False
+
+
 def person(t, hands):
     pids = updates.running(f"{updates.TITLE}.app/Contents/MacOS/Warble")
     p = Person.__new__(Person)
@@ -69,6 +78,7 @@ def main():
             and ada.press("Continue") and ada.press("Finish") and ada.has("New room"))
     say("someone is set up", done, done)
     t.shot("1-old")
+    say("the question about the local network is answered", local(hands))
     began = time.time()
     ok = t.ready(180)
     say("seconds until the update is downloaded", round(time.time() - began), ok)
@@ -81,15 +91,15 @@ def main():
     until(asks, 10)
     asked = asks()
     say("the Keychain asks after the update", bool(asked))
-    say("version in place", t.version(app), t.version(app) == new)
+    say("version in place", t.version(app), t.version(app) == new.replace("-dev", ""))
     t.shot("2-first-start-of-the-new-version")
     for n in range(4):
         if not asks():
             break
         pid = asks()[0]
         say("its window", hands("tree", pid=pid).get("tree"))
-        hands("press", pid=pid, name="", part=True, role="field")
-        hands("type", text=signing.WORD)
+        local(hands)
+        say("the password is filled in", hands("fill", pid=pid, text=signing.WORD))
         time.sleep(0.5)
         pressed = hands("press", pid=pid, name="Always Allow").get("ok")
         if not pressed:
@@ -106,7 +116,7 @@ def main():
         say(f"it asks at start {n} after that", bool(asks()), not asks())
         say(f"it is open at start {n} after that", ok := person(t, hands).has("New room", 10), ok)
     t.shot("4-later")
-    t.look(CASE, app, new)
+    t.look(CASE, app, new.replace("-dev", ""))
     say("what its log says of the key", [x for x in t.log().splitlines() if re.search("key|password|Keychain|update", x, re.I)][-20:])
     t.stop()
     sys.exit(any(f["good"] is False for f in t.found[CASE]))

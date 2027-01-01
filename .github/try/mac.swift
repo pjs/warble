@@ -81,6 +81,16 @@ func run(_ c: [String: Any]) -> [String: Any] {
         }
         let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
         return ["ok": r == .success, "code": r.rawValue]
+    case "fill":
+        var field: AXUIElement?
+        walk(app) { e, _, r in
+            if r == "AXTextField" || r == "AXSecureTextField" { field = e }
+            return field != nil
+        }
+        guard let f = field else { return ["ok": false] }
+        AXUIElementSetAttributeValue(f, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let r = AXUIElementSetAttributeValue(f, kAXValueAttribute as CFString, (c["text"] as? String ?? "") as CFString)
+        return ["ok": r == .success, "code": r.rawValue]
     case "state":
         guard let w = get(app, kAXMainWindowAttribute) ?? get(app, kAXFocusedWindowAttribute) else { return ["ok": false] }
         let e = w as! AXUIElement
