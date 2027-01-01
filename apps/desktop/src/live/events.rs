@@ -141,7 +141,7 @@ impl Live {
             Event::Chat(v) => self.on_chat(a, *v),
             Event::Requests(l) => self.on_requests(a, l),
             Event::Words(w) => {
-                a.seed = w.into_iter().map(str::to_owned).collect();
+                a.seed = w.into_iter().map(str::to_owned).collect::<Vec<_>>().into();
                 if std::mem::take(&mut self.renewing) {
                     a.toast(t!("Your identity was reset")).icon = Some("shield-check");
                     a.wishes.push(act(|a, c| a.ask(c, Dlg::recovery(None))));
@@ -360,7 +360,7 @@ impl Live {
 
     /// Nobody is signed in here, or nobody any more.
     fn fresh(&mut self, a: &mut App) {
-        let left = std::mem::take(&mut self.kept.linked) || a.view == View::App;
+        let left = std::mem::take(&mut self.kept.linked) || a.is_inside();
         self.ids = super::Ids::default();
         self.views = super::Views::default();
         self.said.voice = None;
@@ -371,6 +371,17 @@ impl Live {
         self.people.clear();
         self.strangers.clear();
         self.saved.clear();
+        self.bots.clear();
+        self.invites.clear();
+        self.opening.clear();
+        self.clips.clear();
+        self.probed.clear();
+        self.used.clear();
+        self.going.clear();
+        self.reading.clear();
+        (self.join, self.goto, self.picking, self.framing) = (None, None, None, None);
+        (self.last, self.refused, self.rejoin, self.full) = (None, None, None, None);
+        (self.making, self.renewing) = (false, false);
         // Nothing about whoever was signed in here stays with the settings, nor what they pasted or were told.
         let k = &mut self.kept;
         k.order.clear();
@@ -403,7 +414,11 @@ impl Live {
             admin: a.admin,
             update: a.update.clone(),
             view: View::Setup,
-            filled: crate::view::setup::Filled { signed: false, ..a.filled.clone() },
+            filled: if left {
+                Default::default()
+            } else {
+                crate::view::setup::Filled { signed: false, ..a.filled.clone() }
+            },
             step: match step {
                 Step::Running => Step::Back,
                 Step::Opening => Step::Start,
@@ -490,7 +505,7 @@ impl Live {
         let setup = a.view == View::Setup;
         match l {
             Linking::Code { words, until } => {
-                a.link_words = words.into_iter().map(str::to_owned).collect();
+                a.link_words = words.into_iter().map(str::to_owned).collect::<Vec<_>>().into();
                 a.link_minutes = ((until - a.clock).max(0) as f64 / 60_000.0).round() as u32;
             }
             Linking::Digits => {
@@ -502,7 +517,7 @@ impl Live {
             // It may have been stopped just now.
             Linking::Show(_) if !a.filled.asking => {}
             Linking::Show(d) => {
-                a.filled.digits = d;
+                a.filled.digits = d.into();
                 a.filled.asking = false;
                 a.step = Step::Digits;
             }
@@ -913,7 +928,7 @@ impl Live {
                     a.started(&id.clone());
                 }
             }
-            Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code),
+            Tell::Code { code, .. } => dlg!(a, Dlg::NewBot(b) => b.code = code.into()),
             Tell::Asks { machine } => {
                 let (host, about) = machine.split_once('\n').unwrap_or((&machine, ""));
                 if let Some(Dlg::NewBot(b)) = &mut a.dlg {

@@ -226,6 +226,48 @@ fn a_stream_counts_once_it_is_on() {
     assert!(!s.app.streams() && s.app.share.is_some());
 }
 
+/// The setup is empty again once it is over, whatever page is open then.
+#[test]
+fn nothing_typed_stays_after_signing_in() {
+    use crate::app::View;
+    let mut s = screen("main", SIZE, false).unwrap();
+    s.app.view = View::Setup;
+    s.app.filled.words = vec!["abandon".into(); 24].into();
+    assert!(!s.app.is_inside());
+    s.app.signed_in();
+    assert!(s.app.filled.words.is_empty());
+    for view in [View::App, View::Settings, View::Room] {
+        s.app.view = view;
+        assert!(s.app.is_inside());
+    }
+}
+
+/// What is typed on one page of the setup isn't there when that page opens again.
+#[test]
+fn each_page_of_the_setup_starts_empty() {
+    use crate::view::setup::Step;
+    let mut s = screen("words", SIZE, false).unwrap();
+    for (from, to) in [(Step::Code, Step::Back), (Step::Code, Step::Backup), (Step::Bot, Step::Back)] {
+        s.app.step = from;
+        s.app.filled.words = vec!["abandon".into(); 24].into();
+        s.app.filled.bot = "K7QM".to_owned().into();
+        let mut c = warble_ui::Cx::default();
+        s.app.setup_step(&mut c, to);
+        assert!(s.app.filled.words.iter().all(String::is_empty) && s.app.filled.bot.is_empty());
+    }
+}
+
+/// What only an open dialog shows goes with it, also if it comes after that was closed.
+#[test]
+fn codes_go_with_their_dialog() {
+    let mut s = screen("recovery", SIZE, false).unwrap();
+    s.app.forget_codes();
+    assert!(!s.app.seed.is_empty() && s.app.link_words.is_empty());
+    s.app.shut();
+    s.app.forget_codes();
+    assert!(s.app.seed.is_empty());
+}
+
 /// Where the system gives out no sound, nothing offers to turn it on.
 #[test]
 fn no_sound_to_turn_on() {
@@ -876,7 +918,7 @@ fn fields_that_wait_for_something() {
     assert!(s.stage.find(&format!("[id={id}]")).is_some());
 
     let mut s = screen("linkwords", SIZE, false).unwrap();
-    s.app.filled.words = vec!["abandon".into(); 12];
+    s.app.filled.words = vec!["abandon".into(); 12].into();
     s.app.filled.wrong = Some("Those words don’t fit.".into());
     s.show();
     assert!(s.stage.find("Those words don’t fit.").is_some());

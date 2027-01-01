@@ -10,6 +10,13 @@ use warble_ui::el::Video;
 
 pub type Id = Arc<str>;
 
+/// Something typed or shown that lets its reader in as you, such as a passphrase. It is wiped from memory once it isn't
+/// needed any more.
+pub type Secret = zeroize::Zeroizing<String>;
+
+/// The same, as a list of words.
+pub type SecretWords = zeroize::Zeroizing<Vec<String>>;
+
 /// The id of the person whose app this is.
 pub const ME: &str = "me";
 

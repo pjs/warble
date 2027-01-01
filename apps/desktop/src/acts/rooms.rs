@@ -354,7 +354,7 @@ impl App {
 
     pub fn hand_over(&mut self) {
         let Some(Dlg::Hand { room, who: Some(who), words: Some(words), .. }) = self.dlg.clone() else { return };
-        if !self.send(Cmd::HandOver { room, who, words: words.join(" ") }) {
+        if !self.send(Cmd::HandOver { room, who, words: words.join(" ").into() }) {
             self.offered(true);
         }
     }

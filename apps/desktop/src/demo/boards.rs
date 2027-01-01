@@ -977,13 +977,13 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         }
         "showdigits" => {
             setup(a, Step::Digits);
-            a.filled.digits = "407 912".into();
+            a.filled.digits = "407 912".to_owned().into();
         }
         "lock" => {
             settings(a, "devices");
             let then = act(|a, _| a.shut());
             let why = "Warble wants to link a new device.".into();
-            show(a, Dlg::Lock { why, pass: String::new(), bad: false, then, back: None });
+            show(a, Dlg::Lock { why, pass: String::new().into(), bad: false, then, back: None });
         }
         "helper" => {
             a.prefs.push = true;
@@ -999,14 +999,14 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                     _ => 2,
                 };
                 if name == "recheck" {
-                    words[0].clone_from(&a.seed[3]);
+                    words[0] = a.seed[3].clone().into();
                 }
             }
             show(a, d);
         }
         "reset" => {
             settings(a, "recovery");
-            show(a, Dlg::Reset { words: vec![String::new(); 24] });
+            show(a, Dlg::Reset { words: vec![String::new(); 24].into() });
         }
         "export" => {
             settings(a, "recovery");
@@ -1015,7 +1015,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
         "import" => {
             settings(a, "recovery");
             let (path, size, saved) = backup();
-            show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new(), bad: false });
+            show(a, Dlg::Import { path, size, saved, locked: false, pass: String::new().into(), bad: false });
         }
         "first" => setup(a, Step::Start),
         "shut" => {
@@ -1151,7 +1151,7 @@ pub fn board(name: &str) -> Option<(App, Option<Then>)> {
                     away: true,
                     language: 0,
                     rooms: ids(&["owls", "build"]),
-                    code: "K7QM-4TXR-9WBN".into(),
+                    code: "K7QM-4TXR-9WBN".to_owned().into(),
                     host: "Tower".into(),
                     host_about: "Linux, on your home network".into(),
                 },

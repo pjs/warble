@@ -4,7 +4,7 @@
 //! The windows that open over the app, and what is filled in on each.
 
 use crate::app::{Act, App, Place};
-use crate::model::{Id, Portrait, Source};
+use crate::model::{Id, Portrait, Secret, SecretWords, Source};
 use crate::t;
 
 /// What the search shows.
@@ -57,7 +57,7 @@ pub struct NewBot {
     pub language: usize,
     pub rooms: Vec<Id>,
     /// What the other computer has to be told.
-    pub code: String,
+    pub code: Secret,
     /// The computer that used the code, and what it is.
     pub host: String,
     pub host_about: String,
@@ -123,7 +123,7 @@ pub enum Dlg {
     Hand {
         room: Id,
         who: Option<Id>,
-        words: Option<Vec<String>>,
+        words: Option<SecretWords>,
         /// The words were the wrong ones.
         bad: bool,
     },
@@ -178,8 +178,8 @@ pub enum Dlg {
     /// The step is 0 for the words, 1 for the check, and 2 for the lock.
     Recovery {
         step: u8,
-        words: [String; 3],
-        pass: String,
+        words: [Secret; 3],
+        pass: Secret,
         back: Option<Box<Dlg>>,
     },
     /// The step is 0 for the code, 1 for the digits, and 2 if they were wrong.
@@ -192,12 +192,12 @@ pub enum Dlg {
         id: Id,
     },
     Reset {
-        words: Vec<String>,
+        words: SecretWords,
     },
     Address,
     Export {
         history: bool,
-        pass: Option<String>,
+        pass: Option<Secret>,
         see: bool,
     },
     Import {
@@ -205,13 +205,13 @@ pub enum Dlg {
         size: u64,
         saved: String,
         locked: bool,
-        pass: String,
+        pass: Secret,
         bad: bool,
     },
     /// Asks for the passphrase where the system has no prompt of its own.
     Lock {
         why: String,
-        pass: String,
+        pass: Secret,
         bad: bool,
         then: Act,
         back: Option<Box<Dlg>>,
@@ -278,7 +278,7 @@ impl Dlg {
     }
 
     pub fn recovery(back: Option<Self>) -> Self {
-        Self::Recovery { step: 0, words: Default::default(), pass: String::new(), back: back.map(Box::new) }
+        Self::Recovery { step: 0, words: Default::default(), pass: Secret::default(), back: back.map(Box::new) }
     }
 
     pub fn link() -> Self {

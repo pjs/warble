@@ -263,8 +263,7 @@ impl Live {
                 a.filled = crate::view::setup::Filled { linked: true, ..Default::default() };
                 return;
             }
-            a.view = crate::app::View::App;
-            a.cur = "home".into();
+            a.signed_in();
         }
     }
 

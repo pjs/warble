@@ -234,7 +234,7 @@ pub enum Choose {
     },
     Export {
         history: bool,
-        pass: Option<String>,
+        pass: Option<crate::model::Secret>,
     },
 }
 
@@ -731,7 +731,7 @@ pub struct App {
     /// A game fills the screen while it rings, and the card lies on top of that.
     pub over_game: bool,
     /// Your 24 words, only while they are on the screen.
-    pub seed: Vec<String>,
+    pub seed: crate::model::SecretWords,
     /// The words are locked on this computer.
     pub locked: bool,
     /// The system has no lock of its own for them that works here, so it takes a passphrase.
@@ -739,7 +739,7 @@ pub struct App {
     /// The system was asked to lock them and didn't.
     pub lock_failed: bool,
     /// What another device has to type to link.
-    pub link_words: Vec<String>,
+    pub link_words: crate::model::SecretWords,
     pub link_minutes: u32,
     pub devices: Vec<Device>,
     /// How big the history would be in a backup.
@@ -942,11 +942,11 @@ impl Default for App {
             no_camera: None,
             ringing: None,
             over_game: false,
-            seed: Vec::new(),
+            seed: crate::model::SecretWords::default(),
             locked: false,
             no_lock: false,
             lock_failed: false,
-            link_words: Vec::new(),
+            link_words: crate::model::SecretWords::default(),
             link_minutes: 10,
             devices: Vec::new(),
             history_size: 0,

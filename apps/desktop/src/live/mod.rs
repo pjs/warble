@@ -166,6 +166,7 @@ pub struct Live {
     /// What to do again once the lock is open.
     refused: Option<Cmd>,
     last: Option<Cmd>,
+    last_at: f64,
     used: Vec<api::FileUse>,
     share: Option<warble_screen::Share>,
     showing: Option<api::Showing>,
@@ -301,6 +302,7 @@ impl App {
             goto: None,
             refused: None,
             last: None,
+            last_at: 0.0,
             used: vec![],
             share: None,
             showing: None,
@@ -459,7 +461,8 @@ impl Live {
             }
             changed = true;
             for x in todo {
-                self.last = Some(x.clone());
+                self.last = x.can_wait().then(|| x.clone());
+                self.last_at = a.now;
                 self.act(a, c, x);
             }
             for x in std::mem::take(&mut a.choose) {
@@ -481,6 +484,11 @@ impl Live {
         {
             a.join(&room, &side);
             changed = true;
+        }
+        a.forget_codes();
+        // The answer that the lock is shut comes at once, or never.
+        if self.last.is_some() && a.now - self.last_at > 30.0 {
+            self.last = None;
         }
         self.end_tube(a);
         c.asks.append(&mut a.asks);
