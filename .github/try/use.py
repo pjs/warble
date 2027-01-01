@@ -291,6 +291,8 @@ def sharing(a, step):
     step("the window for sharing opens", a.press("Share screen") and a.has("Share your screen"))
     time.sleep(3)
     a.shot("sharing")
+    notes = [x for x in a.do("tree").get("tree", []) if x.endswith("No speakers")]
+    print("  notes about speakers:", notes, flush=True)
     (a.out / "sharing.txt").write_text("\n".join(a.do("tree").get("tree", [])), encoding="utf-8")
     a.do("key", keys="escape")
     step("Ada leaves voice", a.press("Leave voice") and a.has("Join voice"))

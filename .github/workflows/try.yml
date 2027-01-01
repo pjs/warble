@@ -360,6 +360,8 @@ jobs:
         working-directory: warble
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/welcome.ps1
+          # Windows opens this by itself again and again, and it takes the keys.
+          (while sleep 1; do taskkill //f //im wsl.exe //im WindowsTerminal.exe; done >/dev/null 2>&1) &
           python .github/try/use.py target/release/warble.exe ../found powershell -NoProfile -ExecutionPolicy Bypass -File .github/try/windows.ps1
       - if: always()
         working-directory: warble
