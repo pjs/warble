@@ -16,7 +16,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, warn};
 use warble_crypto::codes::LinkSecret;
 use warble_crypto::hybrid::{Signature, Single, Use, check_single};
-use warble_crypto::identity::{Master, Person};
+use warble_crypto::identity::{Master, Person, device_id, key_print};
 use warble_crypto::pair::{self, Linking as Pairing, Side};
 use warble_crypto::{Hash, pack, random, seal, unpack_open, unpack_start};
 use warble_net::{Door, Here, Lead, Net, Talk, Ties};
@@ -418,6 +418,9 @@ impl Node {
 
     fn meet(&mut self, k: &Known) -> Res {
         let d = k.card.what.id();
+        if self.is_out(&k.card.what.person, &d) {
+            return Err("the device was taken off".into());
+        }
         self.store.set(&format!("met {}", d.hex()), &k.card)?;
         self.doors.met.insert(d, k.card.what.clone());
         self.store.set(&format!("at {}", d.hex()), &k.here)?;
@@ -1248,6 +1251,10 @@ impl Node {
         if !check_device(&a.joining.person, &a.joining.device) || a.joining.invite != *id {
             return Err("it doesn't check out".into());
         }
+        // This room may not have heard yet that the device was taken off, or its person isn't in it.
+        if self.is_out(&who, &device) {
+            return Ok(Reply::No(State::Off));
+        }
         if let Some(m) = list.members.get(&who) {
             if !m.devices.contains_key(&device) {
                 self.act(&k.room, Act::Device(Box::new(a.joining.device.clone())))?;
@@ -1915,6 +1922,10 @@ async fn serve_person(mut t: Talk, jobs: &Jobs) -> Res {
         return Err("it doesn't check out".into());
     }
     let who = theirs.person.id();
+    let device = device_id(&who, &key_print(&theirs.badge.what.key));
+    if jobs.ask(move |n| n.is_out(&who, &device)).await? {
+        return Err("the device was taken off".into());
+    }
     let l = Letter { who, person: theirs.person, name, text, at: clock() };
     let mut said = false;
     loop {
