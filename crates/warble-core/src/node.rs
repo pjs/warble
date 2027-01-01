@@ -900,7 +900,7 @@ impl Node {
         if there {
             self.cant_save = None;
             self.tell(Event::CantSave(false));
-            self.look_for_files(None);
+            self.look_for_files_anew();
         } else {
             self.cant_save = Some(Instant::now() + SAVES);
         }
@@ -1723,10 +1723,15 @@ impl Node {
                 Err(e) => warn!("a chat can't be shown: {e}"),
             }
         }
-        if d.files
-            && let Ok(v) = self.file_uses()
-        {
-            self.tell(Event::Files(v));
+        if d.files {
+            // With very many files the list takes a while, so when one after the other comes, it isn't made for each.
+            let began = Instant::now();
+            if self.files.listed.is_some_and(|next| began < next) {
+                self.dirty.files = true;
+            } else if let Ok(v) = self.file_uses() {
+                self.files.listed = Some(began + began.elapsed() * 20);
+                self.tell(Event::Files(v));
+            }
         }
     }
 

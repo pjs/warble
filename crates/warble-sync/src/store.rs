@@ -231,6 +231,9 @@ pub struct Store {
     keys: Cell<Option<Instant>>,
     /// How often a row that was there before got another operation, or its number became free.
     reused: Cell<u64>,
+    key: zeroize::Zeroizing<[u8; 32]>,
+    /// Each one that [`Store::beside`] gave away has one of these, too.
+    readers: Arc<()>,
 }
 
 fn hash(row: &Row, i: usize) -> rusqlite::Result<Hash> {
@@ -245,6 +248,12 @@ fn op(row: &Row) -> rusqlite::Result<(Hash, Vec<u8>, Option<Vec<u8>>, i64, bool,
 
 /// From when to when the clock was set back.
 const SET_BACK: &str = "set back";
+/// So much memory another database may take while everything is copied into it, in KB.
+const COPYING: i64 = 65_536;
+/// How many operations of each device are here, up to which row of the database.
+const COUNTED: &str = "counted";
+/// So many new ones are worth noting that they were counted.
+const MANY_NEW: u64 = 2000;
 /// Everything of someone was deleted here, but their files may still be on the disk.
 pub const CLEARED: &str = "cleared";
 const OP: &str = "SELECT hash, link, body, shows, seen, reached FROM op";
@@ -314,7 +323,15 @@ impl Store {
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_words ON op (ms, tick, room, shows, words) WHERE kind = 1")?;
         // The same goes for how many are new.
         db.execute_batch("CREATE INDEX IF NOT EXISTS op_new ON op (room, device, shows) WHERE seen = 0 AND kind = 1")?;
-        let s = Self { db, keys: Cell::new(None), reused: Cell::new(0) };
+        // Which files are here is asked once a minute.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS file_here ON file (id, size) WHERE here = 1")?;
+        let s = Self {
+            db,
+            keys: Cell::new(None),
+            reused: Cell::new(0),
+            key: zeroize::Zeroizing::new(*key),
+            readers: Arc::default(),
+        };
         s.make_plain()?;
         Ok(s)
     }
@@ -342,32 +359,68 @@ impl Store {
         self.set("plainer words", &true)
     }
 
-    /// Copies everything into another, empty database.
-    pub fn copy_to(&self, other: &Self) -> Result<()> {
-        self.copy_without_keys(other)?;
-        self.copy_tables(other, &["mls"])
+    /// The same database once more, as it is at this moment, whatever is written to it from now on. Another thread can
+    /// take its time with reading it. It isn't for writing.
+    pub fn beside(&self) -> Result<Self> {
+        let path = self.db.path().filter(|p| !p.is_empty()).ok_or(StoreError::Damaged)?;
+        let mut s = Self::open(Path::new(path), &self.key)?;
+        s.readers = self.readers.clone();
+        // The first read says which moment it is.
+        s.db.execute_batch("BEGIN; SELECT count(*) FROM room;")?;
+        Ok(s)
+    }
+
+    /// Says that it doesn't matter if this database is broken when the power goes, because nobody would look for it then.
+    /// That makes writing it much faster.
+    pub fn is_for_now(&self) -> Result<()> {
+        Ok(self.db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?)
+    }
+
+    /// Copies everything into another, empty database. Without the history, what was said stays behind, except what people
+    /// are called. What others have can be asked for again.
+    pub fn copy_to(&self, other: &Self, history: bool) -> Result<()> {
+        let rest = ["epoch", "note", "chain", "op", "file", "dead", "draft"];
+        self.copy_tables(other, &[&["kv", "room", "room_kv", "change", "mls"][..], &rest].concat(), history)
     }
 
     /// The same, but without the keys of the rooms. They only are of use to the device that has them, which is let in anew
     /// when it comes back from a backup, and whoever gets hold of them can read what comes next.
-    pub fn copy_without_keys(&self, other: &Self) -> Result<()> {
+    pub fn copy_without_keys(&self, other: &Self, history: bool) -> Result<()> {
         let all = ["kv", "room", "room_kv", "change", "epoch", "note", "chain", "op", "file", "dead", "draft"];
-        self.copy_tables(other, &all)
+        self.copy_tables(other, &all, history)
     }
 
-    fn copy_tables(&self, other: &Self, tables: &[&str]) -> Result<()> {
-        for t in tables {
-            let mut q = self.db.prepare(&format!("SELECT * FROM {t}"))?;
-            let n = q.column_count();
-            let marks = vec!["?"; n].join(", ");
-            let mut add = other.db.prepare(&format!("REPLACE INTO {t} VALUES ({marks})"))?;
-            let mut rows = q.query([])?;
-            while let Some(r) = rows.next()? {
-                let row = (0..n).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()?;
-                add.execute(rusqlite::params_from_iter(row))?;
+    fn copy_tables(&self, other: &Self, tables: &[&str], history: bool) -> Result<()> {
+        // The indexes get their rows in no order, so with the usual 2 MB in memory the same pages are written again and again.
+        let usual: i64 = other.db.pragma_query_value(None, "cache_size", |r| r.get(0))?;
+        other.db.pragma_update(None, "cache_size", -COPYING)?;
+        let done = other.together(|| {
+            for t in tables {
+                let some = match *t {
+                    _ if history => "",
+                    "kv" => "WHERE name NOT BETWEEN 'files ' AND 'files!'",
+                    "room_kv" => "WHERE name != 'counted'",
+                    "op" => "WHERE room IN (SELECT n FROM room) AND kind IN (3, 5)",
+                    "chain" | "file" | "dead" | "draft" => continue,
+                    _ => "",
+                };
+                let mut q = self.db.prepare(&format!("SELECT * FROM {t} {some}"))?;
+                let n = q.column_count();
+                let marks = vec!["?"; n].join(", ");
+                let mut add = other.db.prepare(&format!("REPLACE INTO {t} VALUES ({marks})"))?;
+                let mut rows = q.query([])?;
+                while let Some(r) = rows.next()? {
+                    for i in 0..n {
+                        add.raw_bind_parameter(i + 1, rusqlite::types::ToSqlOutput::Borrowed(r.get_ref(i)?))?;
+                    }
+                    add.raw_execute()?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        });
+        other.db.pragma_update(None, "cache_size", usual)?;
+        other.db.release_memory()?;
+        done
     }
 
     /// Takes in what another database has of a room and this one doesn't. Gives back whether the whole room is new here.
@@ -444,7 +497,9 @@ impl Store {
     /// Clears away the keys that were used, once no new ones came for this long. The database writes changes into a
     /// second file first, where what is gone stays until much more was written.
     pub fn forget(&self, quiet: Duration) -> Result<()> {
-        if self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
+        // While someone reads beside this one, it would only wait for them.
+        let alone = Arc::strong_count(&self.readers) == 1;
+        if alone && self.keys.get().is_some_and(|t| t.elapsed() >= quiet) {
             // If this fails, it is tried again after the same time.
             self.keys.set(Some(Instant::now()));
             let busy: i64 = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
@@ -459,6 +514,7 @@ impl Store {
     pub fn lose(&self, room: i64, h: &Hash) -> Result<()> {
         self.reused.set(self.reused.get() + 1);
         self.db.execute("DELETE FROM op WHERE room = ? AND hash = ?", params![room, &h.0[..]])?;
+        self.db.execute("DELETE FROM room_kv WHERE room = ? AND name = ?", params![room, COUNTED])?;
         Ok(())
     }
 
@@ -530,10 +586,10 @@ impl Store {
 
     /// Everything whose name starts like this.
     pub fn all<T: for<'a> Deserialize<'a>>(&self, prefix: &str) -> Result<Vec<(String, T)>> {
-        let mut q = self.db.prepare_cached("SELECT name, value FROM kv WHERE substr(name, 1, ?) = ? ORDER BY name")?;
-        let rows = q.query_map(params![prefix.chars().count(), prefix], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?;
+        let mut q = self.db.prepare_cached(
+            "SELECT name, value FROM kv WHERE name >= ?1 AND name < ?1 || char(1114111) ORDER BY name",
+        )?;
+        let rows = q.query_map([prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         let mut out = vec![];
         for r in rows {
             let (n, v) = r?;
@@ -741,14 +797,32 @@ impl Store {
     /// The chains as they really are here, if any claims more or less than that. A write that failed can have left one
     /// that does, and then nobody would ever be asked for what is missing.
     pub fn mended(&self, room: i64, chains: &HashMap<Hash, Chain>) -> Result<Vec<(Hash, Chain)>> {
-        let mut q =
-            self.db.prepare_cached("SELECT device, count(DISTINCT place) FROM op WHERE room = ? GROUP BY device")?;
-        let rows = q.query_map([room], |r| Ok((hash(r, 0)?, r.get::<_, i64>(1)?)))?;
-        let here: HashMap<Hash, i64> = rows.collect::<rusqlite::Result<_>>()?;
-        let mut out = vec![];
+        // Years of messages take long to count, so only those are that came since it was last done.
+        let (upto, here): (i64, HashMap<Hash, u64>) = self.room_get(room, COUNTED)?.unwrap_or_default();
+        let top: i64 = self.db.prepare_cached("SELECT ifnull(max(n), 0) FROM op")?.query_row([], |r| r.get(0))?;
+        // With very many new ones it is faster to count all of them in the index.
+        let (upto, mut here) = if top - upto > 10 * MANY_NEW as i64 { (0, HashMap::new()) } else { (upto, here) };
+        let mut new = 0;
+        // The plus lets it go by what is new, and not through the whole room.
+        let mut q = self.db.prepare_cached(&format!(
+            "SELECT device, count(DISTINCT place), count(*) FROM op WHERE n > ? AND {}room = ? GROUP BY device",
+            if upto == 0 { "" } else { "+" }
+        ))?;
+        for r in q.query_map([upto, room], |r| Ok((hash(r, 0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?)))? {
+            let (d, places, all) = r?;
+            *here.entry(d).or_default() += places;
+            new += all;
+        }
+        let (mut out, mut recount) = (vec![], false);
+        let mut q = self.db.prepare_cached("SELECT count(DISTINCT place) FROM op WHERE room = ? AND device = ?")?;
         for (d, c) in chains {
             let claimed: u64 = c.parts.iter().map(|(a, b)| b - a + 1).sum();
-            if here.get(d).copied().unwrap_or(0) as u64 == claimed {
+            let n = here.entry(*d).or_default();
+            if *n == claimed {
+                continue;
+            }
+            (*n, recount) = (q.query_row(params![room, &d.0[..]], |r| r.get(0))?, true);
+            if *n == claimed {
                 continue;
             }
             let mut new = Chain { parts: vec![], ..c.clone() };
@@ -764,6 +838,10 @@ impl Store {
                 new.sig = None;
             }
             out.push((*d, new));
+        }
+        // On a full disk it counts them again the next time.
+        if new > MANY_NEW || recount {
+            let _ = self.room_set(room, COUNTED, &(top, here));
         }
         Ok(out)
     }
@@ -1000,14 +1078,6 @@ impl Store {
         Ok(q.query_row(params![room, &device.0[..]], |r| r.get(0))?)
     }
 
-    /// Takes out everything that was said, except what people are called. What others have can be asked for again.
-    pub fn forget_history(&self) -> Result<()> {
-        self.reused.set(self.reused.get() + 1);
-        self.db.execute("DELETE FROM op WHERE kind NOT IN (3, 5)", [])?;
-        self.db.execute_batch("DELETE FROM chain; DELETE FROM file; DELETE FROM dead; DELETE FROM draft; VACUUM;")?;
-        Ok(())
-    }
-
     /// The messages of one device up to a place have reached someone. Gives back the ones that had been waiting.
     pub fn set_reached(&self, room: i64, device: &Hash, place: u64) -> Result<Vec<Hash>> {
         let mut q = self.db.prepare_cached(
@@ -1192,6 +1262,17 @@ impl Store {
         self.files_where("", [])
     }
 
+    /// All about the files that are here.
+    pub fn kept_files(&self) -> Result<Vec<Stored>> {
+        self.files_where("WHERE here = 1", [])
+    }
+
+    /// Which files are here, and how large each is. This is much faster than reading all about them.
+    pub fn files_here(&self) -> Result<Vec<([u8; 32], u64)>> {
+        let mut q = self.db.prepare_cached("SELECT id, size FROM file INDEXED BY file_here WHERE here = 1")?;
+        Ok(q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn files_where(&self, rest: &str, p: impl rusqlite::Params) -> Result<Vec<Stored>> {
         let mut q = self.db.prepare_cached(&format!("SELECT data, by, room, here, used FROM file {rest}"))?;
         let rows = q.query_map(p, |r| Ok((r.get::<_, Vec<u8>>(0)?, hash(r, 1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
@@ -1209,6 +1290,36 @@ impl Store {
             &id[..]
         ])?;
         Ok(())
+    }
+
+    /// The messages whose files may have been left behind: those that were deleted, by their room, and the names under which
+    /// files are kept for rooms that are gone.
+    pub fn left_behind(&self) -> Result<(Vec<(i64, Hash)>, Vec<String>)> {
+        // Hardly any message with a file is deleted, so this looks for what belongs to the deleted ones, and not through
+        // all that have files.
+        let mut q = self.db.prepare_cached(
+            "SELECT o.room, o.hash FROM room r CROSS JOIN op o ON o.room = r.n AND o.kind = 0
+             CROSS JOIN kv k ON k.name = 'files ' || o.room || ' ' || lower(hex(o.hash))",
+        )?;
+        let gone = q.query_map([], |r| Ok((r.get(0)?, hash(r, 1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut rooms = vec![];
+        let mut next = self.db.prepare_cached("SELECT min(name) FROM kv WHERE name >= ? AND name < 'files!'")?;
+        let mut from = "files ".to_owned();
+        while let Some(name) = next.query_row([&from], |r| r.get::<_, Option<String>>(0))? {
+            let n = name.split(' ').nth(1).unwrap_or_default().to_owned();
+            // An exclamation mark comes right after the space.
+            from = format!("files {n}!");
+            rooms.push(n);
+        }
+        let there = self.rooms()?;
+        let mut names = vec![];
+        let mut q = self.db.prepare_cached("SELECT name FROM kv WHERE name >= ? AND name < ?")?;
+        for n in rooms.iter().filter(|n| !there.iter().any(|(r, _)| r.to_string() == **n)) {
+            for name in q.query_map([format!("files {n}"), format!("files {n}!")], |r| r.get(0))? {
+                names.push(name?);
+            }
+        }
+        Ok((gone, names))
     }
 
     pub fn drop_file(&self, id: &[u8; 32]) -> Result<()> {
@@ -1268,8 +1379,8 @@ mod tests {
         let n = here.add_room(&Hash([1; 48])).unwrap();
         here.save_group(n, &[(b"a name".to_vec(), Some(b"a key".to_vec()))]).unwrap();
         here.room_set(n, "other", &5u8).unwrap();
-        here.copy_without_keys(&backup).unwrap();
-        here.copy_to(&whole).unwrap();
+        here.copy_without_keys(&backup, true).unwrap();
+        here.copy_to(&whole, true).unwrap();
         assert!(!here.group(n).unwrap().is_empty() && !whole.group(n).unwrap().is_empty());
         assert!(backup.group(n).unwrap().is_empty());
         assert_eq!(backup.room_get::<u8>(n, "other").unwrap(), Some(5));
@@ -1592,5 +1703,122 @@ mod tests {
         });
         assert!(r.is_err());
         assert_eq!(s.get::<u8>("a").unwrap(), None);
+    }
+
+    /// A database in a folder of its own.
+    fn on_disk(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("warble-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Store::open(&dir.join("a.db"), &[7; 32]).unwrap();
+        (dir, s)
+    }
+
+    #[test]
+    fn a_backup_is_read_beside_everything_else() {
+        let (dir, s) = on_disk("beside");
+        let r = s.add_room(&Hash([1; 48])).unwrap();
+        let say = |n: u64| s.save_op(r, &item(n, n as i64, &What::text("hi")), n as i64, true, true).unwrap();
+        (0..50).for_each(|n| _ = say(n));
+        let beside = s.beside().unwrap();
+        // What is said from now on isn't in it, and nobody waits for it to end.
+        (50..80).for_each(|n| _ = say(n));
+        s.save_group(r, &[(vec![1], Some(vec![2]))]).unwrap();
+        s.keys.set(Some(Instant::now()));
+        let began = Instant::now();
+        s.forget(Duration::ZERO).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(3), "it waited for whoever reads: {:?}", began.elapsed());
+        assert!(s.keys.get().is_some(), "the old keys go later");
+        let other = Store::open(&dir.join("b.db"), &[8; 32]).unwrap();
+        other.is_for_now().unwrap();
+        beside.copy_to(&other, true).unwrap();
+        drop(beside);
+        let texts = |s: &Store| s.of_kind(r, OpKind::Message).unwrap().len();
+        assert_eq!((texts(&s), texts(&other)), (80, 50));
+        s.forget(Duration::ZERO).unwrap();
+        assert!(s.keys.get().is_none());
+        drop((s, other));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_without_history_is_small_and_whole() {
+        let (from, to) = (Store::in_memory().unwrap(), Store::in_memory().unwrap());
+        let r = from.add_room(&Hash([1; 48])).unwrap();
+        from.save_op(r, &item(0, 1, &What::text("hi")), 1, true, true).unwrap();
+        let keep = What::Keep { name: "a".into(), value: None };
+        from.save_op(r, &item(1, 2, &keep), 2, true, true).unwrap();
+        from.set(&format!("files {r} {}", Hash([5; 48]).hex()), &vec![[1u8; 32]]).unwrap();
+        from.set("filesystem", &1u8).unwrap();
+        from.copy_to(&to, false).unwrap();
+        assert!(to.of_kind(r, OpKind::Message).unwrap().is_empty());
+        assert_eq!(to.of_kind(r, OpKind::Keep).unwrap().len(), 1);
+        assert_eq!(to.names().unwrap().iter().filter(|n| n.starts_with("files")).count(), 1);
+        // Each row on its own would take as long as the disk needs for it, and a million of them more than an hour.
+        let (dir, full) = on_disk("whole");
+        from.set("large", &vec![0u8; 1 << 20]).unwrap();
+        full.set_full(true).unwrap();
+        assert!(from.copy_to(&full, true).is_err());
+        full.set_full(false).unwrap();
+        assert_eq!(full.names().unwrap(), ["plain words"], "all of it or nothing");
+        drop(full);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Starting, and what goes on all the time, takes no longer after years.
+    #[test]
+    fn years_cost_nothing_at_the_start() {
+        let work = |count: u64| {
+            let s = Store::in_memory().unwrap();
+            let r = s.add_room(&Hash([1; 48])).unwrap();
+            let all: Vec<Item> = (0..count).map(|n| item(n, n as i64, &What::text("hi"))).collect();
+            s.together::<_, StoreError>(|| {
+                for (n, i) in all.iter().enumerate() {
+                    s.save_op(r, i, n as i64, false, true)?;
+                    s.set(&format!("files {r} {}", i.link.hash().hex()), &vec![[0u8; 32]])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.set("want a", &1u8).unwrap();
+            s.delete_op(r, &all[7].link.hash()).unwrap();
+            s.set(&format!("files 77 {}", all[8].link.hash().hex()), &vec![[0u8; 32]]).unwrap();
+            let chains = [(Hash([2; 48]), Chain { parts: vec![(0, count - 1)], ..Chain::default() })].into();
+            assert!(s.mended(r, &chains).unwrap().is_empty());
+            steps(&s);
+            let mut all_steps = vec![];
+            let mut did = |what: &'static str| all_steps.push((what, steps(&s)));
+            assert!(s.mended(r, &chains).unwrap().is_empty());
+            did("mended");
+            let (gone, names) = s.left_behind().unwrap();
+            assert_eq!((gone, names.len()), (vec![(r, all[7].link.hash())], 1));
+            did("left_behind");
+            assert_eq!(s.all::<u8>("want ").unwrap().len(), 1);
+            did("all");
+            all_steps
+        };
+        // More than are counted again at each start.
+        for ((what, a), (_, b)) in work(2500).into_iter().zip(work(10_000)) {
+            assert!(b < a + 200, "{what}: {a} steps, and {b} with four times as many messages");
+        }
+    }
+
+    /// Rows that are gone give their numbers to others, and then the count starts over.
+    #[test]
+    fn messages_are_counted_right_after_a_room_is_gone() {
+        let s = Store::in_memory().unwrap();
+        let (a, b) = (s.add_room(&Hash([1; 48])).unwrap(), s.add_room(&Hash([2; 48])).unwrap());
+        let many = MANY_NEW + 1;
+        let fill = |r: i64, from: u64, to: u64| {
+            (from..to).for_each(|n| _ = s.save_op(r, &item(n, n as i64, &What::text("hi")), 0, true, true).unwrap());
+        };
+        let chains = |to: u64| [(Hash([2; 48]), Chain { parts: vec![(0, to - 1)], ..Chain::default() })].into();
+        s.together::<_, StoreError>(|| Ok((fill(a, 0, many), fill(b, 0, 500)))).unwrap();
+        assert!(s.mended(a, &chains(many)).unwrap().is_empty());
+        s.drop_room(b).unwrap();
+        fill(a, many, many + 100);
+        assert!(s.mended(a, &chains(many + 100)).unwrap().is_empty());
+        let wrong = s.mended(a, &chains(many + 105)).unwrap();
+        assert_eq!(wrong[0].1.parts, [(0, many + 99)]);
     }
 }

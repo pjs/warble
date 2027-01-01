@@ -889,27 +889,32 @@ impl Node {
             return Err("nobody has the recovery code, so the backup needs a passphrase".into());
         }
         let key: [u8; 32] = random();
-        let lock = match &pass {
-            Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),
-            None => Lock::Words(seal::seal(&s.backup, FILE, &key)),
-        };
         let temp = Temp::new(&self.dir, "backup");
-        let other = Store::open(&temp.0, &key)?;
-        self.store.copy_without_keys(&other)?;
-        other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
-        other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
-        other.unset("kept")?;
-        // Nor the secret of another device's address, and who lacks this one.
-        for k in [crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
-            other.unset(k)?;
-        }
-        if !history {
-            other.forget_history()?;
-        }
-        drop(other);
+        let b = Backup { secrets: s, person: self.me.person.clone() };
+        let (at, here) = (format!("at {}", self.me.device.hex()), self.here());
+        // With years of messages this takes a while, and meanwhile everything else goes on.
+        let store = self.store.beside()?;
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
-            let r = write_backup(&path, &temp.0, &key, &lock);
+            let copy = || -> Res<Lock> {
+                let lock = match &pass {
+                    Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),
+                    None => Lock::Words(seal::seal(&b.secrets.backup, FILE, &key)),
+                };
+                let other = Store::open(&temp.0, &key)?;
+                other.is_for_now()?;
+                store.copy_without_keys(&other, history)?;
+                other.set("backup", &b)?;
+                other.set(&at, &here)?;
+                // Nor the secret of another device's address, and who lacks this one.
+                for k in ["kept", crate::doors::BEFORE, crate::doors::STRANGE, crate::doors::TRACED] {
+                    other.unset(k)?;
+                }
+                Ok(lock)
+            };
+            let r = copy();
+            drop(store);
+            let r = r.and_then(|lock| write_backup(&path, &temp.0, &key, &lock));
             drop(temp);
             if let Err(e) = &r {
                 tracing::warn!("the backup couldn't be written: {e}");
@@ -1166,7 +1171,7 @@ fn take_over(store: &Store, old: &Store) -> Res {
     let b: Backup = old.get("backup")?.ok_or("that is not a backup of Warble")?;
     let was = Account::load(old)?.ok_or("that is not a backup of Warble")?;
     // Older backups still have the keys of the rooms in them.
-    old.copy_without_keys(store)?;
+    old.copy_without_keys(store, true)?;
     store.unset("backup")?;
     store.set_files_away()?;
     // What the person's devices kept in common is taken along. Their old group may have nobody left in it.

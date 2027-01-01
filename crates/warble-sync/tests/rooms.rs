@@ -442,7 +442,7 @@ fn a_change_that_can_not_be_read_stops_the_room_until_it_comes_again() {
     let path = dir.join("a.db");
     let cleo = w.pcs[2].me.id;
     let p = &mut w.pcs[1];
-    p.store.copy_to(&Store::open(&path, &[0; 32]).unwrap()).unwrap();
+    p.store.copy_to(&Store::open(&path, &[0; 32]).unwrap(), true).unwrap();
     {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.pragma_update(None, "key", format!("x'{}'", "00".repeat(32))).unwrap();
@@ -1221,7 +1221,7 @@ fn an_old_disk_image_is_noticed() {
     w.say(1, "one");
     w.run(500);
     let p = &w.pcs[1];
-    p.store.copy_to(&copy).unwrap();
+    p.store.copy_to(&copy, true).unwrap();
     w.say(1, "two");
     w.run(500);
     let (n, id) = (w.pcs[1].room.as_ref().unwrap().n, w.pcs[1].room.as_ref().unwrap().id);
@@ -1246,9 +1246,9 @@ fn whoever_writes_on_an_old_disk_image_gets_everything_back() {
         w.say(1, "one");
         w.run(500);
         let copy = Store::in_memory().unwrap();
-        w.pcs[1].store.copy_to(&copy).unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
         let again = Store::in_memory().unwrap();
-        copy.copy_to(&again).unwrap();
+        copy.copy_to(&again, true).unwrap();
         w.groups(&[&[0, 1]]);
         for i in 0..before {
             w.say(1, &format!("before {i}"));
@@ -1300,7 +1300,7 @@ fn a_chain_that_goes_two_ways_stops() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.groups(&[&[0, 1]]);
     w.say(1, "yes");
     w.run(500);
@@ -1717,7 +1717,7 @@ fn what_does_not_count_is_not_asked_for_forever() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.groups(&[&[0, 1]]);
     w.say(1, "yes");
     w.say(1, "yes yes");
@@ -3667,7 +3667,7 @@ fn a_second_way_shows_no_newcomer_the_past() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     for i in 0..3 {
         w.say(1, &format!("before Dan {i}"));
     }
@@ -3696,7 +3696,7 @@ fn whoever_was_removed_goes_no_second_way() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.groups(&[&[0, 1]]);
     for i in 0..20 {
         w.say(1, &format!("way A {i}"));
@@ -3828,7 +3828,7 @@ fn a_second_way_that_is_far_ahead_waits() {
     w.say(1, "one");
     w.run(500);
     let copy = Store::in_memory().unwrap();
-    w.pcs[1].store.copy_to(&copy).unwrap();
+    w.pcs[1].store.copy_to(&copy, true).unwrap();
     w.say(1, "way A");
     w.run(2000);
     w.groups(&[]);
@@ -3853,7 +3853,7 @@ fn a_long_second_way_comes_whole() {
         w.say(1, "one");
         w.run(500);
         let copy = Store::in_memory().unwrap();
-        w.pcs[1].store.copy_to(&copy).unwrap();
+        w.pcs[1].store.copy_to(&copy, true).unwrap();
         for i in 0..before {
             w.say(1, &format!("before {i}"));
         }

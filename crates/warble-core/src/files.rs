@@ -4,7 +4,7 @@
 //! Pictures and files. They lie on the disk just as they travel: encrypted, under the hash of what is in them. The key
 //! is only ever in a message, so a file here is of no use to anyone who isn't in the chat.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +52,9 @@ const GIVES_FOR: Duration = Duration::from_secs(30);
 const AT_ONCE_FOR_ALL: u64 = 32 << 10;
 /// Whoever waits is told so many of those who have it.
 const TOLD: usize = 4;
+/// After so many tries in a row that time has passed between two of them, and then it doubles so many times at most.
+const TRIES: u32 = 6;
+const DOUBLED: u32 = 6;
 /// Files go last of everything.
 const PRIORITY: i32 = -10;
 
@@ -97,10 +100,22 @@ impl Coming {
     }
 }
 
+/// Which files to ask for next. With thousands that nobody here has, looking through all of them after each answer would
+/// keep the processor busy all the time.
+#[derive(Default)]
+struct Line {
+    tiny: VecDeque<FileId>,
+    rest: VecDeque<FileId>,
+    /// When to look through all of them again once these are empty.
+    next: Option<Instant>,
+}
+
 pub struct Files {
     /// Chats to look at again, because something in them is still waiting.
     pub waiting: HashSet<Hash>,
-    wants: HashMap<FileId, Want>,
+    /// Each with how large it is.
+    wants: HashMap<FileId, (Want, u64)>,
+    line: Line,
     coming: HashMap<FileId, Coming>,
     /// Who isn't asked for a file until then, because they don't have it or it didn't come, and how often that was so.
     without: HashMap<(FileId, Hash), (Instant, u32)>,
@@ -125,6 +140,8 @@ pub struct Files {
     /// Pictures of people and rooms that were looked for already.
     icons: HashSet<FileId>,
     checked: Option<Instant>,
+    /// From when on the list of all files here may be made again.
+    pub listed: Option<Instant>,
 }
 
 pub fn folder(dir: &Path) -> PathBuf {
@@ -471,7 +488,7 @@ impl Files {
             match file.filter(|f| !f.here) {
                 Some(f) => {
                     w.tiny = f.file.size <= TINY;
-                    missing.insert(f.file.id, w);
+                    missing.insert(f.file.id, (w, f.file.size));
                 }
                 None => store.unset(&name)?,
             }
@@ -479,6 +496,7 @@ impl Files {
         Ok(Self {
             waiting: HashSet::new(),
             wants: missing,
+            line: Line::default(),
             coming: HashMap::new(),
             without: HashMap::new(),
             busy: HashMap::new(),
@@ -494,6 +512,8 @@ impl Files {
             each: store.get("each")?.unwrap_or(SMALL),
             icons: HashSet::new(),
             checked: None,
+            // Nobody needs the list before everything else shows.
+            listed: Some(Instant::now() + Duration::from_secs(1)),
         })
     }
 
@@ -603,15 +623,12 @@ impl Node {
     /// Finds what was left behind by messages and rooms that are gone.
     pub fn sweep_files(&mut self) -> Res {
         let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
+        let (deleted, names) = self.store.left_behind()?;
         let mut gone: HashMap<Hash, Vec<Hash>> = HashMap::new();
-        for (name, _) in self.store.all::<Vec<FileId>>("files ")? {
-            let mut parts = name.split(' ').skip(1);
-            let room = parts.next().and_then(|n| rooms.get(&n.parse().ok()?));
-            match (room, parts.next().and_then(crate::own::hash)) {
-                (Some(r), Some(h)) => gone.entry(*r).or_default().push(h),
-                _ => self.store.unset(&name)?,
-            }
+        for (n, h) in deleted {
+            rooms.get(&n).into_iter().for_each(|r| gone.entry(*r).or_default().push(h));
         }
+        names.iter().try_for_each(|n| self.store.unset(n))?;
         for (room, all) in gone {
             self.files_of_deleted(&room, &all)?;
         }
@@ -622,9 +639,9 @@ impl Node {
     pub fn miss_files(&mut self) -> Res {
         let Ok(all) = std::fs::read_dir(folder(&self.dir)) else { return Ok(()) };
         let there: HashSet<FileId> = all.flatten().filter_map(|f| id_of(f.file_name().to_str()?)).collect();
-        for f in self.store.files()? {
-            if f.here && !there.contains(&f.file.id) {
-                self.lost_file(&f.file.id)?;
+        for (id, _) in self.store.files_here()? {
+            if !there.contains(&id) {
+                self.lost_file(&id)?;
             }
         }
         Ok(())
@@ -718,7 +735,8 @@ impl Node {
     fn want(&mut self, f: &FileRef, by: &Hash, room: &Hash, asked: bool) -> Res {
         let w = Want { by: *by, room: *room, asked, tiny: f.size <= TINY };
         self.store.set(&want_name(&f.id), &w)?;
-        self.files.wants.insert(f.id, w);
+        self.files.wants.insert(f.id, (w, f.size));
+        self.line_up_again(&f.id, asked);
         self.look_for_files(None);
         Ok(())
     }
@@ -832,25 +850,37 @@ impl Node {
         all
     }
 
+    /// Something changed for all of them.
+    pub fn look_for_files_anew(&mut self) {
+        self.line_up();
+        self.look_for_files(None);
+    }
+
     /// Asks someone for whatever is still missing.
     pub fn look_for_files(&mut self, new: Option<&Hash>) {
         if let Some(d) = new {
             self.files.without.retain(|(_, w), _| w != d);
         }
         self.files.busy.retain(|_, until| Instant::now() < *until);
-        let mut wants: Vec<(FileId, Want)> = self.files.wants.iter().map(|(i, w)| (*i, w.clone())).collect();
-        wants.sort_by_key(|(_, w)| !w.asked);
-        for (id, w) in wants {
+        let line = &self.files.line;
+        let over = line.tiny.is_empty() && line.rest.is_empty() && line.next.is_none_or(|t| t <= Instant::now());
+        if new.is_some() || over {
+            self.line_up();
+        }
+        loop {
             // They go on by themselves once things can be saved again.
             if self.cant_save.is_some() || self.files.coming.len() >= TINY_AT_ONCE {
                 return;
             }
+            let large = self.files.coming.values().filter(|c| !c.tiny).count() < AT_ONCE;
+            let line = &mut self.files.line;
+            let Some(id) = line.tiny.pop_front().or_else(|| if large { line.rest.pop_front() } else { None }) else {
+                return;
+            };
             if self.files.coming.contains_key(&id) {
                 continue;
             }
-            if !w.tiny && self.files.coming.values().filter(|c| !c.tiny).count() >= AT_ONCE {
-                continue;
-            }
+            let Some((w, size)) = self.files.wants.get(&id).cloned() else { continue };
             let mut from = self.holders(&id, &w.room);
             let known = self.files.known.get(&id).cloned().unwrap_or_default();
             let busy = |d: &Hash| self.files.busy.contains_key(&(id, *d));
@@ -870,15 +900,20 @@ impl Node {
                 let relayed = l.as_ref().is_some_and(warble_net::Link::is_relayed);
                 (stalls(d), turn.is_none(), !sender, relayed, turn, l.map(|l| l.rtt()))
             });
-            let Some(d) = best else { continue };
-            let Ok(Some(s)) = self.store.file(&id) else { continue };
-            let big = s.file.size > SMALL;
+            let Some(d) = best else {
+                // Someone may be asked again soon.
+                let soon = Instant::now() + Duration::from_secs(1);
+                self.files.line.next = self.files.line.next.map(|t| t.min(soon));
+                continue;
+            };
+            let big = size > SMALL;
             let Some(l) = self.net.link(&d) else { continue };
             if big && l.is_relayed() && !self.may_carry(&d) {
                 continue;
             }
             let Ok(Some(s)) = self.store.file(&id) else { continue };
-            if !self.fits(&s.file) {
+            if !self.has_room_for(&s.file) {
+                self.files.line.next = Some(Instant::now() + Duration::from_secs(5));
                 continue;
             }
             let (dir, jobs, over) = (self.dir.clone(), self.jobs.clone(), Arc::new(AtomicBool::new(false)));
@@ -905,6 +940,41 @@ impl Node {
         }
     }
 
+    /// Someone else may have this one.
+    fn line_up_again(&mut self, id: &FileId, first: bool) {
+        let Some((_, size)) = self.files.wants.get(id) else { return };
+        let line = if *size <= TINY { &mut self.files.line.tiny } else { &mut self.files.line.rest };
+        if first { line.push_front(*id) } else { line.push_back(*id) }
+    }
+
+    /// Goes through all files that are still missing, and lines up those that someone here may have.
+    fn line_up(&mut self) {
+        let now = Instant::now();
+        let mut line = Line::default();
+        let mut next = now + AGAIN;
+        let mut linked: HashMap<Hash, Vec<Hash>> = HashMap::new();
+        for (id, (w, size)) in &self.files.wants {
+            let all = linked.entry(w.room).or_insert_with(|| self.linked_in(&w.room));
+            let mut may = false;
+            for d in all.iter() {
+                let without = self.files.without.get(&(*id, *d)).map(|(until, _)| until);
+                match without.max(self.files.busy.get(&(*id, *d))) {
+                    Some(until) if *until > now => next = next.min(*until),
+                    _ => may = true,
+                }
+            }
+            if all.is_empty() {
+                next = now + Duration::from_secs(1);
+            }
+            if may && !self.files.coming.contains_key(id) {
+                let of = if *size <= TINY { &mut line.tiny } else { &mut line.rest };
+                if w.asked { of.push_front(*id) } else { of.push_back(*id) }
+            }
+        }
+        line.next = Some(if line.tiny.is_empty() && line.rest.is_empty() { next } else { now });
+        self.files.line = line;
+    }
+
     /// Big files don't go over the public relays, because those are for everyone.
     fn may_carry(&self, d: &Hash) -> bool {
         let Some(k) = self.known.get(d) else { return false };
@@ -915,7 +985,7 @@ impl Node {
     }
 
     fn show_file(&mut self, id: &FileId) {
-        if let Some(w) = self.files.wants.get(id) {
+        if let Some((w, _)) = self.files.wants.get(id) {
             self.dirty.chats.insert(w.room);
         }
     }
@@ -926,7 +996,7 @@ impl Node {
             return Ok(());
         }
         self.files.coming.remove(id);
-        let want = self.files.wants.get(id).cloned();
+        let want = self.files.wants.get(id).map(|(w, _)| w.clone());
         match r {
             // The message that it belongs to was deleted while it was put in its place.
             Ok(Came::All) if self.store.file(id)?.is_none() => {
@@ -948,7 +1018,11 @@ impl Node {
                 self.file_for_program(id);
             }
             Ok(Came::NotThere) => {
-                self.files.without.insert((*id, *d), (Instant::now() + AGAIN, 0));
+                // They may get it later, but the longer they haven't, the less likely that is.
+                let (until, tries) = self.files.without.entry((*id, *d)).or_insert((Instant::now(), 0));
+                let more = if want.is_some_and(|w| w.asked) { 0 } else { tries.saturating_sub(TRIES) };
+                *until = Instant::now() + AGAIN * (1 << more);
+                *tries = ((*tries).max(TRIES) + 1).min(TRIES + DOUBLED);
                 self.show_file(id);
             }
             Ok(Came::Busy(others)) => {
@@ -978,11 +1052,13 @@ impl Node {
                 tracing::debug!("a file didn't come: {e}");
                 // Most of the time that was only a moment, as when they start Warble again.
                 let (until, tries) = self.files.without.entry((*id, *d)).or_insert((Instant::now(), 0));
-                *until = Instant::now() + Duration::from_secs(1 << *tries).min(AGAIN);
-                *tries = (*tries + 1).min(6);
+                *until = Instant::now() + Duration::from_secs(1 << (*tries).min(TRIES)).min(AGAIN);
+                *tries = (*tries + 1).min(TRIES);
                 self.show_file(id);
             }
         }
+        // If someone else here may have it, they are asked next.
+        self.line_up_again(id, true);
         self.look_for_files(None);
         Ok(())
     }
@@ -998,6 +1074,7 @@ impl Node {
                 self.files.coming.remove(&id);
             }
             self.show_file(&id);
+            self.line_up_again(&id, true);
         }
         self.look_for_files(None);
     }
@@ -1262,13 +1339,13 @@ impl Node {
         let free = fs4::available_space(&self.dir).unwrap_or(u64::MAX);
         let all = fs4::total_space(&self.dir).unwrap_or(0);
         let tight = (all / 10).saturating_sub(free);
-        let mut files: Vec<_> = self.store.files()?.into_iter().filter(|f| f.here).collect();
-        let used: u64 = files.iter().map(|f| sealed_size(f.file.size)).sum();
+        let used: u64 = self.store.files_here()?.iter().map(|(_, size)| sealed_size(*size)).sum();
         let much = self.files.most.map_or(0, |m| used.saturating_sub(m));
         let mut over = tight.max(much);
         if over == 0 {
             return Ok(());
         }
+        let mut files = self.store.kept_files()?;
         if much == 0 {
             // A file that was just opened doesn't vanish because something else fills the disk.
             files.retain(|f| self.now - f.used > 60 * 60_000);
@@ -1316,8 +1393,7 @@ impl Node {
     pub fn file_uses(&self) -> Res<Vec<FileUse>> {
         let rooms: HashMap<i64, Hash> = self.places.iter().map(|(id, p)| (p.room.n, *id)).collect();
         let own = self.account.own;
-        let all = self.store.files()?.into_iter().filter(|f| f.here);
-        let all = all.filter_map(|f| {
+        let all = self.store.kept_files()?.into_iter().filter_map(|f| {
             let room = *rooms.get(&f.room)?;
             (room != own).then_some(FileUse { file: f.file, by: f.by, room, used: f.used })
         });
@@ -1460,6 +1536,21 @@ mod tests {
             slow(n)
         });
         assert!(r.is_err() && begun.into_inner() < 50, "the rest isn't even begun");
+    }
+
+    #[test]
+    fn copies_that_were_left_behind_go_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("warble-copies-{:x}", u64::from_le_bytes(warble_crypto::random())));
+        std::fs::create_dir_all(folder(&dir)).unwrap();
+        for f in ["backup-0a.tmp", "backup-0a.tmp-wal", "restore-0b.tmp", "warble.db", "backup-of-mine.db"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        clear_halves(&dir);
+        crate::hold::sweep(&dir);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["backup-of-mine.db", "files", "warble.db"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
