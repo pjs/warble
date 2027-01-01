@@ -15,4 +15,7 @@ foreach ($try in 1..5) {
 Get-Process | Where-Object MainWindowTitle | ForEach-Object { Write-Host "a window: $($_.ProcessName), $($_.MainWindowTitle)" }
 # Its own window belongs to this program, but others of it are only in the way.
 Get-Process wsl, wslhost, WindowsTerminal -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+(New-Object -ComObject Shell.Application).MinimizeAll()
+Get-Process StartMenuExperienceHost, SearchHost -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
 exit 0

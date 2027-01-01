@@ -27,6 +27,11 @@ public static class Hand {
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr w);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr w, int how);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr w);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr w);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr w, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
     static void Send(ushort vk, ushort scan, uint flags) {
@@ -50,11 +55,21 @@ public static class Hand {
         return all.ToArray();
     }
     public static bool Front(IntPtr w) {
-        // Windows only lets a program do this that was just given a key.
-        Press(new ushort[] { 0x87 });
-        ShowWindow(w, 9);
-        SetForegroundWindow(w);
-        System.Threading.Thread.Sleep(200);
+        for (int i = 0; i < 4 && GetForegroundWindow() != w; i++) {
+            var name = new StringBuilder(200);
+            GetClassName(GetForegroundWindow(), name, 200);
+            // The start menu and the search keep every key for themselves until they are closed.
+            if (name.ToString() == "Windows.UI.Core.CoreWindow") { Press(new ushort[] { 0x1B }); System.Threading.Thread.Sleep(400); }
+            // Windows only lets a program do this that was just given a key, or that shares its keys with the one in front.
+            Press(new ushort[] { 0x87 });
+            uint p; uint other = GetWindowThreadProcessId(GetForegroundWindow(), out p), me = GetCurrentThreadId();
+            bool shares = other != 0 && other != me && AttachThreadInput(me, other, true);
+            if (IsIconic(w)) ShowWindow(w, 9);
+            BringWindowToTop(w);
+            SetForegroundWindow(w);
+            if (shares) AttachThreadInput(me, other, false);
+            System.Threading.Thread.Sleep(200);
+        }
         return GetForegroundWindow() == w;
     }
 }

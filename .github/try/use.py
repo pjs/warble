@@ -313,8 +313,10 @@ def main():
     a, b = (Person(n, program, hands, out) for n in ("Ada", "Ben"))
     step = Steps(out, [a, b])
     try:
-        set_up(a, step)
-        set_up(b, step)
+        for p in (a, b):
+            set_up(p, step)
+            if not step.all[-1]["ok"]:
+                sys.exit(f"{p.name} isn't set up, so there is nothing more to try")
         chat(a, b, step)
         files(a, b, step)
         settings(a, step)
