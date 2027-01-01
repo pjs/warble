@@ -623,12 +623,20 @@ impl Gpu {
                 pass.draw(0..4, batch.from..batch.to);
             }
         }
-        self.queue.submit([encoder.finish()]);
+        // Before it goes off, as that is when wgpu really gives back what was let go.
         let now = self.frame;
-        if now % 60 == 0 || self.swept.elapsed() >= STALE {
+        if now.is_multiple_of(60) || self.swept.elapsed() >= STALE {
             self.swept = Instant::now();
             self.pictures.retain(|_, h| h.used == now || h.used + UNUSED > now && h.seen.elapsed() < STALE);
         }
+        self.queue.submit([encoder.finish()]);
+    }
+
+    /// Lets go of all pictures. They come back by themselves once they are drawn again.
+    pub fn drop_pictures(&mut self) {
+        self.pictures.clear();
+        // Nothing is drawn any more that would give them back.
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Draws a scene to a picture in memory.
