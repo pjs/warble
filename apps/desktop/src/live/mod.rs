@@ -526,6 +526,10 @@ impl Live {
             self.pictures.sweep();
             self.drop_pictures(a);
             self.each_minute(a);
+            // While someone uses Warble, it could hold up a picture.
+            if cfg!(target_os = "linux") && a.call.is_none() && (a.hidden || !self.in_front()) {
+                let _ = std::thread::Builder::new().name("spare".into()).spawn(warble_core::spare::give_back);
+            }
             changed = true;
         }
         changed |= self.land(a);

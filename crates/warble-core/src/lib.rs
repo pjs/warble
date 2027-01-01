@@ -26,6 +26,7 @@ pub mod papers;
 mod people;
 pub mod program;
 mod rooms;
+pub mod spare;
 mod spread;
 mod tags;
 mod wire;
