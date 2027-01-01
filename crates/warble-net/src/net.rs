@@ -2971,7 +2971,11 @@ mod tests {
     /// Those who were here at the same time come in another order on each device.
     #[tokio::test]
     async fn not_everyone_begins_with_the_same_ones() {
-        let (a, b, c) = (dev().await, dev().await, dev().await);
+        let (a, mut b, c) = (dev().await, dev().await, dev().await);
+        // Two that are almost the same begin almost the same.
+        while (a.peer.address[0] ^ b.peer.address[0]) < 128 {
+            b = dev().await;
+        }
         let one = |_| Peer {
             device: Hash(warble_crypto::random()),
             address: crate::address_of(&warble_crypto::random()),
