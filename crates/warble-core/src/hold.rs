@@ -14,7 +14,7 @@ use warble_crypto::file::new_key;
 use warble_crypto::hybrid::{Signature, Use};
 use warble_crypto::identity::Master;
 use warble_crypto::vault::{self, Cost, Locked};
-use warble_crypto::{Hash, pack, random, seal, unpack};
+use warble_crypto::{Hash, pack, random, seal, unpack, unpack_open};
 use warble_net::Here;
 use warble_sync::cards::{DeviceCard, Signed};
 use warble_sync::log::{Moment, What};
@@ -349,7 +349,7 @@ impl Node {
         let me = self.me.id;
         let open = |k: Option<Vec<u8>>| -> Option<Record> {
             let k: [u8; 32] = k?.try_into().ok()?;
-            unpack(seal::open(&k, &me.0, &c.sealed.body).ok()?.strip_prefix(&[FORM])?).ok()
+            unpack_open(seal::open(&k, &me.0, &c.sealed.body).ok()?.strip_prefix(&[FORM])?).ok()
         };
         let ring = self.keeps.get::<[u8; 32]>("ring");
         let r = open(ring.and_then(|r| seal::open(&r, &me.0, &c.sealed.ring).ok()));
@@ -360,8 +360,9 @@ impl Node {
         self.store.unset("copy seed")?;
         for (name, _, v) in &r.keeps {
             if let (true, Some(b), Some(v)) = (name.starts_with("trail/"), &words, v)
-                && let Ok(t) = unpack::<Trail>(v)
-                && let Some(trace) = b.open(TRAIL, &t.sealed).ok().and_then(|s| unpack(s.strip_prefix(&[FORM])?).ok())
+                && let Ok(t) = unpack_open::<Trail>(v)
+                && let Some(trace) =
+                    b.open(TRAIL, &t.sealed).ok().and_then(|s| unpack_open(s.strip_prefix(&[FORM])?).ok())
             {
                 note_old(&self.store, trace)?;
             }
@@ -434,7 +435,7 @@ impl Node {
         let all = self.store.of_kind(p.room.n, OpKind::Keep).ok()?;
         let last = all.into_iter().rev().find(|o| p.room.person_of(&o.link.by) == Some(*who))?;
         match last.what? {
-            What::Keep { name, value: Some(v) } if name == "holds" => unpack(&v).ok(),
+            What::Keep { name, value: Some(v) } if name == "holds" => unpack_open(&v).ok(),
             _ => None,
         }
     }

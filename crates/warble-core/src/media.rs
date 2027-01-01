@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
 use warble_crypto::media::{Base, Receiver, Sender};
-use warble_crypto::{Hash, pack, unpack};
+use warble_crypto::{Hash, pack, unpack_open};
 use warble_net::{Link, Net};
 
 use crate::spread::{Copy, Own, Passing, Seat, Spread, next_hands};
@@ -1107,7 +1107,7 @@ impl Hub {
 
     /// A stream came in: one picture of what someone shows, for this device or to be passed on.
     pub fn stream(self: Arc<Self>, net: Net, from: Hash, about: Vec<u8>, mut r: RecvStream) {
-        let Ok(a) = unpack::<About>(&about) else { return };
+        let Ok(a) = unpack_open::<About>(&about) else { return };
         tokio::spawn(async move {
             let mut b = vec![];
             let all = tokio::time::timeout(Duration::from_secs(3), (&mut r).take(16 << 20).read_to_end(&mut b)).await;
@@ -1527,7 +1527,7 @@ mod tests {
             let key = Key::from_seed(&Seed::new());
             let address = warble_net::address_of(&secret);
             let ties = Finder::new(&secret, b"").ties(&device, b"", None, false);
-            let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, ties };
+            let peer = Peer { device, key: key.public().clone(), address, dial: true, close: true, seen: 0, ties };
             let o = Options { address: secret, device, key, port: 0, outside: false };
             let (net, inc) = Net::start(o).await.unwrap();
             (net, inc, peer)

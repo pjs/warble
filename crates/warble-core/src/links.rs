@@ -6,7 +6,7 @@
 use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use warble_crypto::hybrid::Single;
-use warble_crypto::{Hash, derive, pack, unpack};
+use warble_crypto::{Hash, derive, pack, unpack_open};
 use warble_net::{Here, Lead};
 use warble_sync::members::invite_id;
 
@@ -105,7 +105,7 @@ fn read<T: DeserializeOwned>(kind: &str, text: &str) -> Option<T> {
         return None;
     }
     let (v, b) = b.split_first()?;
-    if *v == 1 { unpack(b).ok() } else { None }
+    if *v == 1 { unpack_open(b).ok() } else { None }
 }
 
 #[cfg(test)]
@@ -118,8 +118,11 @@ mod tests {
         let t = l.write();
         assert!(t.starts_with("https://pjs.github.io/warble/#dm/"));
         assert_eq!(DmLink::read(&t), Some(l.clone()));
-        assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l));
+        assert_eq!(DmLink::read(&t.replace(&format!("{PAGE}#"), "warble://")), Some(l.clone()));
         assert_eq!(RoomLink::read(&t), None);
+        // A newer version can have put more behind it.
+        let more = [&[1u8][..], &pack(&l), b"something new"].concat();
+        assert_eq!(DmLink::read(&format!("warble://dm/{}", BASE64URL_NOPAD.encode(&more))), Some(l));
         assert_eq!(DmLink::read("https://pjs.github.io/warble/#dm/AAAA"), None);
     }
 }

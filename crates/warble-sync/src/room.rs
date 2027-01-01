@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use warble_crypto::hybrid::{Key, Public, Signature, Use};
 use warble_crypto::identity::Person;
 use warble_crypto::mls::{self, Group, MemberKey, Ticket};
-use warble_crypto::{Hash, media, pack, seal, unpack};
+use warble_crypto::{Hash, media, pack, seal, unpack_open};
 
 use crate::cards::{DeviceCard, Signed};
 use crate::log::{Item, Link, Moment, Named, Pace, Profile, What, ahead, body_hash, read_body, sign, write_body};
@@ -1805,7 +1805,9 @@ impl Room {
                     return Ok(());
                 }
                 let Some(k) = self.secret("warble history") else { return Ok(()) };
-                let Ok(h) = seal::open(&k, &cx.me.device.0, &bytes).and_then(|b| unpack(&b)) else { return Ok(()) };
+                let Ok(h) = seal::open(&k, &cx.me.device.0, &bytes).and_then(|b| unpack_open(&b)) else {
+                    return Ok(());
+                };
                 self.on_history(cx, from, h)?;
             }
             Msg::Got { device, place } => {
@@ -2968,7 +2970,7 @@ impl Room {
         if self.list().device(&m.from).is_none() {
             return Ok(false);
         }
-        match unpack::<Live>(&m.text) {
+        match unpack_open::<Live>(&m.text) {
             Ok(Live::Signal(bytes)) => self.event(Event::Signal { from: m.from, bytes, signed: true }),
             Ok(Live::Op { item, sig }) => {
                 if item.link.by != m.from || item.link.by == cx.me.device || !item.is_sound() {
@@ -3349,7 +3351,7 @@ impl Room {
 
     /// Takes in what someone left for this person elsewhere. Gives back what was in it.
     pub fn take_parcel(&mut self, cx: Cx, b: &[u8]) -> Result<Vec<Hash>> {
-        let s: Stretch = warble_crypto::unpack(b)?;
+        let s: Stretch = warble_crypto::unpack_open(b)?;
         let Some(card) = self.list().device(&s.device).cloned() else {
             return Err(RoomError::NotAllowed("it is from someone who isn't here"));
         };

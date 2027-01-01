@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use warble_crypto::file::new_key;
-use warble_crypto::{Hash, pack, seal, unpack};
+use warble_crypto::{Hash, pack, seal, unpack_open};
 use warble_sync::log::{FileRef, Given, Moment, TEXT, What};
 use warble_sync::members::{Bot, Did, Invite, Kind, Member};
 use warble_sync::store::Op;
@@ -257,7 +257,7 @@ impl Node {
         let Some((_, key)) = to.iter().find(|(d, _)| *d == self.me.device) else { return Ok(None) };
         let open = || -> Option<What> {
             let k = account::inbox(&self.account.device).open(&room.0, key).ok()?;
-            unpack(&seal::open(&k.try_into().ok()?, &room.0, body).ok()?).ok()
+            unpack_open(&seal::open(&k.try_into().ok()?, &room.0, body).ok()?).ok()
         };
         let Some(w) = open() else { return Ok(None) };
         let who = self.places[room].room.person_of(&o.link.by).unwrap_or(o.link.by);
