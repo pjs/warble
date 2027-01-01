@@ -653,6 +653,17 @@ impl Node {
                 return Ok(true);
             }
         }
+        // The files of a device are put back, and it goes on with a new key after it was taken off under another one.
+        for d in self.places[room].room.members().came_back(&self.me.id) {
+            if d == self.me.device {
+                self.tell(Event::TakenOff);
+                self.signed_out()?;
+                return Ok(true);
+            }
+            if let Err(e) = self.remove_device(&d) {
+                tracing::debug!("a device that came back stays for now: {e}");
+            }
+        }
         let off: Vec<Hash> = self.places[room].room.list().off.keys().copied().collect();
         let own = self.account.own;
         for d in off {

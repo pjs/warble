@@ -232,6 +232,50 @@ fn a_device_that_was_taken_off_finds_no_open_door() {
     assert!(ben.requests.is_empty());
 }
 
+/// The same, but it isn't someone else who uses the old key. An old copy of the files is simply opened once more.
+#[test]
+fn an_old_copy_of_a_device_that_was_taken_off_stays_out() {
+    common::log();
+    let (mut ann, mut ben) = (Pc::person("Ann"), Pc::person("Ben"));
+    let room = ann.make_room("Lounge");
+    ben.join(&ann.invite(room, true));
+    let mut laptop = link(&mut ann, "Laptop");
+    laptop.until("it has the room", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    laptop.say(room, "one");
+    ann.reads(room, "one");
+    pause(3);
+    let first = laptop.me.as_ref().unwrap().device;
+    let (name, dir) = laptop.off();
+    let copies = ["first", "second"].map(common::folder);
+    copies.iter().for_each(|c| common::copy(&dir, c));
+    let [then, later] = copies;
+    let laptop = Pc::at(&name, dir);
+    laptop.say(room, "two");
+    for p in [&mut ann, &mut ben] {
+        p.reads(room, "two");
+    }
+    drop(laptop.off());
+    let mut laptop = Pc::at(&name, then);
+    laptop.within(60, "it has a new key", |p| p.me.as_ref().is_some_and(|m| m.device != first));
+    let second = laptop.me.as_ref().unwrap().device;
+    let has = |p: &Pc, d| p.me.as_ref().unwrap().devices.iter().any(|x| x.id == d);
+    ann.within(30, "only the new one is there", |p| has(p, second) && !has(p, first));
+    drop(laptop.off());
+    ann.send(Cmd::RemoveDevice(second));
+    ann.until("one device is left", |p| p.me.as_ref().unwrap().devices.len() == 1);
+    pause(2);
+
+    let mut laptop = Pc::at(&name, later);
+    laptop.within(60, "it is signed out", |p| p.fresh);
+    ann.say(room, "without the laptop");
+    ben.reads(room, "without the laptop");
+    pause(3);
+    ann.see();
+    laptop.see();
+    assert!(laptop.msg(room, "without the laptop").is_none());
+    assert_eq!(ann.me.as_ref().unwrap().devices.len(), 1);
+}
+
 /// A device that hasn't heard yet that another one was taken off believes it. Nothing is lost by that, and once it hears of
 /// it, the room is back.
 #[test]

@@ -2481,6 +2481,62 @@ impl Members {
         self.all_gone().filter(|(.., g)| *g == card).map(|(_, c, _)| (c.by, own(c) && is_first(c, card))).collect()
     }
 
+    /// Devices of a person that are on the list, although the same device was taken off under another key. Mostly its old key
+    /// had gone on with that one, and then with this one, because a copy of its files was put back. Whoever took it off
+    /// didn't know of this one. Otherwise they only tidied up, and it stays.
+    pub fn came_back(&self, person: &Hash) -> Vec<Hash> {
+        let l = self.list();
+        let theirs = |o: &Off| self.gone_card(&o.change).is_some_and(|c| c.what.person == *person);
+        let off: Vec<(&Hash, &Off)> = l.off.iter().filter(|(_, o)| theirs(o)).collect();
+        let Some(m) = l.members.get(person).filter(|_| off.len() > 1 && off.iter().any(|(_, o)| !o.moved)) else {
+            return vec![];
+        };
+        let mut moves: HashMap<Hash, Vec<(HashSet<Hash>, &Vec<Hash>)>> = HashMap::new();
+        let mut left: HashMap<Hash, Hash> = HashMap::new();
+        for (h, c, _) in self.all_gone().filter(|(_, c, g)| g.person == *person && g.made < 0 && c.by == g.device()) {
+            moves.entry(c.by).or_default().push((self.before(&c.after), &c.after));
+            left.insert(h, c.by);
+        }
+        // What each key went on with: the one that it added right before it took itself off, or after that. Any other is a
+        // device of its own that was linked there. Where the old key had the last place, the new one came in by itself once
+        // that was free.
+        let mut from: HashMap<Hash, (Hash, Hash)> = HashMap::new();
+        for (h, e) in &self.changes {
+            let c = &e.signed.change;
+            let Act::Device(d) = &c.act else { continue };
+            if d.what.person != *person {
+                continue;
+            }
+            if d.what.id() == c.by {
+                if let Some(k) = c.after.iter().find_map(|a| left.get(a)).filter(|k| **k != c.by) {
+                    from.insert(c.by, (*k, *h));
+                }
+            } else if let Some(all) = moves.get(&c.by)
+                && (all.iter().any(|(_, after)| after.contains(h)) || all.iter().all(|(known, _)| !known.contains(h)))
+            {
+                from.insert(d.what.id(), (c.by, *h));
+            }
+        }
+        // All the keys that led to one, each with the change that added it.
+        let line = |d: &Hash| {
+            let (mut line, mut at) = (vec![], *d);
+            while let Some((k, h)) = from.get(&at).filter(|(_, h)| !line.iter().any(|(_, x)| x == h)) {
+                line.push((*k, *h));
+                at = *k;
+            }
+            line
+        };
+        let gone: Vec<_> = off.iter().filter(|(_, o)| !o.moved).map(|(d, o)| (*d, line(d), o.change)).collect();
+        let back = |d: &&Hash| {
+            line(d).iter().any(|(k, h)| {
+                gone.iter().any(|(x, l, r)| {
+                    (*x == k || l.iter().any(|(x, y)| x == k && y != h)) && !self.before(&[*r]).contains(h)
+                })
+            })
+        };
+        m.devices.keys().filter(back).copied().collect()
+    }
+
     /// Devices of a person can take each other off while they don't reach each other. If both removals counted, the person
     /// would be left without any. So only the earlier one does, as if the other device had heard of it in time. These are
     /// the changes that don't count because of that. The date in the card decides, because it is the same in every room.
@@ -3947,6 +4003,126 @@ pub(crate) mod tests {
         assert_eq!(m.list().role(&o.id()), None);
         assert!(!act(&mut m, &o, 30, Act::Set(Setting::Name("mine".into()))));
         assert!(act(&mut m, &new, 30, Act::Set(Setting::Name("still mine".into()))));
+    }
+
+    /// An old copy of a device's files is put back after the device had gone on with a new key and was taken off.
+    #[test]
+    fn nobody_comes_back_with_an_old_key() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let [laptop, tablet, second, third, fourth] = [(); 5].map(|()| Pal::device(&a.master, &a.person));
+        let key = Key::from_seed(&a.master.identity());
+        let off = |d: &Pal, made| Act::DeviceGone {
+            card: Signed::new(&key, Use::Gone, DeviceGone::of(&d.card.what, made)),
+            last: None,
+        };
+        let add = |d: &Pal| Act::Device(Box::new(d.card.clone()));
+        let goes_on = |m: &mut Members, old: &Pal, new: &Pal, at| {
+            assert!(act(m, old, at, add(new)));
+            act(m, old, at, off(old, -at));
+        };
+        assert!(act(&mut m, &a, 11, add(&laptop)));
+        // It linked another one, which has nothing to do with this.
+        assert!(act(&mut m, &laptop, 12, add(&tablet)));
+        let old = m.clone();
+        goes_on(&mut m, &laptop, &second, 20);
+        assert!(m.came_back(&a.id()).is_empty());
+        let before = m.clone();
+
+        // Taken off, and only then back: with and without having heard that the key went on.
+        assert!(act(&mut m, &a, 30, off(&second, 30)));
+        for heard in [true, false] {
+            let (mut here, mut there) = (m.clone(), if heard { before.clone() } else { old.clone() });
+            goes_on(&mut there, &laptop, &third, 40);
+            merge(&mut here, &mut there);
+            for l in [&here, &there] {
+                assert_eq!(l.came_back(&a.id()), [third.dev()]);
+            }
+            // It goes on once more.
+            goes_on(&mut here, &third, &fourth, 50);
+            assert_eq!(here.came_back(&a.id()), [fourth.dev()]);
+            assert!(act(&mut here, &a, 60, off(&fourth, 60)));
+            assert!(here.came_back(&a.id()).is_empty());
+        }
+
+        // Or they only knew the old key when they took it off.
+        let mut there = before.clone();
+        let mut here = old.clone();
+        assert!(act(&mut here, &a, 30, off(&laptop, 30)));
+        merge(&mut here, &mut there);
+        for l in [&here, &there] {
+            assert!(l.list().device(&second.dev()).is_none() || l.came_back(&a.id()) == [second.dev()]);
+        }
+
+        // Whoever sees both and takes the old one off only tidies up. Nor does it matter when another device goes.
+        let (mut both, mut there) = (before.clone(), old.clone());
+        goes_on(&mut there, &laptop, &third, 40);
+        merge(&mut both, &mut there);
+        let mut other = both.clone();
+        assert!(act(&mut both, &a, 50, off(&second, 50)));
+        assert!(both.came_back(&a.id()).is_empty());
+        assert!(act(&mut other, &a, 50, off(&tablet, 50)));
+        assert!(other.came_back(&a.id()).is_empty());
+        let (mut apart, mut there) = (before.clone(), old.clone());
+        assert!(act(&mut apart, &a, 50, off(&tablet, 50)));
+        goes_on(&mut there, &laptop, &third, 50);
+        merge(&mut apart, &mut there);
+        assert!(apart.came_back(&a.id()).is_empty());
+    }
+
+    /// A computer that is set back to the same state at every start stays, also when another one is taken off in between. But
+    /// it is out once it was taken off itself, also where the last place was taken when it came back.
+    #[test]
+    fn a_computer_that_is_set_back_again_and_again_stays() {
+        let (o, a) = (Pal::new(), Pal::new());
+        let mut m = room(&o);
+        bring(&mut m, &o, &a, 10);
+        let [pc, tablet] = [(); 2].map(|()| Pal::device(&a.master, &a.person));
+        let key = Key::from_seed(&a.master.identity());
+        let off = |d: &Pal, made| Act::DeviceGone {
+            card: Signed::new(&key, Use::Gone, DeviceGone::of(&d.card.what, made)),
+            last: None,
+        };
+        let add = |d: &Pal| Act::Device(Box::new(d.card.clone()));
+        assert!(act(&mut m, &a, 11, add(&pc)));
+        assert!(act(&mut m, &a, 12, add(&tablet)));
+        let old = m.clone();
+        let mut last = None;
+        for i in 0..7 {
+            let (at, new) = (20 + i, Pal::device(&a.master, &a.person));
+            let mut there = old.clone();
+            assert!(act(&mut there, &pc, at, add(&new)));
+            act(&mut there, &pc, at, off(&pc, -at));
+            merge(&mut m, &mut there);
+            if i == 3 {
+                assert!(act(&mut m, &a, at, off(&tablet, at)));
+            }
+            assert!(m.came_back(&a.id()).is_empty(), "{i}");
+            assert!(m.list().device(&new.dev()).is_some(), "{i}");
+            last = Some(new);
+        }
+        // Its own new key takes those off that were left behind, which isn't the person's doing either.
+        let last = last.unwrap();
+        let first = m.list().members[&a.id()].devices.keys().find(|d| **d != last.dev() && **d != a.dev()).copied();
+        let card = m.list().members[&a.id()].devices[&first.unwrap()].clone();
+        let card = Signed::new(&key, Use::Gone, DeviceGone::of(&card, -40));
+        assert!(act(&mut m, &last, 40, Act::DeviceGone { card, last: None }));
+        assert!(m.came_back(&a.id()).is_empty());
+
+        // Now it is taken off, and then set back once more. There was no place for the new key until the old one had gone.
+        assert!(act(&mut m, &a, 50, off(&last, 50)));
+        let (mut there, new) = (old.clone(), Pal::device(&a.master, &a.person));
+        while there.list().members[&a.id()].devices.len() < 10 {
+            assert!(act(&mut there, &a, 51, add(&Pal::device(&a.master, &a.person))));
+        }
+        assert!(!act(&mut there, &pc, 52, add(&new)));
+        act(&mut there, &pc, 52, off(&pc, -52));
+        assert!(act(&mut there, &new, 53, add(&new)));
+        merge(&mut m, &mut there);
+        for l in [&m, &there] {
+            assert!(l.list().device(&new.dev()).is_none() || l.came_back(&a.id()).contains(&new.dev()));
+        }
     }
 
     #[test]
