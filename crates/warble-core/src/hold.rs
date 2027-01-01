@@ -585,8 +585,8 @@ impl Node {
             Some(p) => Lock::Passphrase(vault::lock(p, FILE, &key, Cost::STANDARD)?),
             None => Lock::Words(seal::seal(&s.backup, FILE, &key)),
         };
-        let temp = self.dir.join(format!("backup-{}.tmp", data_encoding::HEXLOWER.encode(&random::<8>())));
-        let other = Store::open(&temp, &key)?;
+        let temp = Temp::new(&self.dir, "backup");
+        let other = Store::open(&temp.0, &key)?;
         self.store.copy_to(&other)?;
         other.set("backup", &Backup { secrets: s, person: self.me.person.clone() })?;
         other.set(&format!("at {}", self.me.device.hex()), &self.here())?;
@@ -597,8 +597,8 @@ impl Node {
         drop(other);
         let out = self.out.clone();
         tokio::task::spawn_blocking(move || {
-            let r = write_backup(&path, &temp, &key, &lock);
-            let _ = std::fs::remove_file(&temp);
+            let r = write_backup(&path, &temp.0, &key, &lock);
+            drop(temp);
             if let Err(e) = &r {
                 tracing::warn!("the backup couldn't be written: {e}");
             }
@@ -718,8 +718,26 @@ pub fn asks_for_passphrase(path: &Path) -> Option<bool> {
     read().ok()
 }
 
-/// Writes a backup. When this is done, it is on the disk or the stick for good, and an older one of the same name was
-/// there until then.
+/// A copy of the database that only lasts as long as a backup is written or read, however that ends.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(dir: &Path, what: &str) -> Self {
+        Self(dir.join(format!("{what}-{}.tmp", data_encoding::HEXLOWER.encode(&random::<8>()))))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // SQLite has files of its own beside it while it is open, and they stay if it ends badly.
+        for more in ["", "-journal", "-wal", "-shm"] {
+            let mut path = self.0.clone().into_os_string();
+            path.push(more);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Removes the copies that a backup was made of or read from, if Warble was closed in the middle of it.
 pub fn sweep(dir: &Path) {
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -731,6 +749,8 @@ pub fn sweep(dir: &Path) {
     }
 }
 
+/// Writes a backup. When this is done, it is on the disk or the stick for good, and an older one of the same name was
+/// there until then.
 fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
     let half = path.with_extension("part");
     let write = || -> Res {
@@ -751,8 +771,9 @@ fn write_backup(path: &Path, db: &Path, key: &[u8; 32], lock: &Lock) -> Res {
 
 /// The database out of a backup file. The copy it is read from goes away with it.
 struct Opened {
-    store: Option<Store>,
-    temp: PathBuf,
+    /// It closes before its file goes away.
+    store: Store,
+    _temp: Temp,
 }
 
 impl Opened {
@@ -774,25 +795,16 @@ impl Opened {
             Lock::Words(b) => seal::open(&Master::from_words(secret)?.backup(), FILE, &b)?,
         };
         let key: [u8; 32] = key.try_into().map_err(|_| Fail::from("that is not a backup of Warble"))?;
-        let temp = dir.join(format!("restore-{}.tmp", data_encoding::HEXLOWER.encode(&random::<8>())));
-        let mut o = Self { store: None, temp };
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&o.temp)?);
+        let temp = Temp::new(dir, "restore");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&temp.0)?);
         warble_crypto::file::open(&key, f, &mut out)?;
         out.flush()?;
         drop(out);
-        o.store = Some(Store::open(&o.temp, &key)?);
-        Ok(o)
+        Ok(Self { store: Store::open(&temp.0, &key)?, _temp: temp })
     }
 
     fn store(&self) -> &Store {
-        self.store.as_ref().expect("it is there until the end")
-    }
-}
-
-impl Drop for Opened {
-    fn drop(&mut self) {
-        self.store = None;
-        let _ = std::fs::remove_file(&self.temp);
+        &self.store
     }
 }
 
@@ -858,4 +870,24 @@ fn take_over(store: &Store, old: &Store) -> Res {
     }
     account::keep(store, &Kept::lock(&b.secrets, None)?)?;
     a.save(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_stays_of_a_copy_that_fails() {
+        let dir = std::env::temp_dir().join(format!("warble-copy-{}", data_encoding::HEXLOWER.encode(&random::<8>())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let half = || -> Res {
+            let temp = Temp::new(&dir, "backup");
+            let _open = Store::open(&temp.0, &[7; 32])?;
+            assert!(temp.0.exists());
+            Err("the disk is full".into())
+        };
+        assert!(half().is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
