@@ -343,7 +343,7 @@ jobs:
             v=0.1.0-dev.4
             curl -sSfLo n.zip "https://github.com/pjs/warble/releases/download/v$v/io.github.pjs.warble.dev-$v-windows-arm64-full.nupkg"
             mkdir -p n target/release
-            unzip -q n.zip -d n
+            python -m zipfile -e n.zip n
             ls n/lib/app
             cp -R n/lib/app/. target/release/
             [ -e target/release/warble.exe ] || cp "$(find target/release -maxdepth 1 -iname 'warble*.exe' | head -1)" target/release/warble.exe
