@@ -956,6 +956,26 @@ fn several_invites_at_once() {
     assert!(!bob.rooms.contains_key(&attic), "he didn't want that one any more");
 }
 
+/// The keys of each room come right away, however many rooms someone waits for.
+#[test]
+fn let_in_to_two_rooms_at_once() {
+    common::log();
+    let [mut alice, mut carol, mut bob] = ["Alice", "Carol", "Bob"].map(Pc::person);
+    let b = bob.id();
+    let rooms = [alice.make_room("Lounge"), carol.make_room("Den")];
+    for (p, room) in [&mut alice, &mut carol].into_iter().zip(rooms) {
+        p.send(Cmd::Room { room, what: RoomSet::Approve(true) });
+        p.until("it is set", |p| p.rooms[&room].settings.approve);
+        let link = p.invite(room, false);
+        bob.send(Cmd::Join { link, name: None });
+        p.until("he asks", |p| p.rooms[&room].waiting.iter().any(|w| w.0 == b));
+    }
+    for (p, room) in [&alice, &carol].into_iter().zip(rooms) {
+        p.send(Cmd::LetIn { room, who: b, yes: true });
+        bob.until("he is in", |p| p.rooms.get(&room).is_some_and(|r| r.ready));
+    }
+}
+
 /// Versions before this one kept a single invite, in a place of its own.
 #[test]
 fn an_invite_from_an_older_version_goes_on() {

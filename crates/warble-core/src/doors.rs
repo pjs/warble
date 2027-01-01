@@ -501,8 +501,8 @@ pub struct Doors {
     pub parts_begun: u64,
     /// Who waits at a door here for the keys, by room and device.
     keys: HashMap<(Hash, Hash), AtDoor>,
-    /// The request that went along at the door of a room, and when.
-    request: Option<(Hash, Instant, Option<room::Request>)>,
+    /// The request that went along at the door of each room, until it is in there, and when.
+    asked: HashMap<Hash, (Instant, Option<room::Request>)>,
     /// The invites that someone came with whose version doesn't fit this one.
     other_versions: HashSet<Hash>,
     /// At the doors of a room that this person is in already.
@@ -1582,24 +1582,25 @@ impl Node {
         Ok(())
     }
 
-    /// Makes a request for the keys of a room that goes along at the door. Only one of them is on its way at a time, because
-    /// each answer is a change of the keys for everyone.
+    /// Makes a request for the keys of a room that goes along at the door. Only one of them is on its way to a room at a
+    /// time, because each answer is a change of the keys for everyone.
     fn request_keys(&mut self, room: &Hash) -> Option<Signed<Package>> {
-        let lately = self.doors.request.as_ref().is_some_and(|(r, at, _)| r == room && at.elapsed() < LATE);
+        let lately = self.doors.asked.get(room).is_some_and(|(at, _)| at.elapsed() < LATE);
         if lately || self.places.get(room).is_some_and(|p| p.room.is_in()) {
             return None;
         }
         let r = room::Request::new(&self.me, *room, self.now);
         let r = r.inspect_err(|e| debug!("the keys can't be asked for at the door: {e}")).ok()?;
         let package = r.package.clone();
-        self.doors.request = Some((*room, Instant::now(), Some(r)));
+        // Someone may have to let this person in first, so an answer can come much later.
+        self.doors.asked.retain(|_, (at, r)| r.is_some() || at.elapsed() < LATE);
+        self.doors.asked.insert(*room, (Instant::now(), Some(r)));
         Some(package)
     }
 
     /// The room is here now, so it can wait for the answer.
     fn asked_at_door(&mut self, room: &Hash) {
-        let mine = self.doors.request.as_mut().filter(|(r, ..)| r == room);
-        if let Some(r) = mine.and_then(|(.., r)| r.take())
+        if let Some(r) = self.doors.asked.get_mut(room).and_then(|(_, r)| r.take())
             && let Some(p) = self.places.get_mut(room)
         {
             p.room.asked_at_door(cx!(self), r);
