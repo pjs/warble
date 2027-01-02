@@ -262,9 +262,58 @@ class Test:
         sh("hdiutil", "attach", "-nobrowse", image)
         try:
             self.normal(case, Path("/Volumes/Second"))
+            # It clears up a little after its start.
+            until(lambda: not self.beside("Second"), 40)
+            self.say(case, "left beside the app", self.beside("Second"), not self.beside("Second"))
         finally:
             self.stop()
             sh("hdiutil", "detach", "-force", "/Volumes/Second")
+
+    def beside(self, volume):
+        return [f.name for f in Path("/Volumes", volume).glob(".warble-update*")]
+
+    def case_exfat(self, case):
+        """A disk as cameras and sticks have it, which can't swap two folders in one step. The installer is ended at many
+        moments, and a Warble that starts has to be there each time."""
+        old, new = self.versions[:2]
+        image = self.out / "stick.dmg"
+        sh("hdiutil", "create", "-size", "600m", "-fs", "ExFAT", "-volname", "STICK", "-ov", image)
+        print("     attach:", sh("hdiutil", "attach", "-nobrowse", image)[1].splitlines()[-1:], flush=True)
+        folder = Path("/Volumes/STICK")
+        try:
+            self.normal(case, folder)
+            until(lambda: not self.beside("STICK"), 40)
+            self.say(case, "left beside the app", self.beside("STICK"), not self.beside("STICK"))
+            for n in range(14):
+                self.clean(folder / f"{TITLE}.app")
+                for left in folder.glob(".warble-update*"):
+                    shutil.rmtree(left, ignore_errors=True)
+                app = self.put(old, folder)
+                self.offer(old, new)
+                self.open(app)
+                if not self.ready():
+                    self.say(case, f"try {n}", self.log().splitlines()[-5:], False)
+                    return
+                self.quit(app)
+                subprocess.Popen(["open", "-n", app])
+                until(lambda: running("UpdateMac"), 20, 0.005)
+                began = time.time()
+                time.sleep(n * 0.15)
+                for pid in running("UpdateMac"):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                after = round(time.time() - began, 2)
+                time.sleep(0.5)
+                there = self.version(app)
+                self.say(case, f"try {n}, ended after {after} s", f"{there}, beside it {self.beside('STICK')}", there in (old, new))
+                self.stop()
+                pid, out = self.open(app)
+                self.say(case, f"try {n}, the next start", out or self.version(app), bool(pid))
+        finally:
+            self.stop()
+            sh("hdiutil", "detach", "-force", folder)
 
     def case_from_image(self, case):
         """Opened inside the disk image, where nothing can be replaced."""
@@ -335,10 +384,15 @@ class Test:
         sh("sudo", "sysadminctl", "-addUser", "updatetester", "-password", "only-for-a-test", "-admin")
         sh("sudo", "chown", "-R", "updatetester:staff", app)
         try:
-            ok = self.update(case, app)
-            self.look(case, app, self.versions[1] if ok else self.versions[0])
-            self.shot(case)
+            self.offer(*self.versions[:2])
             pid, out = self.open(app)
+            self.say(case, "it starts", out or pid, bool(pid))
+            time.sleep(8)
+            kept = self.state().get("ready")
+            self.say(case, "no update is kept that can't be installed", kept, not kept)
+            self.quit(app)
+            pid, out = self.open(app)
+            self.say(case, "still the old one", self.version(app), self.version(app) == self.versions[0])
             self.say(case, "it still starts afterwards", out or pid, bool(pid))
             self.shot(f"{case}-again")
             self.say(case, "its log", self.log().splitlines()[-12:])

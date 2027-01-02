@@ -128,6 +128,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp -R own/.github/try warble/.github/
+          git -C warble apply .github/try/mac-repair.patch
           warble/.github/setup.sh
           dotnet tool install --global vpk --version 1.2.161
           DOTNET_ROOT=$(dotnet --list-runtimes | sed -nE 's|^Microsoft\.NETCore\.App .*\[(.*)/shared/.*|\1|p' | tail -1)
