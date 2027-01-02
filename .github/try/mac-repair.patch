@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/src/os/update.rs b/apps/desktop/src/os/update.rs
-index 784c1f6..533d604 100644
+index 784c1f6..df67c33 100644
 --- a/apps/desktop/src/os/update.rs
 +++ b/apps/desktop/src/os/update.rs
 @@ -821,7 +821,7 @@ fn around() -> Option<PathBuf> {
@@ -11,7 +11,7 @@ index 784c1f6..533d604 100644
      #[cfg(not(windows))]
      own.parent().map(Path::to_owned)
  }
-@@ -829,9 +829,145 @@ fn around() -> Option<PathBuf> {
+@@ -829,9 +829,181 @@ fn around() -> Option<PathBuf> {
  /// Whether this copy can be replaced where it is. If not, the installer would only find out once Warble has ended, and
  /// start the same version again.
  fn may_replace() -> bool {
@@ -56,7 +56,7 @@ index 784c1f6..533d604 100644
 +        Ok((r != 0).then(std::io::Error::last_os_error))
 +    };
 +    let r = tried();
-+    let _ = std::fs::remove_dir_all(&dir);
++    let _ = clear_own(&dir);
 +    match r {
 +        Ok(Some(e)) => {
 +            log::info!("nothing can be swapped on the disk of this copy: {e}");
@@ -97,7 +97,7 @@ index 784c1f6..533d604 100644
 +    use std::os::unix::fs::DirBuilderExt;
 +
 +    // An earlier try of this process may have left it.
-+    let _ = std::fs::remove_dir_all(dir);
++    let _ = clear_own(dir);
 +    std::fs::DirBuilder::new().mode(0o700).create(dir)
 +}
 +
@@ -120,9 +120,45 @@ index 784c1f6..533d604 100644
 +    let copy = to.join(name);
 +    let r = std::fs::copy(package, &copy).map_err(Into::into).and_then(|_| file.is(&copy));
 +    r.inspect_err(|_| {
-+        let _ = std::fs::remove_dir_all(&to);
++        let _ = clear_own(&to);
 +    })?;
 +    Ok(to)
++}
++
++/// Takes away one of the folders beside the app, if nothing is in it but what an update puts there. In a folder that
++/// several people use, somebody else can give another folder such a name. So it also only takes away what it knows, one by
++/// one, and the folder itself once it is empty.
++#[cfg(any(target_os = "macos", all(test, unix)))]
++fn clear_own(dir: &Path) -> std::io::Result<()> {
++    const UNPACKED: &str = "VelopackTemp";
++
++    let names = |of: &Path| -> std::io::Result<Vec<(String, bool)>> {
++        std::fs::read_dir(of)?
++            .map(|f| f.and_then(|f| Ok((f.file_name().to_string_lossy().into_owned(), f.file_type()?.is_dir()))))
++            .collect()
++    };
++    let package = format!("{}-", super::APP_ID);
++    let all = names(dir)?;
++    let mut known = all.iter().all(|(n, is_dir)| match n.as_str() {
++        UNPACKED => *is_dir,
++        // The last two are from looking whether two things can change places.
++        ".velopack_lock" | "a" | "b" => !is_dir,
++        n => !is_dir && n.starts_with(&package) && n.ends_with(".nupkg"),
++    });
++    let unpacked = dir.join(UNPACKED);
++    let parts = if known && unpacked.is_dir() { names(&unpacked)? } else { vec![] };
++    known &= parts.iter().all(|(n, is_dir)| *is_dir && n.starts_with("tmp_"));
++    if !known {
++        return Err(std::io::Error::other("there is something else in it"));
++    }
++    for (n, _) in &parts {
++        std::fs::remove_dir_all(unpacked.join(n))?;
++    }
++    for (n, is_dir) in &all {
++        let at = dir.join(n);
++        if *is_dir { std::fs::remove_dir(at)? } else { std::fs::remove_file(at)? }
++    }
++    std::fs::remove_dir(dir)
 +}
 +
 +/// Takes away the folders beside the app that this person's updates have left. One whose Warble still runs stays, and one
@@ -147,7 +183,7 @@ index 784c1f6..533d604 100644
 +            continue;
 +        }
 +        let Some(_held) = lock(&f.path()) else { continue };
-+        match std::fs::remove_dir_all(f.path()) {
++        match clear_own(&f.path()) {
 +            Ok(()) => log::info!("what an update had unpacked beside the app is gone"),
 +            Err(e) => log::info!("what was unpacked beside the app stays: {e}"),
 +        }
@@ -157,7 +193,7 @@ index 784c1f6..533d604 100644
  pub fn may_write(dir: &Path) -> bool {
      use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
  
-@@ -845,7 +981,11 @@ pub fn may_write(dir: &Path) -> bool {
+@@ -845,7 +1017,11 @@ pub fn may_write(dir: &Path) -> bool {
  
  /// Whether there is too little space to unpack this package and to put the new version beside the old one.
  fn is_full(package: &Path) -> bool {
@@ -170,7 +206,7 @@ index 784c1f6..533d604 100644
      package.parent().is_some_and(|p| lacks(p, need))
  }
  
-@@ -893,6 +1033,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
+@@ -893,6 +1069,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
  #[cfg(not(target_os = "linux"))]
  fn sweep() {
      let Ok(here) = auto_locate_app_manifest(LocationContext::FromCurrentExe) else { return };
@@ -182,7 +218,7 @@ index 784c1f6..533d604 100644
      let left =
          |to: PathBuf| std::fs::read_dir(to).into_iter().flatten().flatten().filter(is_unpacked).collect::<Vec<_>>();
      let to = here.get_packages_dir().join("VelopackTemp");
-@@ -1415,18 +1560,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
+@@ -1415,18 +1596,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
      Ok(())
  }
  
@@ -211,7 +247,7 @@ index 784c1f6..533d604 100644
 +    };
 +    hand_to_installer(Some(place), dir, &l.version, name, args).inspect_err(|_| {
 +        if apart {
-+            let _ = std::fs::remove_dir_all(&to);
++            let _ = clear_own(&to);
 +        }
 +    })
 +}
@@ -240,7 +276,7 @@ index 784c1f6..533d604 100644
      #[cfg(target_os = "macos")]
      super::secret::hand_over(dir, &asset.Version);
      let r = m.wait_exit_then_apply_updates(&asset, true, true, args);
-@@ -1447,6 +1628,58 @@ mod tests {
+@@ -1447,6 +1664,72 @@ mod tests {
          assert!(!s.name.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()), "{s:?}");
      }
  
@@ -253,7 +289,7 @@ index 784c1f6..533d604 100644
 +        let t = std::env::temp_dir().join(format!("warble-beside-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&t);
 +        std::fs::create_dir(&t).unwrap();
-+        let (app, package) = (t.join("Warble.app"), t.join("new.nupkg"));
++        let (app, package) = (t.join("Warble.app"), t.join(format!("{}-new.nupkg", super::super::APP_ID)));
 +        std::fs::create_dir(&app).unwrap();
 +        std::fs::write(&package, "new").unwrap();
 +        let other = File { sha256: "0".repeat(64) };
@@ -262,7 +298,7 @@ index 784c1f6..533d604 100644
 +        assert!(bring_beside(&app, &package, &other).is_err());
 +        assert_eq!(std::fs::read_dir(&t).unwrap().count(), 2, "a package that isn't right stays there");
 +        let to = bring_beside(&app, &package, &file).unwrap();
-+        assert_eq!(std::fs::read(to.join("new.nupkg")).unwrap(), b"new");
++        assert_eq!(std::fs::read(to.join(package.file_name().unwrap())).unwrap(), b"new");
 +        assert_eq!(std::fs::metadata(&to).unwrap().mode() & 0o777, 0o700);
 +        // A second try isn't stopped by what the first one left.
 +        assert_eq!(bring_beside(&app, &package, &file).unwrap(), to);
@@ -282,6 +318,20 @@ index 784c1f6..533d604 100644
 +        }
 +        clear_beside(&app, |_| None::<()>);
 +        assert!(old.exists(), "an installer is at work there");
++
++        // Somebody else may have given another folder of this person such a name.
++        let bundle = old.join("VelopackTemp/tmp_1/Warble.app");
++        std::fs::create_dir_all(&bundle).unwrap();
++        for n in [".velopack_lock", "VelopackTemp/tmp_1/Warble.app/main"] {
++            std::fs::write(old.join(n), "").unwrap();
++        }
++        std::fs::copy(&package, old.join(package.file_name().unwrap())).unwrap();
++        for n in ["letter.txt", "other.nupkg", "VelopackTemp/photos", "VelopackTemp/letter"] {
++            std::fs::write(old.join(n), "mine").unwrap();
++            clear_beside(&app, |_| Some(()));
++            assert!(old.join(n).exists() && bundle.join("main").exists(), "{n} isn't from an update");
++            std::fs::remove_file(old.join(n)).unwrap();
++        }
 +        clear_beside(&app, |_| Some(()));
 +        assert!(!old.exists());
 +        assert!(stays.iter().chain([&to, &app, &package]).all(|p| p.exists()));

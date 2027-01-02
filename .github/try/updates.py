@@ -395,6 +395,45 @@ class Test:
             self.stop()
             sh("sudo", "sysadminctl", "-deleteUser", "updatetester")
 
+    def case_cut_off_apart(self, case):
+        """The installer is ended while it works on a second disk. What it leaves beside the app goes at the next start."""
+        image = self.out / "cut.dmg"
+        sh("hdiutil", "create", "-size", "900m", "-fs", "APFS", "-volname", "Cut", "-ov", image)
+        sh("hdiutil", "attach", "-nobrowse", image)
+        folder, (old, new) = Path("/Volumes/Cut"), self.versions[:2]
+        try:
+            for n in range(6):
+                self.clean(folder / f"{TITLE}.app")
+                app = self.put(old, folder)
+                self.offer(old, new)
+                self.open(app)
+                if not self.ready():
+                    self.say(case, f"try {n}", self.log().splitlines()[-5:], False)
+                    return
+                self.quit(app)
+                subprocess.Popen(["open", "-n", app])
+                until(lambda: running("UpdateMac"), 20, 0.005)
+                time.sleep(n * 0.07)
+                for pid in running("UpdateMac"):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                time.sleep(0.5)
+                there, whole = self.version(app), sh("codesign", "--verify", "--deep", "--strict", app)[0] == 0
+                left = [str(p.relative_to(folder)) for d in folder.glob(".warble-update*") for p in [d, *d.glob("*"), *d.glob("*/*")]]
+                self.say(case, f"try {n}, ended after {n * 0.07:.2f} s", f"{there}, beside it {left}", whole and there in (old, new))
+                self.stop()
+                # No further update is to come in between.
+                self.offer(there or old)
+                pid, out = self.open(app)
+                self.say(case, f"try {n}, the next start", out or self.version(app), bool(pid))
+                until(lambda: not self.beside("Cut"), 30)
+                self.say(case, f"try {n}, left beside the app", self.beside("Cut"), not self.beside("Cut"))
+        finally:
+            self.stop()
+            sh("hdiutil", "detach", "-force", folder)
+
     def case_link(self, case):
         """Started through a link on another disk. The app itself has to be replaced, and the link has to stay one."""
         image = self.out / "linked.dmg"
