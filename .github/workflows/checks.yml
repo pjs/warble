@@ -51,6 +51,7 @@ jobs:
           python3 .github/pictures/make.py --check
           python3 .github/links.py
           python3 website/build.py "$RUNNER_TEMP/website"
+          python3 website/build.py "$RUNNER_TEMP/early" --early
 
   libraries:
     name: Licenses and known holes
