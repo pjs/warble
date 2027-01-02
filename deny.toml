@@ -33,6 +33,11 @@ ignore = [
   { id = "RUSTSEC-2026-0546", reason = "Velopack only opens packages that are signed" },
   { id = "RUSTSEC-2026-0547", reason = "Velopack only opens packages that are signed" },
   { id = "RUSTSEC-2026-0548", reason = "Velopack only opens packages that are signed" },
+  # zbus can deadlock when a service adds, removes or looks up its objects while it answers a call. Two libraries offer
+  # services here: AccessKit adds and removes its objects from a task of its own, and ksni, for the tray, never changes its
+  # objects once they are there. Since January 1, 2027: the fixed versions, 5.19.3 and 6.12.0, came out on December 31 and
+  # wait out their week. Update both on January 8 or later, here and in fuzz/Cargo.lock, and drop this.
+  { id = "RUSTSEC-2026-0752", reason = "No D-Bus service in Warble changes its objects while it answers a call" },
 ]
 
 [bans]
