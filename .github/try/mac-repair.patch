@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/src/os/update.rs b/apps/desktop/src/os/update.rs
-index 784c1f6..b31b4aa 100644
+index 784c1f6..533d604 100644
 --- a/apps/desktop/src/os/update.rs
 +++ b/apps/desktop/src/os/update.rs
 @@ -821,7 +821,7 @@ fn around() -> Option<PathBuf> {
@@ -11,7 +11,7 @@ index 784c1f6..b31b4aa 100644
      #[cfg(not(windows))]
      own.parent().map(Path::to_owned)
  }
-@@ -829,9 +829,135 @@ fn around() -> Option<PathBuf> {
+@@ -829,9 +829,145 @@ fn around() -> Option<PathBuf> {
  /// Whether this copy can be replaced where it is. If not, the installer would only find out once Warble has ended, and
  /// start the same version again.
  fn may_replace() -> bool {
@@ -68,6 +68,16 @@ index 784c1f6..b31b4aa 100644
 +            true
 +        }
 +    }
++}
++
++/// Whether this person may change what is in this folder. It asks the system and writes nothing.
++#[cfg(any(target_os = "macos", all(test, unix)))]
++fn may_change(dir: &Path) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++
++    // SAFETY: the path ends with a zero and lives until the call is over.
++    std::ffi::CString::new(dir.as_os_str().as_bytes())
++        .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
 +}
 +
 +/// How the names of this app's folders beside it begin. The number of the process is at the end.
@@ -147,7 +157,7 @@ index 784c1f6..b31b4aa 100644
  pub fn may_write(dir: &Path) -> bool {
      use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
  
-@@ -845,7 +971,11 @@ pub fn may_write(dir: &Path) -> bool {
+@@ -845,7 +981,11 @@ pub fn may_write(dir: &Path) -> bool {
  
  /// Whether there is too little space to unpack this package and to put the new version beside the old one.
  fn is_full(package: &Path) -> bool {
@@ -160,7 +170,7 @@ index 784c1f6..b31b4aa 100644
      package.parent().is_some_and(|p| lacks(p, need))
  }
  
-@@ -893,6 +1023,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
+@@ -893,6 +1033,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
  #[cfg(not(target_os = "linux"))]
  fn sweep() {
      let Ok(here) = auto_locate_app_manifest(LocationContext::FromCurrentExe) else { return };
@@ -172,7 +182,7 @@ index 784c1f6..b31b4aa 100644
      let left =
          |to: PathBuf| std::fs::read_dir(to).into_iter().flatten().flatten().filter(is_unpacked).collect::<Vec<_>>();
      let to = here.get_packages_dir().join("VelopackTemp");
-@@ -1415,18 +1550,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
+@@ -1415,18 +1560,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
      Ok(())
  }
  
@@ -230,7 +240,7 @@ index 784c1f6..b31b4aa 100644
      #[cfg(target_os = "macos")]
      super::secret::hand_over(dir, &asset.Version);
      let r = m.wait_exit_then_apply_updates(&asset, true, true, args);
-@@ -1447,6 +1618,58 @@ mod tests {
+@@ -1447,6 +1628,58 @@ mod tests {
          assert!(!s.name.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()), "{s:?}");
      }
  
