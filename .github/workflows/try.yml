@@ -167,7 +167,8 @@ jobs:
           bad=0
           if [ $SHORT = true ]; then
             cases="keychain_and_permissions cut_off quarantined"
-            [ $EVERY = false ] || cases=""
+            # The third line names them, and without that it is all of them.
+            [ $EVERY = false ] || cases=$(sed -n 3p .github/try/go)
             python3 .github/try/updates.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/found" $cases || bad=1
             .github/try/show.sh "$RUNNER_TEMP/found"
             exit $bad

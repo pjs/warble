@@ -130,6 +130,8 @@ class Test:
         sh("sudo", "rm", "-rf", folder / f"{TITLE}.app")
         assert (r := sh("sudo", "ditto", Path(at, f"{TITLE}.app"), folder / f"{TITLE}.app"))[0] == 0, r
         sh("sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", folder / f"{TITLE}.app")
+        if folder.is_relative_to(HOME):
+            sh("sudo", "chown", f"{os.getuid()}:{os.getgid()}", folder)
         sh("hdiutil", "detach", "-force", at)
         return folder / f"{TITLE}.app"
 
@@ -229,6 +231,11 @@ class Test:
         time.sleep(3)
         if not ok:
             self.shot(f"{case}-after")
+            self.say(case, "asks for a password", list(running("osascript").values()) + list(running("SecurityAgent.bundle").values()))
+            self.say(case, "everything of it that runs", list(running("pdate").values()))
+            log = HOME / f"Library/Logs/velopack_{ID}.log"
+            for line in log.read_text().splitlines()[-45:] if log.exists() else []:
+                print("      installer:", line, flush=True)
         return bool(ok)
 
     # ---- the cases ----
@@ -333,6 +340,8 @@ class Test:
             self.shot(case)
             pid, out = self.open(app)
             self.say(case, "it still starts afterwards", out or pid, bool(pid))
+            self.shot(f"{case}-again")
+            self.say(case, "its log", self.log().splitlines()[-12:])
         finally:
             self.stop()
             sh("sudo", "sysadminctl", "-deleteUser", "updatetester")
@@ -360,7 +369,10 @@ class Test:
             # It is done after about half a second.
             time.sleep(n * 0.035)
             for pid in running("UpdateMac"):
-                os.kill(pid, signal.SIGKILL)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             after = round(time.time() - began, 2)
             time.sleep(0.5)
             there, whole = self.version(app), sh("codesign", "--verify", "--deep", "--strict", app)[0] == 0
