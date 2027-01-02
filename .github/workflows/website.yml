@@ -29,7 +29,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 website/build.py site
+      - name: Build the pages
+        run: |
+          # Before the first version is out, its downloads don't exist.
+          tags=$(git ls-remote --tags origin 'refs/tags/v*.*.*')
+          if grep -v -- -dev <<<"$tags" | grep -q .; then early=(); else early=(--early); fi
+          python3 website/build.py site "${early[@]}"
       - name: What is offered to whom
         run: |
           news=site/updates/stable.txt

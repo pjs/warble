@@ -30,7 +30,7 @@
 
       <h2>What your friends get</h2>
       <ul>
-        <li><b>What you say, write and share.</b> It is encrypted on your PC and only the people in that room or chat can open it. Everyone in a room keeps its history on their own PC. When you delete a message, Warble removes it on every PC that is online, and on the others once they are back. It can’t take back what somebody saved.</li>
+        <li><b>What you say, write and share.</b> It is encrypted on your PC and only the people in that room or chat can open it. Everyone in a room keeps its history on their own PC. When you delete a message, Warble removes it on every PC that is online, and on the others once they are back. It can’t take back what somebody saved. Pictures and videos go out without the place and time they were taken, or anything else the camera wrote into the file.</li>
         <li><b>Your profile.</b> The name, picture and status you choose, whether you’re online, and which devices are yours.</li>
         <li><b>Your IP address.</b> PCs connect to each other directly, so the people in your rooms and the friends you message can see it. An IP address shows roughly where you are and which internet provider you use.</li>
         <li><b>A locked copy of your list of rooms and friends.</b> A few friends’ PCs hold it for you, so that you can come back after losing yours. Only your own devices and your recovery code open it. Your friends can’t read it.</li>
@@ -41,18 +41,18 @@
         <li><b>Room invites</b> hold the room’s name, your name and your IP address, so send them only to people you trust. If a room has turned relays off, an invite can also show the IP addresses of others in the room, and Warble says so before you copy it.</li>
         <li><b>Your own link</b>, for messages, holds your name. It doesn’t show your IP address as long as a relay can be reached.</li>
         <li>Whoever has one of these links can tell when a PC that answers it is online. An invite stops working when it expires or when you turn it off, and you can replace your own link at any time.</li>
-        <li><b>Opening a link</b> loads a page from GitHub, which sees the visitor’s IP address. The invite itself is in the part after the <code>#</code>, which browsers don’t send. The page reads it on your own computer, stores nothing and takes it out of the address bar.</li>
+        <li><b>Opening a link</b> loads a page from GitHub, which sees the visitor’s IP address. The invite itself is in the part after the <code>#</code>, which browsers don’t send. The page reads it on your own computer and takes it out of the address bar. It stays in that tab, so that you can reload the page. Your browser may also keep the whole link in its list of visited pages, and if you sync that list, it goes along. An invite stops working when it expires or when someone turns it off.</li>
       </ul>
 
       <h2>People who once knew your device</h2>
-      <p>Every device has an address key that others use to find it. Someone who left one of your rooms, or whom you blocked, still knows it and can look up your device’s IP address. <b>Settings</b>, <b>Connection</b> has a button that changes the key. Only people you still share a room or chat with learn the new one.</p>
+      <p>Every device has an address key that others use to find it. Your device’s IP address can only be looked up by people you share a room or chat with. Someone who left all of them, or whom you blocked, can’t look it up any more, unless they have an invite of yours that still works. They still know the last one they saw, and can at times tell that your device is online. <b>Settings</b>, <b>Devices</b> has a button that changes the key, which ends that, too. Only people you still share a room or chat with learn the new one.</p>
 
       <h2>Services that help PCs find each other</h2>
       <p>These are run by others. None of them sees what you say or send, or who you are in Warble.</p>
       <ul>
-        <li><b>Your own network.</b> Warble announces that it is there, so that PCs in one home find each other without the internet. The name it uses changes every day, and only people you share a room or chat with recognize it.</li>
-        <li><b>Address lookup.</b> Your PC publishes its current address under its address key in the BitTorrent network’s public directory. While it uses a relay, it also publishes which one in a directory run by <a href="https://n0.computer">n0</a>, the makers of the networking software in Warble. Looking you up takes your address key. The computers that hold these records see your IP address.</li>
-        <li><b>Relays.</b> When two PCs can’t reach each other and no friend can pass their data on, it goes through a public relay run by n0. A relay sees the IP addresses of both, when they talk and how much, but everything it passes on is encrypted. Screen shares and large files never go through public relays. Your PC stays connected to one while nobody could reach you otherwise, while your own link works, and until your invites expire. The admins of a room can turn public relays off or name a relay of their own.</li>
+        <li><b>Your own network.</b> Warble announces that it is there, so that PCs in one home find each other without the internet. The name it uses changes every day, and only people you share a room or chat with recognize it, or once did. For the ones who no longer do, that ends when you change your device’s address key.</li>
+        <li><b>Address lookup.</b> Your PC publishes its current address in the BitTorrent network’s public directory, once for each friend’s device that it isn’t connected to. Each of these records is encrypted, and only that friend can find and read it, under a name that changes every day. An invite has a record like that while it works, which only people who have the invite can find. While your PC uses a public relay, or one that a room’s admins named, it also publishes which one, under its address key, in a directory run by <a href="https://n0.computer">n0</a>, the makers of the networking software in Warble. Your own link is listed there, too. The computers that hold these records see your IP address. When you open a room invite or link a device, your PC leaves its address in that public directory, too, so that the other PC can call yours when your routers let nobody in. The same goes for someone’s own link if it has their address in it. Only the PCs that the invite or link leads to can read it, not others who have the same one.</li>
+        <li><b>Relays.</b> When two PCs can’t reach each other and no friend can pass their data on, it goes through a public relay run by n0. When you open an invite or someone’s own link, your PC asks one right away, so that you don’t have to wait. A relay sees the IP addresses of both, when they talk and how much, but everything it passes on is encrypted. Screen shares and large files never go through public relays. Your PC stays connected to one while nobody could reach you otherwise, while your own link works, and until your invites expire. The admins of a room can turn public relays off or name a relay of their own. If their own is down, public ones step in, unless they are turned off.</li>
       </ul>
 
       <h2>Other sites</h2>
@@ -63,7 +63,7 @@
       </ul>
 
       <h2>What stays on your PC</h2>
-      <p>Your messages, files and settings are kept in an encrypted database, and the key to it is in your system’s password store. If you make a backup, it is locked with a password that you choose.</p>
+      <p>Your messages, files and settings are kept in an encrypted database, and the key to it is in your system’s password store. If you make a backup, it is locked with your recovery code or a passphrase that you choose.</p>
       <p>A bot of yours sees the messages in the rooms you put it in, on the computer where it runs. Bots of other people see them on theirs, and every bot shows whose it is.</p>
       <p>If Warble crashes, nothing is sent. If you report a problem on GitHub, what you write there is public.</p>
 
