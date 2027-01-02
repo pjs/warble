@@ -190,7 +190,8 @@ foreach ($side in 'bottom', 'top', 'left') {
         Stop-It $p
         $p = Start-It
         $at = [Screen]::Window($p.Id); $k = [Screen]::Work()
-        $fits = $at[0] -ge $k[0] -and $at[1] -ge $k[1] -and $at[2] -le $k[2] -and $at[3] -le $k[3]
+        # To the side, Warble leaves up to 12 points outside as they are. That is 18 pixels here, at 150 %.
+        $fits = $at[0] -ge $k[0] - 18 -and $at[1] -ge $k[1] -and $at[2] -le $k[2] + 18 -and $at[3] -le $k[3]
         $same = -not (0..3 | Where-Object { [Math]::Abs($at[$_] - $was[$_]) -gt 2 })
         $good = if ($q[5]) { $same } else { $fits }
         if (-not $good) { $bad++ }
