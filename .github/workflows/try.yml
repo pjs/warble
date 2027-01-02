@@ -142,8 +142,7 @@ jobs:
           python3 .github/try/prepare.py "$RUNNER_TEMP/keys"
           # Once without a certificate, as Warble is now, and once with one made here that stays the same.
           stable=$(python3 .github/try/signing.py identity stable)
-          for v in 0.1.1 0.1.2; do
-            for kind in builds signed; do
+          for v in 0.1.1 0.1.2 0.1.3; do            for kind in builds signed; do
               if [ $kind = signed ] && [ $SHORT = true ]; then continue; fi
               export TRY_IDENTITY=-
               [ $kind = builds ] || TRY_IDENTITY=$stable

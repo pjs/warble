@@ -1,23 +1,61 @@
 diff --git a/apps/desktop/src/os/update.rs b/apps/desktop/src/os/update.rs
-index 784c1f6..9252bdb 100644
+index 784c1f6..8b87dae 100644
 --- a/apps/desktop/src/os/update.rs
 +++ b/apps/desktop/src/os/update.rs
-@@ -829,9 +829,89 @@ fn around() -> Option<PathBuf> {
+@@ -821,7 +821,7 @@ fn around() -> Option<PathBuf> {
+     #[cfg(target_os = "linux")]
+     let own = l.get_appimage_path();
+     #[cfg(target_os = "macos")]
+-    let own = l.get_root_dir();
++    let own = real(&l.get_root_dir());
+     #[cfg(not(windows))]
+     own.parent().map(Path::to_owned)
+ }
+@@ -829,9 +829,137 @@ fn around() -> Option<PathBuf> {
  /// Whether this copy can be replaced where it is. If not, the installer would only find out once Warble has ended, and
  /// start the same version again.
  fn may_replace() -> bool {
 +    // Someone else may have installed it, and a probe inside of it would break its signature.
 +    #[cfg(target_os = "macos")]
-+    if own().is_some_and(|app| !may_change(&app)) {
-+        return false;
++    if let Ok(l) = auto_locate_app_manifest(LocationContext::FromCurrentExe) {
++        let (app, packages) = (real(&l.get_root_dir()), l.get_packages_dir());
++        // Before the first download there is no folder for it yet.
++        let packages = packages.ancestors().find(|p| p.exists());
++        if !may_change(&app) || (packages.is_some_and(|p| are_apart(&app, p)) && !can_swap(&app)) {
++            return false;
++        }
 +    }
      around().is_none_or(|p| may_write(&p))
  }
  
-+/// The `.app` that runs.
++/// Where the app itself is, if it was opened through a link.
 +#[cfg(target_os = "macos")]
-+fn own() -> Option<PathBuf> {
-+    Some(auto_locate_app_manifest(LocationContext::FromCurrentExe).ok()?.get_root_dir())
++fn real(app: &Path) -> PathBuf {
++    app.canonicalize().unwrap_or_else(|_| app.to_owned())
++}
++
++/// Whether two things can change places in one step on the disk of the app. Disks as sticks and cameras have them can't do
++/// that. There the installer would first move the old version away, and if it was ended then, there would be no Warble.
++#[cfg(target_os = "macos")]
++fn can_swap(app: &Path) -> bool {
++    use std::os::unix::ffi::OsStrExt;
++
++    let dir = own_folder(app, TRY);
++    let name = |n: &str| std::ffi::CString::new(dir.join(n).as_os_str().as_bytes());
++    let tried = || -> Res {
++        make_own(&dir)?;
++        std::fs::write(dir.join("a"), "a")?;
++        std::fs::write(dir.join("b"), "b")?;
++        let (a, b) = (name("a")?, name("b")?);
++        // SAFETY: both end with a zero and live until the call is over.
++        if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
++            return Err(std::io::Error::last_os_error().into());
++        }
++        Ok(())
++    };
++    let r = tried().inspect_err(|e| log::info!("nothing can be swapped on the disk of this copy: {e}"));
++    let _ = std::fs::remove_dir_all(&dir);
++    r.is_ok()
 +}
 +
 +/// Whether this person may change what is in this folder. It asks the system and writes nothing.
@@ -30,9 +68,30 @@ index 784c1f6..9252bdb 100644
 +        .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
 +}
 +
-+/// What a folder beside the app is called in which an update is unpacked. The number of the process follows.
++/// Stands in the name of a folder beside the app that is only there for a moment.
 +#[cfg(any(target_os = "macos", all(test, unix)))]
-+const BESIDE: &str = ".warble-update-";
++const TRY: &str = "try-";
++
++/// How the names of this app's folders beside it begin. The number of the process is at the end.
++#[cfg(any(target_os = "macos", all(test, unix)))]
++fn beside_name() -> String {
++    format!(".warble-update-{}-", super::APP_ID)
++}
++
++#[cfg(any(target_os = "macos", all(test, unix)))]
++fn own_folder(app: &Path, what: &str) -> PathBuf {
++    app.with_file_name(format!("{}{what}{}", beside_name(), std::process::id()))
++}
++
++/// Makes an empty folder that nobody else can open. It fails if somebody else has one of this name.
++#[cfg(any(target_os = "macos", all(test, unix)))]
++fn make_own(dir: &Path) -> std::io::Result<()> {
++    use std::os::unix::fs::DirBuilderExt;
++
++    // An earlier try of this process may have left it.
++    let _ = std::fs::remove_dir_all(dir);
++    std::fs::DirBuilder::new().mode(0o700).create(dir)
++}
 +
 +/// Whether these two are on different disks. The installer can only move the new version from one place to another on the
 +/// same one.
@@ -47,13 +106,9 @@ index 784c1f6..9252bdb 100644
 +/// Copies the package into a folder of its own beside the app, which nobody else can open, and checks it there once more.
 +#[cfg(any(target_os = "macos", all(test, unix)))]
 +fn bring_beside(app: &Path, package: &Path, file: &File) -> Res<PathBuf> {
-+    use std::os::unix::fs::DirBuilderExt;
-+
 +    let name = package.file_name().ok_or("the package has no name")?;
-+    let to = app.with_file_name(format!("{BESIDE}{}", std::process::id()));
-+    // An earlier try of this process may have left it. If it is somebody else's, making it fails.
-+    let _ = std::fs::remove_dir_all(&to);
-+    std::fs::DirBuilder::new().mode(0o700).create(&to)?;
++    let to = own_folder(app, "");
++    make_own(&to)?;
 +    let copy = to.join(name);
 +    let r = std::fs::copy(package, &copy).map_err(Into::into).and_then(|_| file.is(&copy));
 +    r.inspect_err(|_| {
@@ -63,25 +118,27 @@ index 784c1f6..9252bdb 100644
 +}
 +
 +/// Takes away the folders beside the app that this person's updates have left. One whose Warble still runs stays, and one
-+/// where an installer is at work.
++/// where an installer is at work, which is when there is no lock. That is held until the folder is gone.
 +#[cfg(any(target_os = "macos", all(test, unix)))]
-+fn clear_beside(app: &Path, is_free: &dyn Fn(&Path) -> bool) {
++fn clear_beside<L>(app: &Path, lock: impl Fn(&Path) -> Option<L>) {
 +    use std::os::unix::fs::MetadataExt;
 +
++    let start = beside_name();
 +    let here = app.parent().and_then(|p| std::fs::read_dir(p).ok());
 +    for f in here.into_iter().flatten().flatten() {
 +        let name = f.file_name();
-+        let Some(of) = name.to_str().and_then(|n| n.strip_prefix(BESIDE)).and_then(|n| n.parse::<libc::pid_t>().ok())
-+        else {
-+            continue;
-+        };
++        let of = name.to_str().and_then(|n| n.strip_prefix(&start)).map(|n| n.strip_prefix(TRY).unwrap_or(n));
++        let Some(of) = of.and_then(|n| n.parse::<libc::pid_t>().ok()).filter(|n| *n > 0) else { continue };
 +        // SAFETY: these take no pointers, and signal 0 only asks whether the process is there.
-+        let (me, runs) = unsafe { (libc::getuid(), of > 0 && libc::kill(of, 0) == 0) };
++        let (me, asked) = unsafe { (libc::getuid(), libc::kill(of, 0)) };
++        // One of somebody else may not be asked, but it runs.
++        let runs = asked == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
 +        // This doesn't follow a link.
 +        let mine = f.metadata().is_ok_and(|m| m.is_dir() && m.uid() == me);
-+        if !mine || runs || !is_free(&f.path()) {
++        if !mine || runs {
 +            continue;
 +        }
++        let Some(_held) = lock(&f.path()) else { continue };
 +        match std::fs::remove_dir_all(f.path()) {
 +            Ok(()) => log::info!("what an update had unpacked beside the app is gone"),
 +            Err(e) => log::info!("what was unpacked beside the app stays: {e}"),
@@ -92,7 +149,7 @@ index 784c1f6..9252bdb 100644
  pub fn may_write(dir: &Path) -> bool {
      use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
  
-@@ -845,7 +925,11 @@ pub fn may_write(dir: &Path) -> bool {
+@@ -845,7 +973,11 @@ pub fn may_write(dir: &Path) -> bool {
  
  /// Whether there is too little space to unpack this package and to put the new version beside the old one.
  fn is_full(package: &Path) -> bool {
@@ -100,24 +157,24 @@ index 784c1f6..9252bdb 100644
 +    let times = 3;
 +    // The package itself is copied to the other disk, too.
 +    #[cfg(target_os = "macos")]
-+    let times = if own().is_some_and(|app| are_apart(&app, package)) { 4 } else { times };
++    let times = if around().is_some_and(|p| are_apart(&p, package)) { 4 } else { times };
 +    let need = std::fs::metadata(package).map_or(0, |m| m.len() * times);
      package.parent().is_some_and(|p| lacks(p, need))
  }
  
-@@ -893,6 +977,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
+@@ -893,6 +1025,11 @@ fn tidy(dir: &Path, ready: Option<&List>, keep: Keep) {
  #[cfg(not(target_os = "linux"))]
  fn sweep() {
      let Ok(here) = auto_locate_app_manifest(LocationContext::FromCurrentExe) else { return };
 +    #[cfg(target_os = "macos")]
-+    clear_beside(&here.get_root_dir(), &|dir| {
++    clear_beside(&real(&here.get_root_dir()), |dir| {
 +        let of = LocationContext::FromSpecifiedRootDir(here.get_root_dir(), Some(dir.to_owned()));
-+        auto_locate_app_manifest(of).is_ok_and(|l| l.try_get_exclusive_lock().is_ok())
++        auto_locate_app_manifest(of).ok()?.try_get_exclusive_lock().ok()
 +    });
      let left =
          |to: PathBuf| std::fs::read_dir(to).into_iter().flatten().flatten().filter(is_unpacked).collect::<Vec<_>>();
      let to = here.get_packages_dir().join("VelopackTemp");
-@@ -1415,18 +1504,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
+@@ -1415,18 +1552,54 @@ fn swap(package: &Path, files: &[File], version: &Version, to: &Path, runs: bool
      Ok(())
  }
  
@@ -130,24 +187,24 @@ index 784c1f6..9252bdb 100644
 +#[cfg(target_os = "macos")]
 +fn apply(dir: &Path, l: &List, (name, package): (&str, &Path), args: &[String], _: (bool, bool)) -> Res {
 +    let here = auto_locate_app_manifest(LocationContext::FromCurrentExe)?;
-+    let app = here.get_root_dir();
-+    if !are_apart(&app, package) {
-+        return hand_to_installer(None, dir, &l.version, name, args);
-+    }
-+    let bin = here.get_current_bin_dir();
++    let app = real(&here.get_root_dir());
++    let bin = app.join("Contents/MacOS");
 +    let manifest = [bin.join("sq.version"), app.join("Contents/Resources/sq.version")];
 +    let manifest = manifest.into_iter().find(|p| p.exists()).ok_or("this copy has no manifest")?;
-+    let to = bring_beside(&app, package, whole(dir, l)?.1)?;
++    let apart = are_apart(&app, package);
++    let to = if apart { bring_beside(&app, package, whole(dir, l)?.1)? } else { here.get_packages_dir() };
 +    let place = VelopackLocatorConfig {
 +        RootAppDir: app,
-+        UpdateExePath: here.get_update_path(),
++        UpdateExePath: bin.join("UpdateMac"),
 +        PackagesDir: to.clone(),
 +        ManifestPath: manifest,
 +        CurrentBinaryDir: bin,
 +        IsPortable: here.get_is_portable(),
 +    };
 +    hand_to_installer(Some(place), dir, &l.version, name, args).inspect_err(|_| {
-+        let _ = std::fs::remove_dir_all(&to);
++        if apart {
++            let _ = std::fs::remove_dir_all(&to);
++        }
 +    })
 +}
 +
@@ -175,7 +232,7 @@ index 784c1f6..9252bdb 100644
      #[cfg(target_os = "macos")]
      super::secret::hand_over(dir, &asset.Version);
      let r = m.wait_exit_then_apply_updates(&asset, true, true, args);
-@@ -1447,6 +1572,54 @@ mod tests {
+@@ -1447,6 +1620,58 @@ mod tests {
          assert!(!s.name.is_empty() && s.version.starts_with(|c: char| c.is_ascii_digit()), "{s:?}");
      }
  
@@ -204,16 +261,20 @@ index 784c1f6..9252bdb 100644
 +
 +        // This process runs, and so does the one that started it. The one that was waited for is gone.
 +        let mut gone = std::process::Command::new("true").spawn().unwrap();
-+        let old = t.join(format!("{BESIDE}{}", gone.id()));
++        let old = t.join(format!("{}{}", beside_name(), gone.id()));
 +        gone.wait().unwrap();
-+        let stays = [format!("{BESIDE}{}", std::os::unix::process::parent_id()), format!("{BESIDE}mine")];
++        let stays = [
++            format!("{}{}", beside_name(), std::os::unix::process::parent_id()),
++            format!("{}mine", beside_name()),
++            format!(".warble-update-another.app-{}", gone.id()),
++        ];
 +        let stays = stays.map(|n| t.join(n));
 +        for d in stays.iter().chain([&old]) {
 +            std::fs::create_dir(d).unwrap();
 +        }
-+        clear_beside(&app, &|_| false);
++        clear_beside(&app, |_| None::<()>);
 +        assert!(old.exists(), "an installer is at work there");
-+        clear_beside(&app, &|_| true);
++        clear_beside(&app, |_| Some(()));
 +        assert!(!old.exists());
 +        assert!(stays.iter().chain([&to, &app, &package]).all(|p| p.exists()));
 +
