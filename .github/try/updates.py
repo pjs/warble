@@ -250,6 +250,23 @@ class Test:
     def case_applications(self, case):
         self.normal(case, Path("/Applications"))
 
+    def case_twice(self, case):
+        """Two updates in a row, so that the new version also has to install one."""
+        self.normal(case, Path("/Applications"))
+        self.once_more(case, Path("/Applications", f"{TITLE}.app"))
+
+    def once_more(self, case, app):
+        third = self.versions[2]
+        self.offer(*self.versions)
+        self.quit(app)
+        self.open(app)
+        ok = until(lambda: third in str(self.state().get("ready") or ""), 60)
+        self.say(case, "the next update is downloaded", bool(ok), bool(ok))
+        self.quit(app)
+        self.open(app)
+        until(lambda: f"{TITLE} {third} on" in self.log(), 60)
+        self.look(case, app, third)
+
     def case_own_applications(self, case):
         self.normal(case, HOME / "Applications")
 
@@ -266,16 +283,7 @@ class Test:
             # It clears up a little after its start.
             until(lambda: not self.beside("Second"), 40)
             self.say(case, "left beside the app", self.beside("Second"), not self.beside("Second"))
-            app, third = Path("/Volumes/Second", f"{TITLE}.app"), self.versions[2]
-            self.offer(*self.versions)
-            self.quit(app)
-            self.open(app)
-            ok = until(lambda: (self.state().get("ready") or "") and third in str(self.state().get("ready")), 60)
-            self.say(case, "the next update is downloaded", bool(ok), bool(ok))
-            self.quit(app)
-            self.open(app)
-            until(lambda: f"{TITLE} {third} on" in self.log(), 60)
-            self.look(case, app, third)
+            self.once_more(case, Path("/Volumes/Second", f"{TITLE}.app"))
             until(lambda: not self.beside("Second"), 40)
             self.say(case, "left beside the app", self.beside("Second"), not self.beside("Second"))
         finally:
