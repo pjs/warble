@@ -10,6 +10,7 @@ one that is thrown away afterwards. Without names it runs all cases.
 """
 
 import functools
+import getpass
 import http.server
 import json
 import os
@@ -393,6 +394,74 @@ class Test:
         finally:
             self.stop()
             sh("sudo", "sysadminctl", "-deleteUser", "updatetester")
+
+    def case_link(self, case):
+        """Started through a link on another disk. The app itself has to be replaced, and the link has to stay one."""
+        image = self.out / "linked.dmg"
+        sh("hdiutil", "create", "-size", "600m", "-fs", "APFS", "-volname", "Linked", "-ov", image)
+        sh("hdiutil", "attach", "-nobrowse", image)
+        folder, link = Path("/Volumes/Linked"), HOME / "Downloads" / f"{TITLE}.app"
+        old, new = self.versions[:2]
+        try:
+            app = self.put(old, folder)
+            sh("mkdir", "-p", link.parent)
+            link.symlink_to(app)
+
+            def start():
+                # The Finder would look up where the link leads, so it is started by its path.
+                first = [] if (DATA / "warble.db").exists() else ["--set-up", "Ada"]
+                before = self.log().count(f"{TITLE} 0.")
+                subprocess.Popen([link / "Contents/MacOS/Warble", *first], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return until(lambda: self.log().count(f"{TITLE} 0.") > before, 20)
+
+            def quit():
+                subprocess.run([link / "Contents/MacOS/Warble", "quit"], capture_output=True, timeout=30)
+                return until(lambda: not running(f"{TITLE}.app/Contents/MacOS/Warble"), 15)
+
+            self.offer(old, new)
+            self.say(case, "the old version starts", *[bool(start())] * 2)
+            self.say(case, "the update is downloaded", *[self.ready()] * 2)
+            quit()
+            start()
+            self.say(case, "the new version runs", *[bool(until(lambda: f"{TITLE} {new} on" in self.log(), 60))] * 2)
+            self.say(case, "the link is still one", *[link.is_symlink()] * 2)
+            self.look(case, app, new)
+            until(lambda: not self.beside("Linked"), 40)
+            self.say(case, "left beside the app", self.beside("Linked"), not self.beside("Linked"))
+        finally:
+            self.stop()
+            if link.is_symlink():
+                link.unlink()
+            sh("hdiutil", "detach", "-force", folder)
+
+    def case_no_administrator(self, case):
+        """Someone without an administrator's rights: a copy of their own is updated, and the one for everybody isn't."""
+        me = getpass.getuser()
+        back = f"dseditgroup -o edit -a {me} -t user admin"
+        # Should this script lose its own rights, they come back by themselves.
+        subprocess.Popen(["sudo", "sh", "-c", f"sleep 420; {back}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        everybody = self.put(self.versions[0], Path("/Applications"))
+        sh("sudo", "chown", "-R", "root:wheel", everybody)
+        sh("sudo", "dseditgroup", "-o", "edit", "-d", me, "-t", "user", "admin")
+        try:
+            until(lambda: not os.access("/Applications", os.W_OK), 60, 1)
+            able = os.access("/Applications", os.W_OK)
+            self.say(case, "may change the Applications folder", able, not able)
+            self.offer(*self.versions[:2])
+            pid, out = self.open(everybody)
+            self.say(case, "the one for everybody starts", out or pid, bool(pid))
+            time.sleep(8)
+            kept = self.state().get("ready")
+            self.say(case, "no update is kept that can't be installed", kept, not kept)
+            self.say(case, "its log", self.log().splitlines()[-4:])
+            self.stop()
+            for p in (DATA, CACHE):
+                sh("sudo", "rm", "-rf", p)
+            sh("security", "delete-generic-password", "-s", ID)
+            self.normal(case, HOME / "Applications")
+        finally:
+            self.stop()
+            self.say(case, "the rights are back", sh("sudo", "-n", *back.split())[1] or "yes")
 
     def case_cut_off(self, case):
         """The installer is ended at many moments. A whole Warble has to be there each time, and the next start has to work."""
